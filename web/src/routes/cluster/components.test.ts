@@ -86,20 +86,19 @@ describe("Components", () => {
 })
 
 describe("installed version provenance", () => {
+  const image = {
+    workload: "DaemonSet/platform/traefik",
+    container: "traefik",
+    image: "traefik:v3.7.17@sha256:fixture",
+    version: "3.7.17",
+  }
   const base = {
     component: "traefik",
     running: true,
     displayName: "Traefik",
     source: "helm" as const,
     version: "42.3.0",
-    runtimeImages: [
-      {
-        workload: "DaemonSet/platform/traefik",
-        container: "traefik",
-        image: "traefik:v3.7.17@sha256:fixture",
-        version: "3.7.17",
-      },
-    ],
+    runtimeImages: [image],
   }
   test("shows application and chart versions without conflating them", () => {
     const html = renderToStaticMarkup(createElement(InstalledVersions, { installation: base }))
@@ -113,7 +112,7 @@ describe("installed version provenance", () => {
         installation: {
           ...base,
           version: null,
-          runtimeImages: [{ ...base.runtimeImages[0]!, version: null }],
+          runtimeImages: [{ ...image, version: null }],
         },
       }),
     )

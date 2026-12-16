@@ -67,6 +67,7 @@ jobs:
             cargo nextest run --locked -p zeabur-model -p zeabur-graph -p zeabur-kube -p zeabur-catalog -p zeabur-api
             cd web
             bun run typecheck
+            bun run lint
             bun test --reporter=junit --reporter-outfile=../dist/frontend.xml src/model/service-name.test.ts src/model/node-health.test.ts src/model/service-rows.test.ts src/routes/projects.test.ts src/routes/cluster/components.test.ts src/model/component-button.test.ts src/model/component-state.test.ts
             bun run fmt:check
           '

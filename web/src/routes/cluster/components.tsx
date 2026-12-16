@@ -663,11 +663,12 @@ type InstallationWithImages = Schemas.Installation & {
 }
 
 export function InstalledVersions({ installation }: { installation: InstallationWithImages }) {
+  const t = useT()
   const images = installation.runtimeImages ?? []
   const versions = [...new Set(images.flatMap((image) => (image.version ? [image.version] : [])))]
   const pinned = images.length > 0 && versions.length === 0
   return (
-    <span className="flex max-w-64 flex-col items-end gap-1 text-right text-xs" translate="no">
+    <div className="flex max-w-64 flex-col items-end gap-1 text-right text-xs" translate="no">
       {versions.length > 0 ? <span className="font-mono">{versions.join(", ")}</span> : null}
       {installation.version ? (
         <span className={versions.length > 0 ? "text-muted-foreground" : "font-mono"}>
@@ -684,7 +685,9 @@ export function InstalledVersions({ installation }: { installation: Installation
           <ul className="max-w-96 space-y-1 break-all pt-1 text-left font-mono">
             {images.map((image) => (
               <li key={`${image.workload}/${image.container}`}>
-                {image.workload} · {image.container}: {image.image}
+                {image.workload}
+                {t("common.sep")}
+                {image.container}: {image.image}
                 {image.versionSource === "workload-app-version"
                   ? " (version from workload label)"
                   : ""}
@@ -693,6 +696,6 @@ export function InstalledVersions({ installation }: { installation: Installation
           </ul>
         </details>
       ) : null}
-    </span>
+    </div>
   )
 }
