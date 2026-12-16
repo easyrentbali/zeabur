@@ -32,6 +32,12 @@ regressions. Its publication phase requires those generated files to be
 committed, builds only the dashboard image, and signs its digest and source
 receipt. Neither phase changes the cluster or builds customer applications.
 
+The fork publishes `ghcr.io/easyrentbali/zeabur-oss-fork`. The older
+`zeabur-oss` package rejects this repository's workflow token, so this package
+keeps publication under the fork's own permissions. No credentials or grants
+are changed. A reviewed push whose message includes `[publish-image]` selects
+the publication phase; other source pushes only verify and generate schemas.
+
 The existing PR52 operational tracker owns deployment qualification, recovery
 evidence, Identity and infrastructure preservation, exact runtime image
 readback and authenticated hosted acceptance. Source integration and local

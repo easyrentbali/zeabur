@@ -36,9 +36,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_PROFILE_CI_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-      PHASE: ${{ inputs.phase || 'schema' }}
+      PHASE: ${{ inputs.phase || (contains(github.event.head_commit.message, '[publish-image]') && 'publish') || 'schema' }}
       UPSTREAM_REVISION: 320ec319d0f263b03399171565c2dccd0e9c5ee1
-      IMAGE: ghcr.io/easyrentbali/zeabur-oss:sync-${{ github.sha }}
+      IMAGE: ghcr.io/easyrentbali/zeabur-oss-fork:sync-${{ github.sha }}
     steps:
       - name: Reclaim unused SDKs on the disposable hosted runner
         run: |
@@ -107,7 +107,7 @@ jobs:
           tool.write_bytes(raw)
           tool.chmod(0o700)
           digests = json.loads(Path('dist/repo-digests.json').read_text())
-          images = [i for i in digests if i.startswith('ghcr.io/easyrentbali/zeabur-oss@sha256:')]
+          images = [i for i in digests if i.startswith('ghcr.io/easyrentbali/zeabur-oss-fork@sha256:')]
           if len(images) != 1:
               raise SystemExit('One immutable ERB image required')
           receipt = {'schema': 'erb.zeabur-upstream-build.v1', 'sourceCommit': os.environ['GITHUB_SHA'],
@@ -133,5 +133,6 @@ jobs:
             crates/zeabur-api/openapi.yaml
             web/src/api/zeabur.ts
             web/src/api/rules.ts
+            target/image/
           retention-days: 7
           if-no-files-found: error
