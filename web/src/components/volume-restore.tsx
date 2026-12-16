@@ -7,33 +7,38 @@ import WarningIcon from "~icons/ph/warning"
 
 import { type Schemas } from "@/api/client"
 import { volumeRestoresQuery } from "@/api/queries"
+import * as zeabur from "@/api/zeabur"
+import { rules } from "@/api/rules"
 import { Ago } from "@/components/bits"
 import { FormField, NameField } from "@/components/form-field"
 import { GateTip, useGate } from "@/components/gate"
 import { PlanDrawer, ReviewFooter, ReviewForm } from "@/components/plan/plan-drawer"
-import { type PlanAsk, usePlanner, usePlanStep } from "@/components/plan/planner"
+import { Problem } from "@/components/problem"
+import { usePlanner, usePlanStep } from "@/components/plan/planner"
 import { StatusPill } from "@/components/status"
+import { Unusable } from "@/components/refused"
 import { type Translate, useI18n, useT } from "@/i18n"
 import { plainAmount } from "@/lib/quantity"
 import type { Messages } from "@/i18n/en"
 import { formatTime } from "@/lib/format"
 import { outcomeHealth } from "@/model/cluster-backups"
 import { restoredName } from "@/model/database-restore"
-import { restoreInPlace, restoreToNewVolume, swapToVolume } from "@/model/volume-backups"
+import { fits } from "@/model/rules"
+import { swapToVolume } from "@/model/volume-backups"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Checkbox } from "@zeabur-oss/design-system/components/checkbox"
 import { Label } from "@zeabur-oss/design-system/components/label"
 import { Select } from "@zeabur-oss/design-system/components/select"
+import { unusable } from "@/lib/status"
 
 type Service = Schemas.Service
 type Mount = Schemas.Mount
 type Restores = Schemas.VolumeRestores
 type Restore = Schemas.VolumeRestore
 type Mode = "new" | "inPlace"
-type Template = Parameters<typeof restoreToNewVolume>[0]
 
-const NAME_MAX = 63
+const VOLUME_NAME = rules["VolumeRequest.name"]
 const SHOWN = 5
 
 /** A volume's restores, and restoring it from a backup point. */
@@ -48,11 +53,37 @@ export function VolumeRestore({
   claim: string
   mount?: Mount
 }) {
-  const t = useT()
   const data = useQuery(volumeRestoresQuery(project, claim)).data
+  if (!data || data.error) return null
+  if (data.schedule) {
+    return (
+      <Restorable project={project} service={service} claim={claim} mount={mount} data={data} />
+    )
+  }
+  if (unusable(data.errors).length === 0) return null
+  return (
+    <div className="border-t border-rule py-2.5">
+      <Unusable errors={data.errors} />
+    </div>
+  )
+}
+
+function Restorable({
+  project,
+  service,
+  claim,
+  mount,
+  data,
+}: {
+  project: string
+  service: Service
+  claim: string
+  mount?: Mount
+  data: Restores
+}) {
+  const t = useT()
   const gate = useGate(project, "restoreVolumes")
   const [mode, setMode] = useState<Mode | undefined>(undefined)
-  if (!data || data.state !== "installed" || !data.template) return null
   // A StatefulSet's volumes come from its claim templates: a new claim cannot take their place.
   const stateful = service.kind === "StatefulSet"
   const points = data.snapshots.length > 0
@@ -83,6 +114,7 @@ export function VolumeRestore({
           <p>{t("volumeRestore.warnRepo")}</p>
         </div>
       ) : null}
+      <Unusable errors={data.errors} />
       {data.restores.length > 0 ? (
         <ul className="flex flex-col">
           {data.restores.slice(0, SHOWN).map((r) => (
@@ -133,8 +165,8 @@ function RestoreRow({
         <StatusPill health={outcomeHealth[restore.outcome]} size="sm">
           {t(`backups.${restore.outcome}`)}
         </StatusPill>
-        {restore.started ? (
-          <Ago iso={restore.started} className="shrink-0 type-meta text-muted-foreground" />
+        {restore.startedAt ? (
+          <Ago iso={restore.startedAt} className="shrink-0 type-meta text-muted-foreground" />
         ) : null}
       </div>
       {restore.outcome === "failed" && restore.message ? (
@@ -183,6 +215,9 @@ function Done({
   )
 }
 
+/** The steps after a restore plan at once: they sit on the volume's page, where a draft would hide them. */
+export const useRestorePlanner = (project: string) => usePlanner(project, undefined, true)
+
 function Swap({
   project,
   service,
@@ -195,7 +230,7 @@ function Swap({
   into: string
 }) {
   const t = useT()
-  const planner = usePlanner(project)
+  const planner = useRestorePlanner(project)
   const gate = useGate(project, "changeStorage")
   return (
     <>
@@ -232,7 +267,7 @@ function StartAgain({
   replicas: number
 }) {
   const t = useT()
-  const planner = usePlanner(project)
+  const planner = useRestorePlanner(project)
   const gate = useGate(project, "scale")
   if ((service.replicas?.desired ?? 0) > 0) return null
   return (
@@ -283,23 +318,20 @@ function RestoreDrawer({
     claim,
   )
   const [tried, setTried] = useState(false)
-  const template = (data.template ?? {}) as Template
+  const [failure, setFailure] = useState<unknown>(undefined)
   const intoProblem = badName(into, claim)
   const title = t(TITLE[mode], claim)
   const ready = mode === "new" ? !intoProblem : understood
   const review = () => {
     setTried(true)
     if (!point || !ready) return
-    const ask = {
-      template,
-      point,
-      when: formatTime(point.date, locale),
-      claim,
-      into,
-      mount,
-      service,
-    }
-    step.plan({ title, ...PLANS[mode](t, ask, new Date()) })
+    const ask = { point, when: formatTime(point.takenAt, locale), claim, into, service }
+    const { target, notes } = PLANS[mode](t, ask)
+    setFailure(undefined)
+    void zeabur
+      .planVolumeRestore(project, claim, { snapshot: point.id, into: target })
+      .then(({ changes }) => step.plan({ title, changes, notes }))
+      .catch(setFailure)
   }
   return (
     <PlanDrawer
@@ -332,6 +364,7 @@ function RestoreDrawer({
             onUnderstood={setUnderstood}
           />
         )}
+        {failure ? <Problem error={failure} /> : null}
       </ReviewForm>
     </PlanDrawer>
   )
@@ -362,14 +395,13 @@ function NewVolumeField({
 
 function useChoice(data: Restores, claim: string) {
   const [snapshot, setSnapshot] = useState(data.snapshots[0]?.id ?? "")
-  const [into, setInto] = useState(() => restoredName(claim, new Date(), NAME_MAX))
+  const [into, setInto] = useState(() => restoredName(claim, new Date(), VOLUME_NAME.maxLength))
   const [understood, setUnderstood] = useState(false)
   const point = data.snapshots.find((s) => s.id === snapshot)
   return { snapshot, setSnapshot, point, into, setInto, understood, setUnderstood }
 }
 
-const badName = (name: string, claim: string) =>
-  !/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(name) || name === claim
+const badName = (name: string, claim: string) => !fits(name, VOLUME_NAME) || name === claim
 
 const sameAs = (t: Translate, mount: Mount | undefined) =>
   t(
@@ -398,7 +430,7 @@ function SnapshotField({
         onValueChange={onChange}
         items={snapshots.map((s) => ({
           value: s.id,
-          label: `${formatTime(s.date, locale)}${t("common.sep")}${s.id.slice(0, 8)}`,
+          label: `${formatTime(s.takenAt, locale)}${t("common.sep")}${s.id.slice(0, 8)}`,
         }))}
       />
     </FormField>
@@ -411,33 +443,27 @@ const TITLE = {
 } as const satisfies Record<Mode, keyof Messages>
 
 type Ask = {
-  template: Template
   point: { id: string }
   when: string
   claim: string
   into: string
-  mount?: Mount
   service: Service
 }
 
-const PLANS: Record<Mode, (t: Translate, ask: Ask, now: Date) => Omit<PlanAsk, "title">> = {
-  new: (t, a, now) => ({
-    changes: restoreToNewVolume(a.template, a.point.id, a.claim, a.into, a.mount ?? {}, now),
+const PLANS: Record<
+  Mode,
+  (t: Translate, ask: Ask) => { target: Schemas.RestoreTarget; notes: string[] }
+> = {
+  new: (t, a) => ({
+    target: { type: "newClaim", name: a.into },
     notes: [
       t("volumeRestore.newNote", a.into, a.when),
       t("volumeRestore.keep", a.claim),
       t("volumeRestore.asUser"),
     ],
   }),
-  inPlace: (t, a, now) => ({
-    changes: restoreInPlace(
-      a.template,
-      a.point.id,
-      a.claim,
-      { kind: a.service.kind, name: a.service.name },
-      a.service.replicas?.desired || 1,
-      now,
-    ),
+  inPlace: (t, a) => ({
+    target: { type: "claim", workload: { kind: a.service.kind, name: a.service.name } },
     notes: [t("volumeRestore.cleared", a.claim, a.when), t("volumeRestore.stops", a.service.name)],
   }),
 }

@@ -20,22 +20,28 @@
 //! [gw-redirect]: https://gateway-api.sigs.k8s.io/reference/spec/#httprequestredirectfilter
 //! [gw-precedence]: https://gateway-api.sigs.k8s.io/reference/spec/#httprouterule
 
-use base64::Engine as _;
+use std::collections::BTreeMap;
+
+use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::api::networking::v1::IngressTLS;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use zeabur_model::adapters::traefik::{self, MIDDLEWARES_ANNOTATION};
+use zeabur_model::http_route::{FilterType, HttpRoute};
 
 use crate::change::{BasicAuthUser, Change, ObjectName, RouteKind, RouteRef, Target, Warning};
 use crate::checks::ResourceRef;
 use crate::edit::LAST_APPLIED;
-use crate::fields::Step;
-use crate::json::{add, pointer, remove, replace, test};
+use crate::json::{add, list_at, meta_of, pointer, read_at, remove, replace, test};
+use crate::objects::{Middleware, MiddlewareSpec};
 use crate::plan::{
-    ErrorKind, PlanError, Planner, Working, array, error, http_route_target, ingress_target,
-    to_json,
+    ErrorKind, PlanError, Planner, Working, error, http_route_target, ingress_target, to_json,
 };
+use crate::route::read_http_route;
+use crate::route_backend::{Feature, Redirect, backend, unsupported};
 use crate::rules::validate_hostname;
 
 const TRAEFIK_GROUP: &str = "traefik.io";
@@ -130,16 +136,13 @@ impl Planner<'_> {
                 ));
             }
         }
-        let object = self.access_route(route, hostname)?;
-        match route.kind {
-            RouteKind::Ingress => {
-                self.redirect_ingress(&route.name, &object, hostname, to.as_deref(), permanent)?;
-            }
-            RouteKind::HttpRoute => {
-                let (name, object) = self.own_http_route(&route.name, object, hostname)?;
-                self.redirect_http_route(&name, &object, to.as_deref(), permanent)?;
-            }
-        }
+        let object = self.checked_route(route, hostname)?;
+        let redirect = Redirect {
+            hostname,
+            to: to.as_deref(),
+            permanent,
+        };
+        backend(route.kind).redirect(self, &route.name, object, &redirect)?;
         if to.is_some() && permanent {
             self.warnings.push(Warning::PermanentRedirect {
                 hostname: hostname.to_owned(),
@@ -153,17 +156,19 @@ impl Planner<'_> {
         route: &RouteRef,
         user: Option<&BasicAuthUser>,
     ) -> Result<(), PlanError> {
-        if route.kind == RouteKind::HttpRoute {
-            return Err(error(
-                ErrorKind::Invalid,
-                "basic_auth_needs_ingress",
-                "Gateway API has no basic auth filter; add basic auth to a domain on an Ingress.",
+        let writer = backend(route.kind);
+        if !writer.supports(Feature::BasicAuth) {
+            return Err(unsupported(
+                Feature::BasicAuth,
+                writer,
+                "Gateway API has no basic auth filter. Add basic auth to a domain on an Ingress.",
             ));
         }
         if let Some(user) = user {
             check_user(user)?;
         }
-        let object = self.access_route(route, "")?;
+        let object = self.checked_route(route, "")?;
+        self.refuse_without_traefik(&object, &route.name)?;
         let meta = meta_of(&object);
         let ingress = route.name.as_str();
         let name = traefik::basic_auth_name(ingress);
@@ -197,42 +202,46 @@ impl Planner<'_> {
             return Ok(());
         };
         let line = htpasswd(user, &salt(self.input.now, ingress, &user.username))?;
-        let data =
-            json!({"users": base64::engine::general_purpose::STANDARD.encode(format!("{line}\n"))});
+        let data = BTreeMap::from([(
+            "users".to_owned(),
+            ByteString(format!("{line}\n").into_bytes()),
+        )]);
         let owner = owner_of(&meta);
         if let Some(secret) = secret {
             let index = self.working(Target::of::<Secret>(&name), secret);
-            self.patch(index, vec![add("/data", data)])?;
+            self.patch(index, vec![add("/data", to_json(&data)?)])?;
         } else {
+            let metadata = self.owned_metadata(&name, owner.as_ref());
             self.created(
                 Target::of::<Secret>(&name),
-                json!({
-                    "apiVersion": "v1",
-                    "kind": "Secret",
-                    "metadata": self.owned_metadata(&name, owner.as_ref()),
-                    "type": "Opaque",
-                    "data": data,
-                }),
-            );
+                &Secret {
+                    metadata,
+                    type_: Some("Opaque".to_owned()),
+                    data: Some(data),
+                    ..Secret::default()
+                },
+            )?;
         }
         if middleware.is_none() {
             self.created_middleware(
                 &name,
                 owner.as_ref(),
-                &json!({"basicAuth": {"secret": name, "removeHeader": true}}),
-            );
+                MiddlewareSpec::BasicAuth {
+                    secret: name.clone(),
+                    remove_header: true,
+                },
+            )?;
         }
         let index = self.working(ingress_target(ingress), object.clone());
         if !listed {
             self.list(index, &name, false)?;
         }
-        let tls: Vec<String> = array(&object, "/spec/tls")
-            .iter()
-            .flat_map(|t| array(t, "/hosts"))
-            .filter_map(|h| h.as_str().map(str::to_owned))
+        let tls: Vec<String> = list_at::<IngressTLS>(&object, "/spec/tls")
+            .into_iter()
+            .flat_map(|t| t.hosts.unwrap_or_default())
             .collect();
         let plain: Vec<String> = RouteKind::Ingress
-            .hosts(&object)
+            .hosts(&object)?
             .into_iter()
             .filter(|h| !tls.contains(h))
             .collect();
@@ -244,23 +253,12 @@ impl Planner<'_> {
         }
         Ok(())
     }
-
-    /// Route `route` as read, after the checks both changes share. An empty `hostname` is not
-    /// checked.
-    pub(crate) fn access_route(
-        &mut self,
-        route: &RouteRef,
-        hostname: &str,
-    ) -> Result<Value, PlanError> {
-        let object = self.checked_route(route, hostname)?;
-        if route.kind == RouteKind::Ingress {
-            self.refuse_without_traefik(&object, &route.name)?;
-        }
-        Ok(object)
-    }
-
     /// Route `route` as read, after it is found not managed by a tool and to route `hostname`
     /// (when not empty). Its workloads join the plan's impact.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn checked_route(
         &mut self,
         route: &RouteRef,
@@ -268,7 +266,7 @@ impl Planner<'_> {
     ) -> Result<Value, PlanError> {
         let (object, meta, services) = self.route(route)?;
         Self::refuse_managed(&meta, route.kind.kind_name(), &route.name)?;
-        if !hostname.is_empty() && !route.kind.hosts(&object).iter().any(|h| h == hostname) {
+        if !hostname.is_empty() && !route.kind.hosts(&object)?.iter().any(|h| h == hostname) {
             return Err(error(
                 ErrorKind::NotFound,
                 "unknown_host",
@@ -280,6 +278,10 @@ impl Planner<'_> {
         Ok(object)
     }
 
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn refuse_without_traefik(
         &self,
         ingress: &Value,
@@ -287,13 +289,15 @@ impl Planner<'_> {
     ) -> Result<(), PlanError> {
         let served = self
             .input
+            .cluster
             .kinds
             .iter()
             .any(|k| k.group == TRAEFIK_GROUP && k.kind == "Middleware");
-        let class = ingress
-            .pointer("/spec/ingressClassName")
-            .or_else(|| ingress.pointer("/metadata/annotations/kubernetes.io~1ingress.class"))
-            .and_then(Value::as_str);
+        let class = read_at::<String>(ingress, "/spec/ingressClassName").or_else(|| {
+            meta_of(ingress)
+                .annotations
+                .and_then(|a| a.get("kubernetes.io/ingress.class").cloned())
+        });
         if served && class.is_none_or(|c| c.contains("traefik")) {
             return Ok(());
         }
@@ -311,13 +315,19 @@ impl Planner<'_> {
         ))
     }
 
-    fn redirect_ingress(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
+    pub(crate) fn redirect_ingress(
         &mut self,
         ingress: &str,
         object: &Value,
-        hostname: &str,
-        to: Option<&str>,
-        permanent: bool,
+        &Redirect {
+            hostname,
+            to,
+            permanent,
+        }: &Redirect<'_>,
     ) -> Result<(), PlanError> {
         let meta = meta_of(object);
         let name = traefik::redirect_name(ingress, hostname);
@@ -340,16 +350,16 @@ impl Planner<'_> {
             }
             return Ok(());
         };
-        let spec = json!({"redirectRegex": {
-            "regex": format!("^https?://{}(:[0-9]+)?/(.*)", hostname.replace('.', "\\.")),
-            "replacement": format!("https://{to}/${{2}}"),
-            "permanent": permanent,
-        }});
+        let spec = MiddlewareSpec::RedirectRegex {
+            regex: format!("^https?://{}(:[0-9]+)?/(.*)", hostname.replace('.', "\\.")),
+            replacement: format!("https://{to}/${{2}}"),
+            permanent,
+        };
         if let Some(found) = middleware {
             let index = self.working(middleware_target(&name), found);
-            self.patch(index, vec![add("/spec", spec)])?;
+            self.patch(index, vec![add("/spec", to_json(&spec)?)])?;
         } else {
-            self.created_middleware(&name, owner_of(&meta).as_ref(), &spec);
+            self.created_middleware(&name, owner_of(&meta).as_ref(), spec)?;
         }
         let index = self.working(ingress_target(ingress), object.clone());
         if !listed {
@@ -359,17 +369,22 @@ impl Planner<'_> {
         Ok(())
     }
 
-    fn redirect_http_route(
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
+    pub(crate) fn redirect_http_route(
         &mut self,
         name: &str,
         object: &Value,
-        to: Option<&str>,
-        permanent: bool,
+        &Redirect { to, permanent, .. }: &Redirect<'_>,
     ) -> Result<(), PlanError> {
-        let rules = array(object, "/spec/rules");
-        let found = redirect_rule(object);
+        let route = read_http_route(object)?;
+        // Edge: the rules as read, which a `test` operation pins and a copy carries over.
+        let rules = list_at::<Value>(object, "/spec/rules");
+        let found = redirect_rule(&route);
         let index = self.working(http_route_target(name), object.clone());
-        self.claim(index, &[Step::field("spec"), Step::field("rules")], "rules")?;
         let Some(to) = to else {
             let Some(at) = found else {
                 return Err(error(
@@ -398,22 +413,29 @@ impl Planner<'_> {
         }
         // A rule without matches matches every path, as a `PathPrefix` of `/`.
         let every = json!({"path": {"type": "PathPrefix", "value": "/"}});
+        let own_matches = |rule: &Value| -> Vec<Value> {
+            rule.get("matches")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
         let mut matches: Vec<Value> = Vec::new();
         for rule in &rules {
-            let own = array(rule, "/matches");
-            for entry in if own.is_empty() {
-                vec![every.clone()]
+            let own = own_matches(rule);
+            let entries = if own.is_empty() {
+                std::slice::from_ref(&every)
             } else {
-                own
-            } {
-                if !matches.contains(&entry) {
-                    matches.push(entry);
+                own.as_slice()
+            };
+            for entry in entries {
+                if !matches.contains(entry) {
+                    matches.push(entry.clone());
                 }
             }
         }
         let total: usize = rules
             .iter()
-            .map(|r| array(r, "/matches").len().max(1))
+            .map(|r| own_matches(r).len().max(1))
             .sum::<usize>()
             + matches.len();
         if rules.len() >= RULES_MAX || matches.len() > RULE_MATCHES_MAX || total > MATCHES_MAX {
@@ -426,7 +448,7 @@ impl Planner<'_> {
             ));
         }
         let rule = json!({"matches": matches, "filters": filters});
-        let operation = if object.pointer("/spec/rules").is_some() {
+        let operation = if route.spec.rules.is_some() {
             add("/spec/rules/0", rule)
         } else {
             add("/spec/rules", json!([rule]))
@@ -437,33 +459,40 @@ impl Planner<'_> {
     /// `HTTPRoute` `name` as read, when `hostname` is its only hostname. Otherwise the hostname
     /// moves to a new route of its own, as "Add domain" names one, with the same parents and
     /// rules: a filter applies to every hostname of a route.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn own_http_route(
         &mut self,
         name: &str,
         object: Value,
         hostname: &str,
     ) -> Result<(String, Value), PlanError> {
-        if array(&object, "/spec/hostnames").len() <= 1 {
+        if read_http_route(&object)?
+            .spec
+            .hostnames
+            .unwrap_or_default()
+            .len()
+            <= 1
+        {
             return Ok((name.to_owned(), object));
         }
-        let services = array(&object, "/spec/rules")
-            .iter()
-            .flat_map(|rule| array(rule, "/backendRefs"))
-            .filter_map(|r| r.get("name").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        let own = self.own_route_name(&services, name, hostname)?;
+        let services = RouteKind::HttpRoute.services(&object)?;
+        let own = self.own_route_name(&services, name, hostname);
         let meta = meta_of(&object);
-        let mut annotations = meta.annotations.clone().unwrap_or_default();
+        let mut annotations = meta.annotations.unwrap_or_default();
         annotations.remove(LAST_APPLIED);
-        let mut metadata = json!({"name": own, "namespace": self.input.snapshot.namespace});
-        if let Some(map) = metadata.as_object_mut() {
-            if let Some(labels) = &meta.labels {
-                map.insert("labels".to_owned(), json!(labels));
-            }
-            if !annotations.is_empty() {
-                map.insert("annotations".to_owned(), json!(annotations));
-            }
-        }
+        let metadata = ObjectMeta {
+            name: Some(own.clone()),
+            namespace: Some(self.input.snapshot.namespace.clone()),
+            labels: meta.labels,
+            annotations: (!annotations.is_empty()).then_some(annotations),
+            ..ObjectMeta::default()
+        };
+        // The spec is copied as read, not through `httproutes::HttpRoute`: a field outside
+        // the standard channel moves with the hostname.
         let mut spec = object.get("spec").cloned().unwrap_or_default();
         if let Some(map) = spec.as_object_mut() {
             map.insert("hostnames".to_owned(), json!([hostname]));
@@ -471,7 +500,7 @@ impl Planner<'_> {
         let body = json!({
             "apiVersion": "gateway.networking.k8s.io/v1",
             "kind": "HTTPRoute",
-            "metadata": metadata,
+            "metadata": to_json(&metadata)?,
             "spec": spec,
         });
         let route = RouteRef {
@@ -479,7 +508,7 @@ impl Planner<'_> {
             name: name.to_owned(),
         };
         self.remove_domain(&route, hostname)?;
-        self.created(http_route_target(&own), body.clone());
+        self.created(http_route_target(&own), &body)?;
         self.warnings.push(Warning::DomainMoved {
             hostname: hostname.to_owned(),
             from: ObjectName::of("HTTPRoute", name),
@@ -488,42 +517,58 @@ impl Planner<'_> {
         Ok((own, body))
     }
 
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn fetched_middleware(&self, name: &str) -> Option<Value> {
         let resource = middleware_resource();
         self.input
+            .reads
             .objects
             .iter()
             .find(|f| f.resource == resource && f.name == name)
             .map(|f| f.object.clone())
     }
 
-    pub(crate) fn owned_metadata(&self, name: &str, owner: Option<&Value>) -> Value {
-        let mut metadata = json!({"name": name, "namespace": self.input.snapshot.namespace});
-        if let (Some(owner), Some(map)) = (owner, metadata.as_object_mut()) {
-            map.insert("ownerReferences".to_owned(), json!([owner]));
+    pub(crate) fn owned_metadata(&self, name: &str, owner: Option<&OwnerReference>) -> ObjectMeta {
+        ObjectMeta {
+            name: Some(name.to_owned()),
+            namespace: Some(self.input.snapshot.namespace.clone()),
+            owner_references: owner.map(|owner| vec![owner.clone()]),
+            ..ObjectMeta::default()
         }
-        metadata
     }
 
-    pub(crate) fn created_middleware(&mut self, name: &str, owner: Option<&Value>, spec: &Value) {
-        let body = json!({
-            "apiVersion": format!("{TRAEFIK_GROUP}/{MIDDLEWARE_VERSION}"),
-            "kind": "Middleware",
-            "metadata": self.owned_metadata(name, owner),
-            "spec": spec,
-        });
-        self.created(middleware_target(name), body);
+    pub(crate) fn created_middleware(
+        &mut self,
+        name: &str,
+        owner: Option<&OwnerReference>,
+        spec: MiddlewareSpec,
+    ) -> Result<(), PlanError> {
+        let body = Middleware {
+            api_version: format!("{TRAEFIK_GROUP}/{MIDDLEWARE_VERSION}"),
+            kind: "Middleware",
+            metadata: self.owned_metadata(name, owner),
+            spec,
+        };
+        self.created(middleware_target(name), &body)
     }
 
-    pub(crate) fn created(&mut self, target: Target, body: Value) {
+    pub(crate) fn created<T: Serialize>(
+        &mut self,
+        target: Target,
+        body: &T,
+    ) -> Result<(), PlanError> {
         self.objects.push(Working {
             target,
             original: None,
-            current: body,
+            current: to_json(body)?,
             operations: Vec::new(),
-            owners: Vec::new(),
             deleted: false,
+            foreground: false,
         });
+        Ok(())
     }
 
     /// Adds middleware `name` to the annotation of Ingress `index`: first, or last.
@@ -549,11 +594,11 @@ impl Planner<'_> {
         edit: impl FnOnce(&mut Vec<String>),
     ) -> Result<(), PlanError> {
         let current = self.current(index);
-        let path = pointer(&["metadata", "annotations", MIDDLEWARES_ANNOTATION]);
-        let mut entries: Vec<String> = current
-            .pointer(&path)
-            .and_then(Value::as_str)
-            .into_iter()
+        let listed = meta_of(&current)
+            .annotations
+            .and_then(|a| a.get(MIDDLEWARES_ANNOTATION).cloned());
+        let mut entries: Vec<String> = listed
+            .iter()
             .flat_map(|list| list.split(','))
             .map(str::trim)
             .filter(|e| !e.is_empty())
@@ -564,21 +609,17 @@ impl Planner<'_> {
     }
 
     /// Sets annotation `key` of object `index` to `after`, or removes it when `after` is empty.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn set_annotation(
         &mut self,
         index: usize,
         key: &str,
         after: &str,
     ) -> Result<(), PlanError> {
-        self.claim(
-            index,
-            &[
-                Step::field("metadata"),
-                Step::field("annotations"),
-                Step::field(key),
-            ],
-            "annotations",
-        )?;
         let current = self.current(index);
         let path = pointer(&["metadata", "annotations", key]);
         let before = current.pointer(&path).and_then(Value::as_str);
@@ -643,33 +684,28 @@ fn htpasswd(user: &BasicAuthUser, salt: &[u8; 16]) -> Result<String, PlanError> 
     ))
 }
 
-/// The index of the redirect rule of `HTTPRoute` `object`: a rule with a `RequestRedirect`
+/// The index of the redirect rule of `HTTPRoute` `route`: a rule with a `RequestRedirect`
 /// filter and no `backendRefs`.
-pub(crate) fn redirect_rule(object: &Value) -> Option<usize> {
-    array(object, "/spec/rules").iter().position(|rule| {
-        array(rule, "/backendRefs").is_empty()
-            && array(rule, "/filters")
+pub(crate) fn redirect_rule(route: &HttpRoute) -> Option<usize> {
+    route.spec.rules.iter().flatten().position(|rule| {
+        rule.backend_refs.as_deref().unwrap_or_default().is_empty()
+            && rule
+                .filters
                 .iter()
-                .any(|f| f.get("type").and_then(Value::as_str) == Some("RequestRedirect"))
+                .flatten()
+                .any(|f| f.r#type == FilterType::RequestRedirect)
     })
 }
 
-pub(crate) fn meta_of(object: &Value) -> ObjectMeta {
-    object
-        .get("metadata")
-        .cloned()
-        .and_then(|m| serde_json::from_value(m).ok())
-        .unwrap_or_default()
-}
-
 /// An owner reference to the Ingress, so the garbage collector deletes what it owns with it.
-pub(crate) fn owner_of(meta: &ObjectMeta) -> Option<Value> {
-    Some(json!({
-        "apiVersion": "networking.k8s.io/v1",
-        "kind": "Ingress",
-        "name": meta.name.as_deref()?,
-        "uid": meta.uid.as_deref()?,
-    }))
+pub(crate) fn owner_of(meta: &ObjectMeta) -> Option<OwnerReference> {
+    Some(OwnerReference {
+        api_version: "networking.k8s.io/v1".to_owned(),
+        kind: "Ingress".to_owned(),
+        name: meta.name.clone()?,
+        uid: meta.uid.clone()?,
+        ..OwnerReference::default()
+    })
 }
 
 #[cfg(test)]

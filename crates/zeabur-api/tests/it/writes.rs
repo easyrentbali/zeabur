@@ -1,23 +1,20 @@
 //! Plan, then apply, against an in-memory cluster: a plan writes nothing; an apply carries out
-//! exactly the plan, dry runs first, and refuses a token that was altered, has expired, belongs
-//! to someone else or no longer matches the objects; of many applies of one plan, one wins.
+//! exactly the reviewed writes, dry runs first, and refuses a write outside the project or one
+//! whose object changed since the plan; of many applies of one plan, one wins.
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicI64, Ordering};
 
     use axum::Router;
     use axum::http::StatusCode;
     use serde_json::{Value, json};
-    use zeabur_api::plan_token::LIFETIME_SECONDS;
     use zeabur_kube::k8s_openapi::api::apps::v1::Deployment;
     use zeabur_kube::k8s_openapi::api::core::v1::Namespace;
-    use zeabur_kube::k8s_openapi::jiff::Timestamp;
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{Identity, NamespaceObjects, WriteBody};
 
-    use crate::common::{app, send};
+    use crate::common::{app, apply_body, send};
     use crate::support::TestApi;
 
     fn deployment(name: &str, labels: &Value) -> Deployment {
@@ -44,6 +41,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: vec!["developers".to_owned()],
+                ..Identity::default()
             },
             namespaces: vec![namespace],
             objects: BTreeMap::from([(
@@ -83,7 +81,8 @@ mod tests {
         let planned = plan(&app, &set_env("web")).await;
         assert_eq!(
             cluster.inspect(|s| (s.writes.len(), s.dry_runs)),
-            Some((0, 0))
+            Some((0, 1)),
+            "a plan only dry-runs its write"
         );
         let object = &planned["objects"][0];
         assert_eq!(object["target"]["name"], "web");
@@ -93,18 +92,17 @@ mod tests {
         );
         assert_eq!(object["changes"][0]["before"], "production");
         assert_eq!(object["changes"][0]["after"], "maintenance");
-        assert!(planned["expiresAt"].as_str().unwrap().ends_with('Z'));
 
         let (status, applied) = post(
             app.clone(),
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&set_env("web")["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         assert_eq!(applied["applied"][0]["resourceVersion"], "42");
         let (writes, dry_runs) = cluster.inspect(|s| (s.writes.clone(), s.dry_runs)).unwrap();
-        assert_eq!(dry_runs, 1, "every write is dry-run first");
+        assert_eq!(dry_runs, 2, "the plan and the apply each dry-run the write");
         assert_eq!(writes.len(), 1);
         let WriteBody::JsonPatch(operations) = &writes[0].body else {
             panic!("an env change is a JSON Patch");
@@ -140,7 +138,7 @@ mod tests {
                     "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
                     "metadata": {"name": "web", "namespace": "shop", "resourceVersion": "7"},
                     "spec": {"builderRef": "dockerfile",
-                        "source": {"git": {"url": "https://example.com/acme/web", "ref": "main"}}}
+                        "source": {"type": "git", "git": {"url": "https://example.com/acme/web", "ref": "main"}}}
                 }))
                 .unwrap(),
             );
@@ -172,7 +170,7 @@ mod tests {
         let (status, applied) = post(
             app.clone(),
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&request["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
@@ -206,7 +204,7 @@ mod tests {
         let (status, applied) = post(
             app.clone(),
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&request["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
@@ -214,10 +212,16 @@ mod tests {
         let created: Vec<&Value> = writes
             .iter()
             .map(|w| {
-                let WriteBody::Create(body) = &w.body else {
-                    panic!("not a creation: {:?}", w.body);
+                // The page server is a template, so its objects are applied as `zeabur-catalog`.
+                let WriteBody::ApplyAs {
+                    field_manager: "zeabur-catalog",
+                    object,
+                    force: false,
+                } = &w.body
+                else {
+                    panic!("not an apply: {:?}", w.body);
                 };
-                body
+                object
             })
             .collect();
         let named = |kind: &str, name: &str| {
@@ -270,7 +274,7 @@ mod tests {
         let (status, applied) = post(
             app,
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&set_env("web")["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
@@ -287,95 +291,162 @@ mod tests {
         let (status, problem) = post(
             app,
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&set_env("web")["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{problem}");
     }
 
+    /// Given a create at an api version the cluster serves but discovery does not prefer, when its
+    /// plan is applied unchanged, then the write is sent at that version.
     #[tokio::test]
-    async fn an_altered_token_is_refused() {
+    async fn a_create_at_another_served_version_applies() {
         let cluster = cluster();
+        cluster.update(|s| {
+            s.served.push(zeabur_kube::ServedResource {
+                verbs: ["create", "get", "list", "patch"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                ..zeabur_kube::ServedResource::readable(
+                    "example.com",
+                    "v1",
+                    "widgets",
+                    "Widget",
+                    true,
+                )
+            });
+        });
         let app = app(&cluster);
-        let planned = plan(&app, &set_env("web")).await;
-        let token = planned["token"].as_str().unwrap();
-        let mut altered = token.to_owned();
-        let last = altered.pop().unwrap();
-        altered.push(if last == 'A' { 'B' } else { 'A' });
-        let (status, problem) = post(
-            app.clone(),
+        let changes = json!({"changes": [{"op": "create", "object": {
+            "apiVersion": "example.com/v1beta1", "kind": "Widget", "metadata": {"name": "old"}}}]});
+        let planned = plan(&app, &changes).await;
+        let (status, applied) = post(
+            app,
             "/api/v1/projects/shop/apply",
-            &json!({"token": altered}),
+            &apply_body(&changes["changes"], &planned),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(problem["kind"], "bad-request");
-        // A token made by another server (another key) is refused the same way.
-        let (status, _) = post(
-            crate::common::app(&cluster),
-            "/api/v1/projects/shop/apply",
-            &json!({"token": token}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        // A token for another project is refused.
-        let (status, _) = post(
-            app.clone(),
-            "/api/v1/projects/other/apply",
-            &json!({"token": token}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
+        assert_eq!(writes[0].target.api_version, "example.com/v1beta1");
     }
 
-    /// Given a plan made at a fixed time, when it is applied once its lifetime has passed, then
-    /// it is refused with the problem the interface shows as an expired review (`failureOf` in
-    /// web/src/components/plan/describe.ts: kind `plan-expired`) and nothing is written; a
-    /// moment earlier the same token applies.
+    /// Given reviewed writes altered to reach outside the project, when they are applied, then
+    /// the first one outside is refused by its index and reason, and nothing is sent.
     #[tokio::test]
-    async fn a_plan_applied_after_its_lifetime_is_refused_as_expired() {
-        static NOW: AtomicI64 = AtomicI64::new(1_792_022_400); // 2026-10-15T00:00:00Z
-        fn clock() -> Timestamp {
-            Timestamp::from_second(NOW.load(Ordering::SeqCst)).unwrap()
-        }
+    async fn a_write_outside_the_project_is_refused_before_anything_is_sent() {
         let cluster = cluster();
-        let app = TestApi::new(&cluster).with_clock(clock).router();
-        let planned = plan(&app, &set_env("web")).await;
-        assert_eq!(planned["expiresAt"], "2026-10-15T00:10:00Z");
-        let token = json!({"token": planned["token"]});
-
-        NOW.fetch_add(LIFETIME_SECONDS, Ordering::SeqCst);
-        let (status, problem) = post(app.clone(), "/api/v1/projects/shop/apply", &token).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
-        assert_eq!(problem["kind"], "plan-expired");
-        assert_eq!(problem["type"], "/problems/plan-expired");
+        // A cluster-scoped kind of another group that is also called Namespace.
+        cluster.update(|s| {
+            s.served.push(zeabur_kube::ServedResource::readable(
+                "example.com",
+                "v1",
+                "namespaces",
+                "Namespace",
+                false,
+            ));
+        });
+        let app = app(&cluster);
+        let env = set_env("web");
+        let planned = plan(&app, &env).await;
+        let config = json!({"changes": [{"op": "create", "object": {"apiVersion": "v1",
+            "kind": "ConfigMap", "metadata": {"name": "settings"}}}]});
+        let created = plan(&app, &config).await;
+        let dry_runs = cluster.inspect(|s| s.dry_runs).unwrap();
+        let cases = [
+            (
+                &env,
+                &planned,
+                "/writes/0/target/plural",
+                json!("statefulsets"),
+                "the plural is not of that kind",
+            ),
+            (
+                &env,
+                &planned,
+                "/writes/0/target/apiVersion",
+                json!("batch/v1"),
+                "the cluster does not serve that group and plural",
+            ),
+            (
+                &env,
+                &planned,
+                "/writes/0/target",
+                json!({"apiVersion": "v1", "kind": "Namespace", "plural": "namespaces", "name": "other"}),
+                "it is neither in the project's namespace nor the project's Namespace",
+            ),
+            (
+                &env,
+                &planned,
+                "/writes/0/target",
+                json!({"apiVersion": "v1", "kind": "Node", "plural": "nodes", "name": "node-1"}),
+                "it is neither in the project's namespace nor the project's Namespace",
+            ),
+            (
+                &env,
+                &planned,
+                "/writes/0/target",
+                json!({"apiVersion": "v1", "kind": "Node", "plural": "nodes", "name": "shop"}),
+                "it is neither in the project's namespace nor the project's Namespace",
+            ),
+            (
+                &env,
+                &planned,
+                "/writes/0/target",
+                json!({"apiVersion": "example.com/v1", "kind": "Namespace",
+                       "plural": "namespaces", "name": "shop"}),
+                "it is neither in the project's namespace nor the project's Namespace",
+            ),
+            (
+                &config,
+                &created,
+                "/writes/0/write/body/metadata/name",
+                json!("other"),
+                "its body names another object",
+            ),
+            (
+                &config,
+                &created,
+                "/writes/0/write/body/metadata/namespace",
+                json!("kube-system"),
+                "its body names another namespace",
+            ),
+        ];
+        for (request, planned, pointer, value, reason) in cases {
+            let mut body = apply_body(&request["changes"], planned);
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            body.pointer_mut(parent).unwrap()[key] = value;
+            let (status, problem) = post(app.clone(), "/api/v1/projects/shop/apply", &body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{pointer}: {problem}");
+            assert!(
+                problem["detail"].as_str().unwrap().contains(reason),
+                "{pointer}: {problem}"
+            );
+        }
         assert_eq!(
             cluster.inspect(|s| (s.writes.len(), s.dry_runs)),
-            Some((0, 0))
+            Some((0, dry_runs))
         );
-
-        NOW.fetch_sub(1, Ordering::SeqCst);
-        let (status, applied) = post(app, "/api/v1/projects/shop/apply", &token).await;
-        assert_eq!(status, StatusCode::OK, "{applied}");
     }
 
-    /// The refusal is Zeabur's own: it stays `forbidden`.
+    /// Given a write whose answer is lost after the cluster took it, when the plan is applied,
+    /// then the problem names that write as unknown rather than written or refused.
     #[tokio::test]
-    async fn a_plan_is_applied_only_by_the_person_who_made_it() {
+    async fn a_write_whose_answer_is_lost_is_unknown() {
         let cluster = cluster();
-        let app = keyed(&cluster);
+        let app =
+            app(&zeabur_kube::recording::Recording::new(cluster.clone()).losing_answers_to("web"));
         let planned = plan(&app, &set_env("web")).await;
-        cluster.update(|s| s.identity.username = "mallory".to_owned());
         let (status, problem) = post(
-            app.clone(),
+            app,
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&set_env("web")["changes"], &planned),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(problem["type"], "/problems/forbidden");
-        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{problem}");
+        assert_eq!(problem["unknown"]["name"], "web", "{problem}");
+        assert!(problem.get("applied").is_none(), "{problem}");
+        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(1));
     }
 
     #[tokio::test]
@@ -390,7 +461,7 @@ mod tests {
         let (status, problem) = post(
             app.clone(),
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&set_env("web")["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{problem}");
@@ -402,7 +473,7 @@ mod tests {
         let cluster = cluster();
         let app = app(&cluster);
         let planned = plan(&app, &set_env("web")).await;
-        let body = json!({"token": planned["token"]});
+        let body = apply_body(&set_env("web")["changes"], &planned);
         let applies = (0..64).map(|_| {
             let app = app.clone();
             let body = body.clone();
@@ -455,43 +526,32 @@ mod tests {
         );
     }
 
-    /// Given a plan, when Argo CD takes over the field it changes before the apply, then the
-    /// apply is refused with `409` and `managedBy: "Argo CD"`, which the interface reads instead
-    /// of the wording of `detail`, and nothing is written.
+    /// A restart is low risk while two pods are ready to keep serving, and high otherwise, with
+    /// the workload named.
     #[tokio::test]
-    async fn an_apply_refused_for_a_managing_tool_names_the_tool() {
+    async fn a_restarts_risk_comes_from_the_ready_pods_the_plan_read() {
         let cluster = cluster();
         let app = app(&cluster);
-        let planned = plan(&app, &set_env("web")).await;
+        let restart = json!({"changes": [{"op": "restart",
+            "workload": {"kind": "Deployment", "name": "web"}}]});
+        let few = plan(&app, &restart).await;
+        assert_eq!(few["risk"]["level"], "high", "{few}");
+        assert_eq!(
+            few["risk"]["reasons"],
+            json!([{"reason": "fewPods", "workloads": [{"kind": "Deployment", "name": "web"}]}])
+        );
         cluster.update(|s| {
-            let web = s
-                .objects
-                .get_mut("shop")
-                .and_then(|o| {
-                    o.deployments
-                        .iter_mut()
-                        .find(|d| d.metadata.name.as_deref() == Some("web"))
-                })
-                .unwrap();
-            web.metadata.managed_fields = serde_json::from_value(json!([{
-                "manager": "argocd-controller", "operation": "Apply", "apiVersion": "apps/v1",
-                "fieldsType": "FieldsV1", "fieldsV1": {"f:spec": {"f:template": {"f:spec": {
-                    "f:containers": {"k:{\"name\":\"app\"}": {"f:env": {
-                        "k:{\"name\":\"MODE\"}": {".": {}, "f:value": {}}}}}}}}}
-            }]))
-            .unwrap();
+            let web = s.objects.get_mut("shop").and_then(|o| {
+                o.deployments
+                    .iter_mut()
+                    .find(|d| d.metadata.name.as_deref() == Some("web"))
+            });
+            if let Some(web) = web {
+                web.status = serde_json::from_value(json!({"readyReplicas": 2})).ok();
+            }
         });
-        let (status, problem) = post(
-            app.clone(),
-            "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
-        assert_eq!(problem["managedBy"], "Argo CD", "{problem}");
-        assert_eq!(problem["type"], "/problems/managed");
-        assert_eq!(problem["title"], "Another tool manages it");
-        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
+        let two = plan(&app, &restart).await;
+        assert_eq!(two["risk"], json!({"level": "low", "reasons": []}));
     }
 
     #[tokio::test]
@@ -505,7 +565,7 @@ mod tests {
         let (status, problem) = post(
             app.clone(),
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&set_env("web")["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -519,16 +579,99 @@ mod tests {
         assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
     }
 
+    /// Zeabur plans a Job's env edit; kube-apiserver's dry run refuses the immutable pod template
+    /// at plan time, and the answer names the field.
+    #[tokio::test]
+    async fn a_jobs_pod_template_change_is_refused_by_the_dry_run_naming_the_field() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            let job = serde_json::from_value(json!({
+                "apiVersion": "batch/v1", "kind": "Job",
+                "metadata": {"name": "migrate", "namespace": "shop", "resourceVersion": "42"},
+                "spec": {"template": {"spec": {"restartPolicy": "Never", "containers": [
+                    {"name": "app", "image": "example/app:1"}]}}}
+            }))
+            .unwrap();
+            if let Some(objects) = s.objects.get_mut("shop") {
+                objects.jobs.push(job);
+            }
+            s.admission_refusals.insert(
+                "Job/migrate".to_owned(),
+                zeabur_core::problem::Status {
+                    details: Some(Box::new(zeabur_core::problem::StatusDetails {
+                        name: "migrate".to_owned(),
+                        group: "batch".to_owned(),
+                        kind: "Job".to_owned(),
+                        causes: vec![zeabur_core::problem::StatusCause {
+                            field: "spec.template".to_owned(),
+                            reason: "FieldValueInvalid".to_owned(),
+                            message: "field is immutable".to_owned(),
+                        }],
+                        retry_after_seconds: None,
+                    })),
+                    ..zeabur_core::problem::Status::new(
+                        422,
+                        "Invalid",
+                        "Job.batch \"migrate\" is invalid: spec.template: Invalid value: \
+                         field is immutable",
+                    )
+                },
+            );
+        });
+        let app = app(&cluster);
+        let request = json!({"changes": [{"op": "env",
+            "workload": {"kind": "Job", "name": "migrate"},
+            "changes": [{"op": "set", "name": "MODE", "value": "maintenance"}]}]});
+        let (status, problem) = post(app, "/api/v1/projects/shop/plan", &request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(problem["kind"], "invalid");
+        assert_eq!(problem["fields"][0]["field"], "spec.template");
+        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
+    }
+
+    /// Basic auth on an `HTTPRoute` is refused by Zeabur's planner, not by the cluster: the
+    /// problem says so and carries the planner's code, and nothing reaches the cluster.
+    #[tokio::test]
+    async fn a_planner_refusal_does_not_say_the_cluster_refused_it() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.objects.get_mut("shop").unwrap().http_routes.push(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+                    "metadata": {"name": "web", "namespace": "shop", "resourceVersion": "5"},
+                    "spec": {"parentRefs": [{"name": "public", "namespace": "gateway"}],
+                        "hostnames": ["www.shop.example.test"],
+                        "rules": [{"backendRefs": [{"name": "web", "port": 8080}]}]}
+                }))
+                .unwrap(),
+            );
+        });
+        let request = json!({"changes": [{"op": "basicAuth",
+            "route": {"kind": "HTTPRoute", "name": "web"},
+            "user": {"username": "ops", "password": "correct horse"}}]});
+        let (status, problem) = post(app(&cluster), "/api/v1/projects/shop/plan", &request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(problem["kind"], "refused", "{problem}");
+        assert_eq!(problem["type"], "/problems/refused", "{problem}");
+        assert_eq!(problem["code"], "feature_unsupported", "{problem}");
+        assert_eq!(problem["summary"]["key"], "problem.summary.refused");
+        for member in ["title", "fix"] {
+            let text = problem[member].as_str().unwrap();
+            assert!(!text.contains("cluster"), "{member}: {text}");
+        }
+        assert_eq!(cluster.inspect(|s| s.dry_runs), Some(0));
+    }
+
     /// One key for every router, as on a server that reads it from a file, so a plan made
     /// through one applies through another.
     fn keyed(cluster: &MemoryCluster) -> Router {
         TestApi::new(cluster)
-            .with_plan_key(zeabur_api::plan_token::PlanKey::from_bytes([7; 32]))
+            .with_plan_key(zeabur_api::sealing::PlanKey::from_bytes([7; 32]))
             .router()
     }
 
-    /// When the cluster refuses a write, the answer is `forbidden` with kube-apiserver's answer
-    /// and the refused request; nothing is written.
+    /// When the cluster refuses a write, the plan's answer is `forbidden` with kube-apiserver's
+    /// answer and the refused request; nothing is written.
     #[tokio::test]
     async fn a_refused_write_names_the_refused_request() {
         let cluster = cluster();
@@ -536,13 +679,7 @@ mod tests {
             s.forbidden_writes.insert("Deployment/web".to_owned());
         });
         let app = keyed(&cluster);
-        let planned = plan(&app, &set_env("web")).await;
-        let (status, problem) = post(
-            app.clone(),
-            "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
-        )
-        .await;
+        let (status, problem) = post(app, "/api/v1/projects/shop/plan", &set_env("web")).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(problem["type"], "/problems/forbidden");
         assert_eq!(problem["kubernetes"]["code"], 403);
@@ -558,7 +695,7 @@ mod tests {
         cluster.update(|s| {
             s.admission_refusals.insert(
                 "Deployment/web".to_owned(),
-                zeabur_core::problem::KubernetesStatus::new(
+                zeabur_core::problem::Status::new(
                     403,
                     "Forbidden",
                     "deployments.apps \"web\" is forbidden: exceeded quota: compute, requested: \
@@ -580,13 +717,7 @@ mod tests {
             );
         });
         let app = keyed(&cluster);
-        let planned = plan(&app, &set_env("web")).await;
-        let (status, problem) = post(
-            app,
-            "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
-        )
-        .await;
+        let (status, problem) = post(app, "/api/v1/projects/shop/plan", &set_env("web")).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
         assert_eq!(problem["kind"], "quota-exceeded");
         assert_eq!(problem["type"], "/problems/quota-exceeded");
@@ -633,7 +764,7 @@ mod tests {
                 };
                 s.admission_refusals.insert(
                     "Deployment/web".to_owned(),
-                    zeabur_core::problem::KubernetesStatus::new(
+                    zeabur_core::problem::Status::new(
                         code,
                         reason,
                         format!(
@@ -643,13 +774,7 @@ mod tests {
                 );
             });
             let app = keyed(&cluster);
-            let planned = plan(&app, &set_env("web")).await;
-            let (status, problem) = post(
-                app,
-                "/api/v1/projects/shop/apply",
-                &json!({"token": planned["token"]}),
-            )
-            .await;
+            let (status, problem) = post(app, "/api/v1/projects/shop/plan", &set_env("web")).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
             assert_eq!(problem["kind"], "policy-denied");
             assert_eq!(
@@ -710,7 +835,10 @@ mod tests {
             let (status, applied) = post(
                 app.clone(),
                 "/api/v1/projects/shop/apply",
-                &json!({"token": planned["token"]}),
+                &apply_body(
+                    &json!({"changes": [{"op": "create", "object": object}]})["changes"],
+                    &planned,
+                ),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{applied}");
@@ -724,8 +852,8 @@ mod tests {
         assert_eq!(
             planned["warnings"],
             json!([
-                {"code": "publicPort", "workload": {"kind": "Deployment", "name": "web"}, "port": 8080},
-                {"code": "publicPortBlocked", "workload": {"kind": "Deployment", "name": "web"},
+                {"type": "publicPort", "workload": {"kind": "Deployment", "name": "web"}, "port": 8080, "health": "warn"},
+                {"type": "publicPortBlocked", "workload": {"kind": "Deployment", "name": "web"},
                     "port": 8080, "policies": ["web-isolate"]}
             ]),
             "{planned}"
@@ -753,7 +881,10 @@ mod tests {
             let (status, applied) = post(
                 app.clone(),
                 "/api/v1/projects/shop/apply",
-                &json!({"token": planned["token"]}),
+                &apply_body(
+                    &json!({"changes": [{"op": "create", "object": object}]})["changes"],
+                    &planned,
+                ),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{applied}");
@@ -799,7 +930,10 @@ mod tests {
         let (status, applied) = post(
             app.clone(),
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(
+                &json!({"changes": [{"op": "create", "object": policy}]})["changes"],
+                &planned,
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
@@ -815,21 +949,21 @@ mod tests {
         assert!(object.get("after").is_none(), "{object}");
         assert_eq!(
             planned["warnings"],
-            json!([{"code": "networkPolicyRemoved", "policy": "zeabur-isolate-web",
+            json!([{"type": "networkPolicyRemoved", "policy": "zeabur-isolate-web",
                 "ingressOpened": [{"kind": "Deployment", "name": "web"}],
                 "egressOpened": [], "connectionsOpened": []}])
         );
         let (status, applied) = post(
             app.clone(),
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&undo["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         let (writes, dry_runs) = cluster.inspect(|s| (s.writes.clone(), s.dry_runs)).unwrap();
         assert_eq!(
-            dry_runs, 2,
-            "the creation and the deletion are each dry-run first"
+            dry_runs, 4,
+            "the creation and the deletion are each dry-run at their plan and their apply"
         );
         let WriteBody::Delete(preconditions) = &writes[1].body else {
             panic!("an undo of a creation is a deletion: {writes:?}");
@@ -860,7 +994,7 @@ mod tests {
         let (status, problem) = post(
             app.clone(),
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&delete(&deployments(), "web", None)["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{problem}");
@@ -886,7 +1020,7 @@ mod tests {
         let (status, problem) = post(
             app.clone(),
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&delete(&deployments(), "web", None)["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -991,7 +1125,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|w| w["code"] == "claimDataMayBeLost")
+            .filter(|w| w["type"] == "claimDataMayBeLost")
             .map(|w| &w["claim"])
             .collect();
         assert_eq!(
@@ -1005,7 +1139,7 @@ mod tests {
         let (status, applied) = post(
             app,
             "/api/v1/projects/shop/apply",
-            &json!({"token": planned["token"]}),
+            &apply_body(&delete(&mongodbs(), "mongo", None)["changes"], &planned),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
@@ -1030,7 +1164,7 @@ mod tests {
         assert_eq!(planned["objects"].as_array().unwrap().len(), 1, "{planned}");
         assert_eq!(
             planned["warnings"],
-            json!([{"code": "deletesDependents",
+            json!([{"type": "deletesDependents",
                 "target": {"kind": "PerconaServerMongoDB", "name": "mongo"},
                 "dependents": [
                     {"kind": "PersistentVolumeClaim", "name": "mongod-data-mongo-rs0-0"},
@@ -1051,5 +1185,97 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{problem}");
         assert_eq!(problem["managedBy"], "Helm", "{problem}");
         assert_eq!(problem["kind"], "managed");
+    }
+
+    fn clusters() -> Value {
+        json!({"group": "postgresql.cnpg.io", "version": "v1", "resource": "clusters"})
+    }
+
+    /// A CloudNativePG `Cluster` pg, with a backup schedule Zeabur made for it; MariaDB's
+    /// `Backup`s are served but the person may not list them.
+    fn with_postgres(cluster: &MemoryCluster) {
+        cluster.update(|s| {
+            for (group, version, resource, kind) in [
+                ("postgresql.cnpg.io", "v1", "clusters", "Cluster"),
+                (
+                    "postgresql.cnpg.io",
+                    "v1",
+                    "scheduledbackups",
+                    "ScheduledBackup",
+                ),
+                ("k8s.mariadb.com", "v1alpha1", "backups", "Backup"),
+            ] {
+                s.served.push(zeabur_kube::ServedResource::readable(
+                    group, version, resource, kind, true,
+                ));
+            }
+            s.forbidden_in_namespaces
+                .insert("backups.k8s.mariadb.com".to_owned());
+            for object in [
+                json!({"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
+                    "metadata": {"name": "pg", "namespace": "shop", "uid": "u-pg",
+                        "resourceVersion": "9"},
+                    "spec": {"instances": 2}}),
+                json!({"apiVersion": "postgresql.cnpg.io/v1", "kind": "ScheduledBackup",
+                    "metadata": {"name": "pg-daily", "namespace": "shop", "uid": "u-daily",
+                        "resourceVersion": "10", "labels": {"zeabur.com/database": "pg"}},
+                    "spec": {"schedule": "0 0 3 * * *", "cluster": {"name": "pg"}}}),
+            ] {
+                s.dynamic.push(serde_json::from_value(object).unwrap());
+            }
+        });
+    }
+
+    /// Given a PostgreSQL database with a backup schedule Zeabur made for it, when it is deleted
+    /// with what it made, then the plan deletes the schedule too, and names the resource it could
+    /// not list with the label that finds what it holds.
+    #[tokio::test]
+    async fn deleting_a_database_takes_what_zeabur_made_for_it() {
+        let cluster = cluster();
+        with_postgres(&cluster);
+        let app = app(&cluster);
+        let mut request = delete(&clusters(), "pg", None);
+        request["changes"][0]["owned"] = json!(true);
+        let planned = plan(&app, &request).await;
+        let deleted: Vec<&Value> = planned["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| &o["target"]["name"])
+            .collect();
+        assert_eq!(deleted, [&json!("pg"), &json!("pg-daily")], "{planned}");
+        let warnings = planned["warnings"].as_array().unwrap();
+        assert!(
+            warnings.contains(&json!({"type": "madeUnlisted",
+                "label": "zeabur.com/database=pg",
+                "resources": ["backups.k8s.mariadb.com"]})),
+            "{planned}"
+        );
+    }
+
+    /// Given a PostgreSQL database, when it is restarted, then the plan sets the restart
+    /// annotation on its `Cluster`; a MariaDB, whose operator does not restart on it, is refused.
+    #[tokio::test]
+    async fn a_database_restarts_only_where_its_operator_restarts_on_the_annotation() {
+        let cluster = cluster();
+        with_postgres(&cluster);
+        let app = app(&cluster);
+        let restart = |resource: Value, name: &str| json!({"changes": [{"op": "restartRoot", "resource": resource, "name": name}]});
+        let planned = plan(&app, &restart(clusters(), "pg")).await;
+        let object = &planned["objects"][0];
+        assert_eq!(object["target"]["kind"], "Cluster", "{planned}");
+        assert_eq!(
+            object["changes"][0]["path"],
+            "metadata.annotations.kubectl.kubernetes.io/restartedAt"
+        );
+        let mariadbs = json!({"group": "k8s.mariadb.com", "version": "v1alpha1",
+            "resource": "mariadbs"});
+        let (status, problem) = post(
+            app,
+            "/api/v1/projects/shop/plan",
+            &restart(mariadbs, "maria"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
     }
 }

@@ -1,9 +1,20 @@
 import type { Translate } from "@/i18n"
+import { shownZone } from "@/lib/stores"
 
-export function formatTime(iso: string, locale: string): string {
+/** The date and time in the time zone the person chose, or `timeZone`, with the zone's name, so it
+ * can be read beside a schedule written in UTC. */
+export function formatTime(iso: string, locale: string, timeZone = shownZone()): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return iso
-  return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(date)
+  return new Intl.DateTimeFormat(locale, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+    timeZone,
+  }).format(date)
 }
 
 export function formatAgo(iso: string, locale: string, now = Date.now()): string {
@@ -22,10 +33,10 @@ export function formatAgo(iso: string, locale: string, now = Date.now()): string
   return format.format(seconds, "second")
 }
 
-export function formatDate(iso: string, locale: string): string {
+export function formatDate(iso: string, locale: string, timeZone = shownZone()): string {
   const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return iso
-  return new Intl.DateTimeFormat(locale, { dateStyle: "medium" }).format(date)
+  return new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeZone }).format(date)
 }
 
 /** "Updated just now", "Updated 3m ago": how long ago the page last heard from the cluster. */

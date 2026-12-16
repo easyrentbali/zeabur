@@ -9,6 +9,12 @@ pub const DOMAIN: &str = "zeabur.com";
 /// records Zeabur as the one that changed those fields.
 pub const FIELD_MANAGER: &str = "zeabur";
 
+/// The field manager of a Zeabur Catalog template's objects: their creation and every upgrade.
+///
+/// A field that another manager owns, such as [`FIELD_MANAGER`] after an edit in Zeabur or
+/// `kubectl`, is the person's, and an upgrade asks before it writes that field.
+pub const CATALOG_FIELD_MANAGER: &str = "zeabur-catalog";
+
 /// Label on a namespace that makes it an Zeabur project. Adopting a namespace adds only this
 /// label; removing it (or Zeabur) leaves the namespace as it was.
 pub const LABEL_PROJECT: &str = "zeabur.com/project";
@@ -19,9 +25,12 @@ pub const LABEL_GROUP: &str = "zeabur.com/group";
 /// Label on a scheduled task's CronJob that names the service it was made from.
 pub const LABEL_TASK_OF: &str = "zeabur.com/task-of";
 
-/// Label, `"true"`, on a ConfigMap or Secret that holds variables several services of a project
-/// share.
-pub const LABEL_SHARED_VARIABLES: &str = "zeabur.com/shared-variables";
+/// Label on every object made for a database, with the database's name.
+pub const LABEL_DATABASE: &str = "zeabur.com/database";
+
+/// The longest database name: short enough for every name the operators derive from it
+/// (`<name>-rs0-0`, `<name>-backups`, `moco-backup-<name>`).
+pub const DATABASE_NAME_MAX: usize = 30;
 
 /// Annotation on a project's namespace: the name to show instead of the namespace's.
 ///
@@ -54,8 +63,25 @@ pub const MANAGE_VERB: &str = "zeabur-manage";
 /// administrators may run or enter. It is never a project, so no member role is bound in it.
 pub const NODE_SHELL_NAMESPACE: &str = "zeabur-node-shell";
 
-/// The label `zeabur-installer` puts on the namespace of each component it sets up, with the
-/// value `"true"`. Such a namespace is never deleted as a project.
+/// The namespace of API tokens, one ServiceAccount per token.
+///
+/// Only cluster administrators may make or request tokens there. It is never a project: a member
+/// who could run a pod there could run it as a token.
+pub const API_TOKENS_NAMESPACE: &str = "zeabur-api-tokens";
+
+/// What a namespace kept for cluster administrators holds, such as `"node shells"`; `None` for any
+/// other namespace. Such a namespace is never a project.
+#[must_use]
+pub fn admin_only_namespace(namespace: &str) -> Option<&'static str> {
+    match namespace {
+        NODE_SHELL_NAMESPACE => Some("node shells"),
+        API_TOKENS_NAMESPACE => Some("API tokens"),
+        _ => None,
+    }
+}
+
+/// The label, with the value `"true"`, on the namespace of each platform component. Such a
+/// namespace is never deleted as a project.
 pub const LABEL_BASELINE: &str = "zeabur.com/platform";
 
 /// The name of every debug container Zeabur adds starts with this.
@@ -148,6 +174,22 @@ pub fn is_system_namespace(namespace: &str) -> bool {
     namespace.starts_with("kube-")
 }
 
+/// The name of the `LoadBalancer` Service that opens port `port` of Service `service` to the
+/// internet.
+#[must_use]
+pub fn public_service_name(service: &str, port: i32) -> String {
+    format!("{service}-public-{port}")
+}
+
+/// The Service and port that a Service named by [`public_service_name`] opens; `None` for any
+/// other name.
+#[must_use]
+pub fn public_port_of(name: &str) -> Option<(&str, i32)> {
+    let (service, port) = name.rsplit_once("-public-")?;
+    let port = port.parse().ok().filter(|p| (1..=65535).contains(p))?;
+    (!service.is_empty() && public_service_name(service, port) == name).then_some((service, port))
+}
+
 /// A Gateway API `Gateway`, by namespace and name: one a new `HTTPRoute` can attach to.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GatewayRef {
@@ -159,7 +201,26 @@ pub struct GatewayRef {
 
 #[cfg(test)]
 mod tests {
-    use super::is_system_namespace;
+    use super::{is_system_namespace, public_port_of, public_service_name};
+
+    #[test]
+    fn a_public_service_name_gives_back_the_service_and_port() {
+        for (service, port) in [("web", 8080), ("api-public-1", 443)] {
+            assert_eq!(
+                public_port_of(&public_service_name(service, port)),
+                Some((service, port))
+            );
+        }
+        for name in [
+            "web",
+            "web-public-",
+            "-public-80",
+            "web-public-080",
+            "web-public-0",
+        ] {
+            assert_eq!(public_port_of(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn the_kube_prefix_is_kubernetes_own() {

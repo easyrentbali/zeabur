@@ -1,10 +1,9 @@
 ---
 title: 权限
 description: 对照成员角色、管理员账号和 Kubernetes RBAC，确认各项操作的访问范围和登录有效期。
-source: "4d65535f6503"
 ---
 
-能看到项目却读不到日志时，先确认自己在项目中的角色：**查看者**只能看状态和事件，**开发者**才能读取日志、读取 Secret 和部署。Zeabur 用你自己的身份调用 kube-apiserver，能否执行操作由 Kubernetes RBAC 决定。
+能看到项目却读不到日志时，先确认自己在项目中的角色：**查看者**只能看状态和事件，**开发者**才能读取日志、读取 Secret 和部署。Zeabur 开源版用你自己的身份调用 kube-apiserver，能否执行操作由 Kubernetes RBAC 决定。
 
 设置成员角色的步骤见[成员](../cluster/members.mdx)。在本地使用 [`zeaburctl ui`](./zeaburctl.mdx) 时，权限就是 kubeconfig 的权限。以下成员角色由 Helm chart 提供，管理员邀请成员时绑定。
 
@@ -24,9 +23,12 @@ source: "4d65535f6503"
 | 创建数据库、对象存储和支持的备份配置 | 不可以 | 可以 |
 | 从 Git 部署、重新构建 | 不可以 | 可以 |
 | 打开容器终端、添加调试容器 | 不可以 | 可以 |
+| 用 `kubectl port-forward` 连接数据库或服务 | 不可以 | 可以 |
+| 用 `zeaburctl up` 上传文件夹来构建 | 不可以 | 可以 |
 | 修改项目显示名称、描述和图标 | 不可以 | 可以 |
-| 创建／删除 Namespace、将 Namespace 加入或移出 Zeabur | 不可以 | 不可以 |
+| 创建／删除 Namespace、将 Namespace 加入或移出 Zeabur 开源版 | 不可以 | 不可以 |
 | 修改角色和成员访问权限、节点、集群组件 | 不可以 | 不可以 |
+| 创建和管理 [API 令牌](./api-tokens.mdx) | 不可以 | 不可以 |
 | 从卷的备份还原（K8up） | 不可以 | 可以 |
 | 配置集群备份、从集群备份还原 | 不可以 | 不可以 |
 
@@ -48,16 +50,18 @@ Chart 的 `memberRoles.enabled` 默认为 `true`，会创建：
 - `zeabur-member`：读取节点、Namespace、StorageClass，以及已知名称的 PersistentVolume。每位成员都能看到所有 Namespace 的名称和 annotations，因此不要在项目描述中放入机密信息。
 - `zeabur-project-viewer`、`zeabur-project-developer`：项目角色，通过 `zeabur.com/aggregate-to-<role>` 标签聚合规则。
 - `zeabur-project-viewer-rules`、`zeabur-project-developer-rules`、`zeabur-project-builds-read`、`zeabur-project-builds-write`：上面两个角色实际使用的 verb 和 resource。查看者能查看构建，开发者还能从 Git 部署和重新构建。
+- `zeabur-registry-client`：读取 Kubernetes Service、列出 EndpointSlice，以及转发端口。Zeabur 开源版只在构建用 registry 所在的 Namespace 绑定这个角色，让 `zeaburctl up` 通过 kube-apiserver 推送镜像，见[构建用 registry 中的镜像](#构建用-registry-中的镜像)。
 - `zeabur-project-namespace` ValidatingAdmissionPolicy 及其 binding：限制开发者可以修改 Namespace 的哪些字段，需要 Kubernetes 1.30 及以上版本。
 
-Chart 本身不绑定任何人。管理员在 Zeabur 中邀请成员或变更成员权限时，Zeabur 用管理员的权限创建：
+Chart 本身不绑定任何人。管理员在 Zeabur 开源版中邀请成员或变更成员权限时，Zeabur 开源版用管理员的权限创建：
 
 | 对象 | 范围和内容 |
 |---|---|
 | `ClusterRoleBinding zeabur-member-<username>` | 将 `zeabur-member` 绑定给 `zeabur:<username>` |
 | 各项目中的 `RoleBinding zeabur-member-<username>` | 将该项目的 developer 或 viewer 角色绑定给同一用户 |
+| 构建用 registry 的 Namespace（默认 `zot`）中的 `RoleBinding zeabur-registry-zeabur-member-<username>` | 该用户至少在一个项目中是开发者时，将 `zeabur-registry-client` 绑定给该用户 |
 
-这些 binding 带有 `zeabur.com/member: <username>` 和 `app.kubernetes.io/managed-by: zeabur` 标签。`zeabur-installer uninstall` 会一并删除这些 binding。使用 `helm uninstall` 卸载时需要自行删除，见[卸载后的权限](../leave/uninstall.mdx#成员权限和准入策略)。
+这些 binding 带有 `zeabur.com/member: <username>` 和 `app.kubernetes.io/managed-by: zeabur` 标签。使用 `helm uninstall` 卸载时需要自行删除，见[卸载后的权限](../leave/uninstall.mdx#成员权限和准入策略)。
 
 关闭 `memberRoles.enabled` 后，chart 不会创建这些角色和 Namespace 策略，邀请成员时只能选择是否授予**管理员**角色。
 
@@ -73,7 +77,7 @@ zeabur.com/icon
 
 开发者不能修改其他 annotation、任何 label、finalizers、ownerReferences 和 spec。其中也包括决定 Pod Security 级别和 NetworkPolicy 选择范围的 label。
 
-对该 Namespace 有 `zeabur-manage` 权限，或对所有 Namespace 有 `patch`／`update` 权限的人，不受此限制。因此，将已有的 Namespace 加入或移出 Zeabur，都需要管理员或拥有这些额外权限的人操作。
+对该 Namespace 有 `zeabur-manage` 权限，或对所有 Namespace 有 `patch`／`update` 权限的人，不受此限制。因此，将已有的 Namespace 加入或移出 Zeabur 开源版，都需要管理员或拥有这些额外权限的人操作。
 
 ## 开发者能访问哪些机密
 
@@ -84,6 +88,28 @@ zeabur.com/icon
 开发者角色不能写入 RBAC 对象和 ServiceAccount，也没有 `bind`、`escalate`、`impersonate`、`nodes/proxy` 或 service／pod proxy 权限，因此无法自行扩大权限。
 
 查看者无法读取 Secret 和日志，但能读取 ConfigMap 和工作负载的配置。直接写在这些位置的密码，查看者也能看到。
+
+## 构建用 registry 中的镜像
+
+构建用 registry 中的镜像没有按项目隔离。任何项目的开发者都能转发端口到这个 registry，列出并拉取所有项目的镜像。节点原本就无需凭证即可从 registry 拉取镜像，开发者原本也能让服务使用其他项目的镜像。推送镜像则仍然需要令牌，每次构建只会拿到推送自己镜像路径的令牌。不要在镜像中放入机密信息。
+
+能访问 registry 的开发者，还能通过 registry 的 `/v2/_catalog` 列出每个镜像仓库的名称，格式为 `<项目>/<服务>`。`zeaburctl up` 和网页界面上传的文件夹存放在 `<项目>/<服务>/source`，既无法读取，也不会被列出。registry 没有单独关闭这份列表的设置。
+
+管理员保存成员或 API 令牌的权限时，Zeabur 开源版才会创建 registry 的 binding，并且只在 registry 运行在集群内时创建。如果之后才安装 registry，请重新保存每位开发者的权限。开发者最后一个担任开发者的项目被删除后，这个 binding 会保留到下次保存其权限为止。
+
+## API 令牌和 RBAC
+
+[API 令牌](./api-tokens.mdx)获得角色的方式和成员一样，只是绑定的对象是 `zeabur-api-tokens` Namespace 中的 ServiceAccount，而不是 `zeabur:<username>`：
+
+| 对象 | 范围和内容 |
+|---|---|
+| `ClusterRoleBinding zeabur-api-token-<name>` | 将 `zeabur-member` 绑定给该 ServiceAccount |
+| 各项目中的 `RoleBinding zeabur-api-token-<name>` | 将该项目的 developer 或 viewer 角色绑定给同一个 ServiceAccount |
+| 构建用 registry 的 Namespace 中的 `RoleBinding zeabur-registry-zeabur-api-token-<name>` | 令牌至少在一个项目中是开发者时，将 `zeabur-registry-client` 绑定给同一个 ServiceAccount |
+
+这些 binding 和 ServiceAccount 都带有 `zeabur.com/api-token: <name>` 和 `app.kubernetes.io/managed-by: zeabur` 标签。
+
+Chart 会创建 `zeabur-api-tokens` Namespace，但不在其中授予任何角色，因此只有管理员能在那里创建 ServiceAccount 或为它们申请令牌。Pod 只能以同一 Namespace 的 ServiceAccount 运行，成员又不能在 `zeabur-api-tokens` 创建 Pod，所以其他人无法让 Pod 以令牌的身份运行。Zeabur 开源版不会把 `zeabur-api-tokens` 当作项目，也不会让任何人在其中获得角色。
 
 ## 管理员账号和普通账号
 
@@ -100,14 +126,14 @@ Zeabur Identity 的账号分为两种。在**成员**中将某人设为**管理�
 
 将成员设为**管理员**后，他之后只能用通行密钥登录，原先通过 GitHub 或 Google 登录的会话会在下次刷新令牌时结束。
 
-首位管理员通过安装时的配置链接创建（`zeabur-installer setup-link`）。也可以在命令行中邀请管理员，或更改已有账号的类型：
+首位管理员通过 Zeabur Identity 的设置链接注册。也可以在命令行中邀请管理员，或更改已有账号的类型：
 
 ```sh
 zeabur-identityctl invite --username alice --admin
 zeabur-identityctl account-type alice admin     # 改回普通账号：regular
 ```
 
-`admins` 组只能通过账号类型获得。详情见 Zeabur Identity 的[管理员账号](https://oss.zeabur.com/docs/identity/managing-users#admin-accounts)。
+`admins` 组只能通过账号类型获得。详情见 Zeabur Identity 的[管理员账号](https://oss.zeabur.com/zh-CN/docs/identity/users/admin-sessions#创建和切换管理员)。
 
 ## 登录有效期
 
@@ -119,7 +145,7 @@ zeabur-identityctl account-type alice admin     # 改回普通账号：regular
 | 管理员账号，默认 | 5 分钟 | 1 小时 | 登录后 12 小时 |
 | 管理员账号，改为 15 分钟或启用 AAL3 | 5 分钟 | 15 分钟 | 登录后 12 小时 |
 
-令牌到期时，Zeabur 会自动刷新，无需再次使用通行密钥验证。12 小时从通过通行密钥、GitHub 或 Google 登录的那一刻算起，刷新令牌不会延长有效期。Zeabur 网页的闲置上限为 1 小时；如果 Zeabur Identity 设置的时间更短，则以 Zeabur Identity 为准。
+令牌到期时，Zeabur 开源版会自动刷新，无需再次使用通行密钥验证。12 小时从通过通行密钥、GitHub 或 Google 登录的那一刻算起，刷新令牌不会延长有效期。Zeabur 开源版网页的闲置上限为 1 小时，如果 Zeabur Identity 设置的时间更短，则以 Zeabur Identity 为准。
 
 打开页面但不操作不算活跃使用。超过 60 秒没有操作后，页面自动更新状态的请求不再计为活动，闲置时间会继续累计。
 
@@ -136,7 +162,7 @@ zeabur-identityctl account-type alice admin     # 改回普通账号：regular
 
 安装时无法确定集群是供一个团队使用，还是由多个团队共用，因此一律默认为 1 小时。只有一个团队使用集群时，管理员通常就是唯一的用户，闲置时间与普通账号相同。多个团队共用集群时，记得改为 15 分钟。
 
-这两项没有对应的 Helm value，因为 Zeabur Identity 不在 Zeabur 的 chart 中。在**设置**页修改，或用 kubectl 修改同一个 ConfigMap：
+这两项没有对应的 Helm value，因为 Zeabur Identity 不在 Zeabur 开源版的 chart 中。在**设置**页修改，或用 kubectl 修改同一个 ConfigMap：
 
 ```sh
 kubectl -n zeabur-identity create configmap zeabur-identity-settings --from-literal=teams=multiple
@@ -149,7 +175,7 @@ kubectl -n zeabur-identity patch configmap zeabur-identity-settings --type merge
 
 启用 AAL3 后，管理员账号只能使用不会同步到其他设备的通行密钥，例如安全密钥，或仅保存在一台设备上的通行密钥。登录时，Zeabur Identity 会拒绝保存在 iCloud 钥匙串、Google 密码管理工具等服务中、会同步的通行密钥。界面会明确提示该通行密钥会同步，管理员账号需要使用安全密钥或仅保存在一台设备上的通行密钥。已经通过会同步的通行密钥登录的人，会在下次刷新令牌时退出登录。
 
-启用前，先确认每位管理员都有不会同步的通行密钥。如果你自己没有，Zeabur 不会允许你启用，以免将自己锁在账号外。启用后，其他没有此类通行密钥的管理员将无法登录，需要用 `sudo zeabur-installer setup-link --username <管理员> --reset` 生成新链接，让他注册安全密钥。检查每把通行密钥的方法见 Zeabur Identity 的 [AAL3 for admins](https://oss.zeabur.com/docs/identity/managing-users#aal3-for-admins)。
+启用前，先确认每位管理员都有不会同步的通行密钥。如果你自己没有，Zeabur 开源版不会允许你启用，以免将自己锁在账号外。启用后，其他没有此类通行密钥的管理员将无法登录，需要为他们各生成一条新的 Zeabur Identity 设置链接，让他注册安全密钥。检查每把通行密钥的方法见 Zeabur Identity 的 [AAL3 for admins](https://oss.zeabur.com/zh-CN/docs/identity/users/admin-sessions#限制管理员使用设备绑定的通行密钥aal3)。
 
 ## 使用 kubectl 操作
 
@@ -160,7 +186,7 @@ kubelogin 默认将 refresh token 保存在 `~/.kube/cache/oidc-login`。如果�
 - `--token-cache-storage=keyring`：保存到操作系统的钥匙串中。
 - `--token-cache-storage=none`：不保存任何内容，每次运行 kubectl 命令都会打开登录页。
 
-配置 kubeconfig 的步骤见 Zeabur Identity 的[入门](https://oss.zeabur.com/docs/identity/get-started#7-set-up-kubectl-on-your-computer)。
+kubeconfig 的写法见[用 kubectl 登录](../deploy/from-outside.mdx#用-kubectl-登录)，同一页也说明了如何用 kubeconfig 运行 zeaburctl。
 
 ## 使用 kubectl 确认权限
 
@@ -174,4 +200,4 @@ kubectl auth can-i create pods/exec --namespace shop
 kubectl auth can-i patch deployments.apps --namespace shop
 ```
 
-Zeabur 用 `SelfSubjectRulesReview` 判断界面应显示哪些操作。如果策略或用量上限拒绝了操作，需要修正策略指出的条件。管理员账号同样需要通过 admission policy。
+Zeabur 开源版用 `SelfSubjectRulesReview` 判断界面应显示哪些操作。如果策略或用量上限拒绝了操作，需要修正策略指出的条件。管理员账号同样需要通过 admission policy。

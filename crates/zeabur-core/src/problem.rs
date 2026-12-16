@@ -23,14 +23,14 @@
 //! document this" [aip-180].
 //!
 //! **`Retry-After` comes from kube-apiserver.** When the cluster asks clients to wait (`429` or
-//! `503`), the seconds it names travel in [`KubernetesStatus::retry_after_seconds`] and the API
+//! `503`), the seconds it names travel in [`Status::retry_after_seconds`] and the API
 //! repeats them as a `Retry-After` header [rfc9110] (§10.2.3). kube-apiserver answers unpaginated
 //! LISTs with `429` and a dynamic `Retry-After` while its watch cache initialises [k8s-concepts],
 //! so a client that honours the header recovers on its own. kube-rs keeps the `Status` body, not
 //! the response headers, so the value is read from `details.retryAfterSeconds`, which
 //! kube-apiserver fills for these answers ("If specified, the time in seconds before the
-//! operation should be retried" [api-conventions]); an answer that sets only the header is passed
-//! on without one (not verified whether any does).
+//! operation should be retried" [api-conventions]); an answer that sets only the header carries
+//! no delay.
 //!
 //! # References
 //!
@@ -53,9 +53,10 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 pub use zeabur_model::kernel::denied::Denied;
+pub use zeabur_model::status::{Status, StatusCause, StatusDetails};
 
 use crate::message::Message;
-use crate::origin::Origin;
+use crate::origin::{Evidence, ObjectReference};
 use crate::tool::Tool;
 
 /// The media type of a problem response.
@@ -85,33 +86,51 @@ pub enum Kind {
     /// [k8s-quota]: https://kubernetes.io/docs/concepts/policy/resource-quotas/
     QuotaExceeded,
     /// The person may make the change, but a policy in the cluster refused it: an admission
-    /// webhook, a `LimitRange`, Pod Security admission or another admission plugin
-    /// [k8s-admission]. Zeabur's own refinement of [`Kind::Forbidden`], with the same `403`;
-    /// `why` quotes the policy's own words. A webhook's denial arrives as `403`, or as `400` when
-    /// the webhook gave no status code of `400` or more [k8s-webhook-errors]; both are this
-    /// kind.
+    /// webhook, a `LimitRange`, Pod Security admission or another admission plugin [k8s-admission].
+    /// Zeabur's own refinement of [`Kind::Forbidden`], with the same `403`; `why` quotes the
+    /// policy's own words. A webhook's denial can also arrive as `400` [k8s-webhook-errors]; both
+    /// are this kind.
     ///
     /// [k8s-admission]: https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/
     /// [k8s-webhook-errors]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/admission/plugin/webhook/errors/statuserror.go
     PolicyDenied,
     /// The object does not exist.
     NotFound,
-    /// The container log asked for cannot be read: the container has not started, has not
-    /// restarted (for the previous run), or is gone from the node; which one travels in
+    /// The container log asked for cannot be read: the container has not started or restarted (for
+    /// the previous run), or is gone from the node; which one travels in
     /// [`Problem::unavailable_log`]. Zeabur's own refinement of [`Kind::NotFound`], with the same
-    /// `404`: the request is well-formed, but the log has no current representation (RFC 9110,
-    /// §15.5.5) [rfc9110], although kube-apiserver passes the kubelet's refusal on as
-    /// `400 BadRequest`.
+    /// `404` (RFC 9110, §15.5.5) [rfc9110], although kube-apiserver passes the kubelet's refusal on
+    /// as `400`.
     ///
     /// [rfc9110]: https://www.rfc-editor.org/rfc/rfc9110
     LogUnavailable,
-    /// The object changed, or someone else owns the field.
+    /// The request conflicts with the object or the cluster as it is now: kube-apiserver's
+    /// `Conflict` [k8s-status-reason], or a refusal of Zeabur's own, such as removing something
+    /// others still use. Why travels in `detail` and `kubernetes`, since this kind does not know
+    /// it.
+    ///
+    /// [k8s-status-reason]: https://github.com/kubernetes/apimachinery/blob/master/pkg/apis/meta/v1/types.go
     Conflict,
-    /// Helm, Argo CD or Flux manages the object or owns the field, and would undo the change
-    /// (named in [`Problem::managed_by`]). Zeabur's own refinement of [`Kind::Conflict`]: the
-    /// same `409`, since the request conflicts with who manages the object and the person can
-    /// resolve that and resubmit (RFC 9110, §15.5.10) [rfc9110]; its content is not at fault,
-    /// as `422` would say (§15.5.21). It has a type and title of its own because RFC 9457 keeps
+    /// The object a create names already exists: kube-apiserver's `AlreadyExists`, "the resource
+    /// you are creating already exists" [k8s-status-reason]. A refinement of [`Kind::Conflict`],
+    /// with the same `409`.
+    ///
+    /// [k8s-status-reason]: https://github.com/kubernetes/apimachinery/blob/master/pkg/apis/meta/v1/types.go
+    AlreadyExists,
+    /// What was asked for has expired: kube-apiserver's `Expired`, "the content you are requesting
+    /// has expired and is no longer available", typically a watch it cannot serve
+    /// [k8s-status-reason]. `410`, which a client that does not know this kind reads as
+    /// [`Kind::NotFound`].
+    ///
+    /// [k8s-status-reason]: https://github.com/kubernetes/apimachinery/blob/master/pkg/apis/meta/v1/types.go
+    Expired,
+    /// An object of a plan changed after the plan was made: a precondition Zeabur checked when it
+    /// applied the plan failed, so nothing more was written. Zeabur's own refinement of
+    /// [`Kind::Conflict`], with the same `409`; the only kind that says the object changed.
+    Changed,
+    /// Helm, Argo CD or Flux manages the object or owns the field, and would undo the change (named
+    /// in [`Problem::managed_by`]). Zeabur's own refinement of [`Kind::Conflict`], with the same
+    /// `409` (RFC 9110, §15.5.10) [rfc9110]. It has a type and title of its own, as RFC 9457 keeps
     /// a title the same for every occurrence of a type (§3.1.3) [rfc9457].
     ///
     /// [rfc9110]: https://www.rfc-editor.org/rfc/rfc9110
@@ -130,17 +149,34 @@ pub enum Kind {
     SystemNamespace,
     /// kube-apiserver or an admission webhook rejected the content.
     Invalid,
+    /// Zeabur's planner refused the change before the cluster was asked: what was asked cannot be
+    /// done this way, such as basic auth on an `HTTPRoute`. Zeabur's own refinement of
+    /// [`Kind::Invalid`], with the same `422`; [`Problem::code`] says which refusal, and `detail`
+    /// what to do instead.
+    Refused,
     /// The cluster is asking clients to slow down.
     TooManyRequests,
     /// kube-apiserver cannot be reached or did not answer in time.
     Unavailable,
-    /// Anything else; a bug or an unexpected answer.
+    /// Anything else in Zeabur itself; a bug or an unexpected answer.
     Internal,
+    /// kube-apiserver could not complete the request: its `InternalError`, "the server was unable
+    /// to complete the request" [k8s-status-reason], or another `5xx` that does not say the
+    /// cluster is out of reach. A part of the cluster failed, such as an admission webhook with
+    /// no running pod; Zeabur did not. `500`, so a client that does not know this kind reads it
+    /// as [`Kind::Internal`].
+    ///
+    /// [k8s-status-reason]: https://github.com/kubernetes/apimachinery/blob/master/pkg/apis/meta/v1/types.go
+    ClusterError,
+    /// A kind a newer server sent that this version does not know; read by its HTTP status. Never
+    /// sent.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 impl Kind {
     /// Every kind, in the order they were added.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 21] = [
         Self::BadRequest,
         Self::Unauthenticated,
         Self::Forbidden,
@@ -157,6 +193,11 @@ impl Kind {
         Self::LogUnavailable,
         Self::QuotaExceeded,
         Self::PolicyDenied,
+        Self::AlreadyExists,
+        Self::Expired,
+        Self::Changed,
+        Self::ClusterError,
+        Self::Refused,
     ];
 
     /// The HTTP status code for this kind.
@@ -167,11 +208,12 @@ impl Kind {
             Self::Unauthenticated | Self::SignedOut => 401,
             Self::Forbidden | Self::QuotaExceeded | Self::PolicyDenied => 403,
             Self::NotFound | Self::LogUnavailable => 404,
-            Self::Conflict | Self::Managed => 409,
-            Self::Invalid | Self::SystemNamespace => 422,
+            Self::Conflict | Self::Managed | Self::AlreadyExists | Self::Changed => 409,
+            Self::Expired => 410,
+            Self::Invalid | Self::SystemNamespace | Self::Refused => 422,
             Self::TooManyRequests => 429,
             Self::Unavailable => 503,
-            Self::Internal => 500,
+            Self::Internal | Self::ClusterError | Self::Unknown => 500,
         }
     }
 
@@ -196,13 +238,19 @@ impl Kind {
             Self::NotFound => "/problems/not-found",
             Self::LogUnavailable => "/problems/log-unavailable",
             Self::Conflict => "/problems/conflict",
+            Self::AlreadyExists => "/problems/already-exists",
+            Self::Expired => "/problems/expired",
+            Self::Changed => "/problems/changed",
             Self::Managed => "/problems/managed",
             Self::PlanExpired => "/problems/plan-expired",
             Self::SystemNamespace => "/problems/system-namespace",
             Self::Invalid => "/problems/invalid",
+            Self::Refused => "/problems/refused",
             Self::TooManyRequests => "/problems/too-many-requests",
             Self::Unavailable => "/problems/unavailable",
             Self::Internal => "/problems/internal",
+            Self::ClusterError => "/problems/cluster-error",
+            Self::Unknown => "/problems/unknown",
         }
     }
 
@@ -218,14 +266,20 @@ impl Kind {
             Self::PolicyDenied => "A policy in the cluster refused this",
             Self::NotFound => "It does not exist",
             Self::LogUnavailable => "The log is not available",
-            Self::Conflict => "It changed in the meantime",
+            Self::Conflict => "It conflicts with how things are now",
+            Self::AlreadyExists => "It already exists",
+            Self::Expired => "What was asked for has expired",
+            Self::Changed => "It changed after you reviewed it",
             Self::Managed => "Another tool manages it",
             Self::PlanExpired => "The plan expired",
             Self::SystemNamespace => "Kubernetes keeps this namespace for itself",
             Self::Invalid => "The cluster rejected the change",
+            Self::Refused => "Zeabur cannot make this change",
             Self::TooManyRequests => "The cluster is busy",
             Self::Unavailable => "The cluster cannot be reached",
             Self::Internal => "Something went wrong in Zeabur",
+            Self::ClusterError => "The cluster could not complete the request",
+            Self::Unknown => "Zeabur answered with a problem this version does not know",
         }
     }
 
@@ -247,7 +301,10 @@ impl Kind {
             }
             Self::NotFound => "Reload the page to see what the cluster has now.",
             Self::LogUnavailable => "Read the current run's log, or wait a moment and refresh.",
-            Self::Conflict => "Reload to see the latest version, then make the change again.",
+            Self::Conflict => "Read the details, change what they name, then try again.",
+            Self::AlreadyExists => "Choose another name, or delete the one that exists.",
+            Self::Expired => "Reload the page to ask again.",
+            Self::Changed => "Review again to start from its current state.",
             Self::Managed => {
                 "Change it where the managing tool reads it, such as Helm values or a Git \
                  repository. Restarting still works here."
@@ -255,11 +312,17 @@ impl Kind {
             Self::PlanExpired => "Make the plan again.",
             Self::SystemNamespace => "Adopt a namespace of your own instead.",
             Self::Invalid => "Correct the fields the cluster names in the details, then try again.",
+            Self::Refused => "Change what the details name, then try again.",
             Self::TooManyRequests => "Wait a moment and try again.",
             Self::Unavailable => {
                 "Check that the cluster is running and that this machine can reach it."
             }
             Self::Internal => "Try again. If it keeps happening, report it with the details.",
+            Self::ClusterError => {
+                "Read the details. A part of the cluster, such as an admission webhook, may be \
+                 down."
+            }
+            Self::Unknown => "Read the details, or update to the server's version.",
         }
     }
 
@@ -270,13 +333,16 @@ impl Kind {
             "Unauthorized" => Self::Unauthenticated,
             "Forbidden" => Self::Forbidden,
             "NotFound" | "Gone" => Self::NotFound,
-            "AlreadyExists" | "Conflict" | "Expired" => Self::Conflict,
+            "AlreadyExists" => Self::AlreadyExists,
+            "Conflict" => Self::Conflict,
+            "Expired" => Self::Expired,
             "Invalid" | "NotAcceptable" | "UnsupportedMediaType" | "RequestEntityTooLarge" => {
                 Self::Invalid
             }
             "BadRequest" | "MethodNotAllowed" => Self::BadRequest,
             "TooManyRequests" => Self::TooManyRequests,
             "Timeout" | "ServerTimeout" | "ServiceUnavailable" => Self::Unavailable,
+            "InternalError" => Self::ClusterError,
             _ => Self::from_code(code),
         }
     }
@@ -291,101 +357,14 @@ impl Kind {
             406 | 413 | 415 | 422 => Self::Invalid,
             429 => Self::TooManyRequests,
             502..=504 => Self::Unavailable,
+            500..=599 => Self::ClusterError,
             _ => Self::Internal,
         }
     }
 }
 
-/// The answer kube-apiserver gave, unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct KubernetesStatus {
-    /// HTTP status code.
-    pub code: u16,
-    /// Machine-readable reason (`Forbidden`, `NotFound`, …).
-    pub reason: String,
-    /// kube-apiserver's message.
-    pub message: String,
-    /// How long kube-apiserver asked clients to wait before retrying
-    /// (`details.retryAfterSeconds`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after_seconds: Option<u32>,
-    /// Whether kube-apiserver said which object or field it found invalid (`details.name`,
-    /// `details.causes`). A JSON Patch that does not apply (a failed `test`, a `remove` of a
-    /// path that is gone) is refused with `422` and empty details; a patch whose result is
-    /// invalid names the field (observed on k3s v1.36.5).
-    #[serde(skip)]
-    #[schema(ignore)]
-    pub names_invalid_field: bool,
-    /// The object and the fields it named in `details`, when it named any. Boxed: every
-    /// `Result` that can fail with a status carries it.
-    #[serde(skip)]
-    #[schema(ignore)]
-    pub details: Option<Box<StatusDetails>>,
-}
-
-/// What kube-apiserver named in a `Status`'s `details` [api-conventions].
-///
-/// [api-conventions]: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#response-status-kind
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StatusDetails {
-    /// The object (`details.kind`, `details.name`), when it named one.
-    pub object: Option<(String, String)>,
-    /// The fields it found invalid (`details.causes` that name a field).
-    pub causes: Vec<FieldCause>,
-}
-
-/// A field kube-apiserver, or an admission webhook, found invalid: one of the `causes` in its
-/// `Status` details [api-conventions].
-///
-/// [api-conventions]: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#response-status-kind
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct FieldCause {
-    /// The field, as kube-apiserver writes it (`spec.replicas`,
-    /// `spec.template.spec.containers[0].image`).
-    pub field: String,
-    /// Why, as a machine-readable cause (`FieldValueInvalid`, `FieldValueRequired`, …).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub reason: String,
-    /// kube-apiserver's message about the field.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub message: String,
-}
-
-impl KubernetesStatus {
-    /// An answer with `code`, `reason` and `message`, and no retry hint or invalid field.
-    #[must_use]
-    pub fn new(code: u16, reason: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            reason: reason.into(),
-            message: message.into(),
-            retry_after_seconds: None,
-            names_invalid_field: false,
-            details: None,
-        }
-    }
-
-    /// Whether kube-apiserver refused the person: `401 Unauthorized` or `403 Forbidden`, which
-    /// kube's own `Status::is_forbidden` tells apart from the rest [k8s-codes].
-    ///
-    /// [k8s-codes]: https://kubernetes.io/docs/reference/using-api/api-concepts/#http-status-codes
-    #[must_use]
-    pub const fn is_refusal(&self) -> bool {
-        matches!(self.code, 401 | 403)
-    }
-
-    /// Whether the object, or the API, does not exist: `404 Not Found`, as kube's
-    /// `Status::is_not_found`.
-    #[must_use]
-    pub const fn is_not_found(&self) -> bool {
-        self.code == 404
-    }
-}
-
 /// An RFC 9457 problem, with Zeabur's extension members `kind`, `summary`, `why`, `fix`,
-/// `evidence`, `fields`, `kubernetes`, `managedBy`, `denied`, `at` and `applied`.
+/// `code`, `evidence`, `fields`, `kubernetes`, `managedBy`, `denied`, `at` and `applied`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Problem {
@@ -409,6 +388,10 @@ pub struct Problem {
     pub why: Option<Message>,
     /// What to do about it.
     pub fix: String,
+    /// Zeabur's stable `snake_case` code for a refusal of its own, such as `feature_unsupported`,
+    /// so a client tells refusals apart without reading `detail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     /// The fix as a sentence a client words in its own language, where Zeabur wrote `fix` for
     /// this occasion rather than for the kind (the quota to raise, the rule to ask for); absent
     /// when `fix` is the kind's own, which a client words from `kind`.
@@ -416,13 +399,13 @@ pub struct Problem {
     pub fix_key: Option<Message>,
     /// The objects and fields it rests on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence: Vec<Origin>,
+    pub evidence: Vec<Evidence>,
     /// The fields kube-apiserver found invalid, so a form can mark them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fields: Vec<FieldCause>,
+    pub fields: Vec<StatusCause>,
     /// kube-apiserver's own answer, when the problem came from the cluster.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub kubernetes: Option<KubernetesStatus>,
+    pub kubernetes: Option<Status>,
     /// The tool that manages the object, or owns the field, a write was refused for: the change
     /// belongs in that tool's configuration. A client tells this refusal apart by this member,
     /// not by the wording of `detail`.
@@ -445,6 +428,10 @@ pub struct Problem {
     /// not one transaction, so these stay; a client can offer to delete exactly these.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied: Vec<AppliedObject>,
+    /// The object whose write got no answer: the connection failed after the request was sent,
+    /// so kube-apiserver may or may not have written it. Read it to know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<AppliedObject>,
 }
 
 /// Where in a request a problem lies.
@@ -476,6 +463,12 @@ pub struct AppliedObject {
     /// Its `resourceVersion` after the write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_version: Option<String>,
+    /// Its `uid` after the write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
+    /// Its `metadata.generation` after the write, for the kinds that keep one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<i64>,
 }
 
 /// Why a container's log cannot be read, from the kubelet's answer.
@@ -532,6 +525,15 @@ impl UnavailableLog {
 }
 
 impl Problem {
+    /// kube-apiserver's own answer when the problem came from the cluster, else the problem as a
+    /// `meta/v1` `Status` with its code and detail.
+    #[must_use]
+    pub fn to_status(&self) -> Status {
+        self.kubernetes
+            .clone()
+            .unwrap_or_else(|| Status::from_code(self.status, &self.detail))
+    }
+
     /// A problem of `kind` with a plain-language `detail`.
     #[must_use]
     pub fn new(kind: Kind, detail: impl Into<String>) -> Self {
@@ -544,6 +546,7 @@ impl Problem {
             summary: Message::new(&format!("problem.summary.{}", kind.name())),
             why: None,
             fix: kind.fix().to_owned(),
+            code: None,
             fix_key: None,
             evidence: Vec::new(),
             fields: Vec::new(),
@@ -553,13 +556,14 @@ impl Problem {
             unavailable_log: None,
             at: None,
             applied: Vec::new(),
+            unknown: None,
         }
     }
 
     /// The problem for a container log the kubelet cannot give, for `reason`, with
     /// kube-apiserver's answer, about `what` (for example "the log of pod web-1").
     #[must_use]
-    pub fn log_unavailable(reason: UnavailableLog, status: KubernetesStatus, what: &str) -> Self {
+    pub fn log_unavailable(reason: UnavailableLog, status: Status, what: &str) -> Self {
         let mut problem = Self {
             kubernetes: Some(status),
             unavailable_log: Some(reason),
@@ -573,14 +577,14 @@ impl Problem {
     #[must_use]
     pub fn retry_after(&self) -> Option<u32> {
         matches!(self.status, 429 | 503)
-            .then(|| self.kubernetes.as_ref()?.retry_after_seconds)
+            .then(|| self.kubernetes.as_ref()?.retry_after_seconds())
             .flatten()
     }
 
     /// The problem for a Kubernetes `Status` answer, about `what` (for example "pods in
     /// namespace shop").
     #[must_use]
-    pub fn from_kubernetes(status: KubernetesStatus, what: &str) -> Self {
+    pub fn from_kubernetes(status: Status, what: &str) -> Self {
         let kind = Kind::from_status(&status.reason, status.code);
         let detail = match kind {
             Kind::Forbidden => format!("The cluster does not let you read or change {what}."),
@@ -592,31 +596,49 @@ impl Problem {
                 "The cluster did not accept your credentials. They may have expired.".to_owned()
             }
             Kind::NotFound => format!("{what} could not be found."),
-            // kube-apiserver never answers with Zeabur's own kind.
-            Kind::Conflict | Kind::Managed => format!("{what} changed after you loaded it."),
+            Kind::AlreadyExists => format!("{what} already exists."),
+            Kind::Expired => format!("What Zeabur asked the cluster for about {what} has expired."),
+            // Nor with Zeabur's own `managed` or `changed`: the answer alone does not say why.
+            Kind::Conflict | Kind::Managed | Kind::Changed => format!(
+                "The cluster refused the request about {what}: {}",
+                status.message
+            ),
             Kind::Invalid => format!("The cluster rejected the change to {what}."),
             Kind::TooManyRequests => "The cluster asked Zeabur to slow down.".to_owned(),
             Kind::Unavailable => "The cluster did not answer in time.".to_owned(),
+            Kind::ClusterError => format!(
+                "The cluster could not complete the request about {what}: {}",
+                status.message
+            ),
             // Nor with a plan's expiry, a system namespace's refusal or a missing log, which are
             // Zeabur's.
             Kind::BadRequest
             | Kind::PlanExpired
             | Kind::SystemNamespace
+            | Kind::Refused
             | Kind::LogUnavailable
-            | Kind::Internal => {
+            | Kind::Internal
+            | Kind::Unknown => {
                 format!("The cluster answered unexpectedly about {what}.")
             }
         };
         let mut problem = Self::new(kind, detail);
         let details = status.details.as_deref().cloned().unwrap_or_default();
-        if let Some((object_kind, name)) = &details.object {
+        if !details.kind.is_empty() && !details.name.is_empty() {
+            let (object_kind, name) = (&details.kind, &details.name);
             problem.summary = problem
                 .summary
                 .with("resource", object_kind)
                 .with("name", name);
-            problem.evidence.push(Origin::object(object_kind, name));
+            problem
+                .evidence
+                .push(ObjectReference::object(object_kind, name).into());
         }
-        problem.fields = details.causes;
+        problem.fields = details
+            .causes
+            .into_iter()
+            .filter(|cause| !cause.field.is_empty())
+            .collect();
         Self {
             kubernetes: Some(status),
             ..problem
@@ -628,11 +650,11 @@ impl Problem {
         let params = &mut self.summary.params;
         params.insert("verb".to_owned(), denied.verb.clone());
         params.insert("resource".to_owned(), denied.resource.clone());
-        for (name, value) in [("name", &denied.name), ("namespace", &denied.namespace)] {
-            if let Some(value) = value {
-                params.insert(name.to_owned(), value.clone());
-            }
-        }
+        params.extend(
+            [("name", &denied.name), ("namespace", &denied.namespace)]
+                .into_iter()
+                .filter_map(|(name, value)| Some((name.to_owned(), value.clone()?))),
+        );
         self.denied = Some(denied);
     }
 
@@ -654,6 +676,7 @@ impl Problem {
         Self {
             summary,
             why: self.why,
+            code: self.code,
             evidence: self.evidence,
             fields: self.fields,
             kubernetes: self.kubernetes,
@@ -662,6 +685,7 @@ impl Problem {
             unavailable_log: self.unavailable_log,
             at: self.at,
             applied: self.applied,
+            unknown: self.unknown,
             ..Self::new(kind, self.detail)
         }
     }
@@ -671,8 +695,8 @@ impl Problem {
 mod tests {
     use super::*;
 
-    fn status(code: u16, reason: &str) -> KubernetesStatus {
-        KubernetesStatus::new(code, reason, format!("{reason} from kube-apiserver"))
+    fn status(code: u16, reason: &str) -> Status {
+        Status::new(code, reason, format!("{reason} from kube-apiserver"))
     }
 
     #[test]
@@ -694,17 +718,16 @@ mod tests {
 
     #[test]
     fn the_summary_names_the_object_and_the_refused_request() {
-        let invalid = KubernetesStatus {
-            details: Some(Box::new(StatusDetails {
-                object: Some(("Deployment".to_owned(), "web".to_owned())),
-                causes: vec![FieldCause {
-                    field: "spec.replicas".to_owned(),
-                    reason: "FieldValueInvalid".to_owned(),
-                    message: "must be greater than or equal to 0".to_owned(),
-                }],
-            })),
-            ..status(422, "Invalid")
-        };
+        let invalid = status(422, "Invalid").with_details(StatusDetails {
+            kind: "Deployment".to_owned(),
+            name: "web".to_owned(),
+            causes: vec![StatusCause {
+                field: "spec.replicas".to_owned(),
+                reason: "FieldValueInvalid".to_owned(),
+                message: "must be greater than or equal to 0".to_owned(),
+            }],
+            ..StatusDetails::default()
+        });
         let json =
             serde_json::to_value(Problem::from_kubernetes(invalid, "Deployment web")).unwrap();
         assert_eq!(
@@ -728,25 +751,66 @@ mod tests {
 
     #[test]
     fn retry_after_is_kube_apiservers_hint_on_429_and_503_only() {
-        let busy = KubernetesStatus {
+        let busy = status(429, "TooManyRequests").with_details(StatusDetails {
             retry_after_seconds: Some(3),
-            ..status(429, "TooManyRequests")
-        };
+            ..StatusDetails::default()
+        });
         assert_eq!(
             Problem::from_kubernetes(busy.clone(), "pods").retry_after(),
             Some(3)
         );
-        let forbidden = KubernetesStatus {
+        let forbidden = status(403, "Forbidden").with_details(StatusDetails {
             retry_after_seconds: Some(3),
-            ..status(403, "Forbidden")
-        };
+            ..StatusDetails::default()
+        });
         assert_eq!(
             Problem::from_kubernetes(forbidden, "pods").retry_after(),
             None
         );
         let json = serde_json::to_value(Problem::from_kubernetes(busy, "pods")).unwrap();
-        assert_eq!(json["kubernetes"]["retryAfterSeconds"], 3);
+        assert_eq!(json["kubernetes"]["details"]["retryAfterSeconds"], 3);
         assert!(json.get("reason").is_none());
+    }
+
+    /// kube-apiserver's reason reaches the client: a taken name and an expired watch are not
+    /// told as a change after the review.
+    #[test]
+    fn already_exists_and_expired_keep_their_own_kind() {
+        for (code, reason, kind, wire) in [
+            (409, "AlreadyExists", Kind::AlreadyExists, "already-exists"),
+            (410, "Expired", Kind::Expired, "expired"),
+        ] {
+            let problem = Problem::from_kubernetes(status(code, reason), "Deployment web");
+            assert_eq!(problem.kind, kind);
+            let json = serde_json::to_value(&problem).unwrap();
+            assert_eq!(json["kind"], wire);
+            assert_eq!(json["status"], code);
+            assert_eq!(json["summary"]["key"], format!("problem.summary.{wire}"));
+            assert_eq!(json["kubernetes"]["reason"], reason);
+            assert!(!problem.detail.contains("changed"), "{problem:?}");
+        }
+    }
+
+    /// A `Conflict` from kube-apiserver says what was refused and passes its message on.
+    #[test]
+    fn a_conflict_quotes_kube_apiserver_instead_of_guessing() {
+        let answer = Status::new(409, "Conflict", "Operation cannot be fulfilled");
+        let problem = Problem::from_kubernetes(answer, "Deployment web");
+        assert_eq!(problem.kind, Kind::Conflict);
+        assert!(
+            problem.detail.contains("Operation cannot be fulfilled"),
+            "{problem:?}"
+        );
+        assert!(!problem.title.contains("changed"), "{problem:?}");
+    }
+
+    /// Only `changed` names a change; every other kind's title and fix hold for any request of it.
+    #[test]
+    fn only_changed_says_it_changed() {
+        for kind in Kind::ALL {
+            let said = format!("{} {}", kind.title(), kind.fix()).to_lowercase();
+            assert_eq!(said.contains("changed"), kind == Kind::Changed, "{kind:?}");
+        }
     }
 
     #[test]
@@ -754,6 +818,26 @@ mod tests {
         assert_eq!(Kind::from_status("", 429), Kind::TooManyRequests);
         assert_eq!(Kind::from_status("Whatever", 503), Kind::Unavailable);
         assert_eq!(Kind::from_status("", 418), Kind::Internal);
+    }
+
+    /// A webhook with no running pod fails the request with `500 InternalError`: the cluster's
+    /// error, not Zeabur's.
+    #[test]
+    fn a_webhook_with_no_endpoints_is_the_clusters_error() {
+        let answer = Status::new(
+            500,
+            "InternalError",
+            "Internal error occurred: failed calling webhook \"mbackup.cnpg.io\": failed to call \
+             webhook: no endpoints available for service \"cnpg-webhook-service\"",
+        );
+        let problem = Problem::from_kubernetes(answer, "Backup db-now");
+        assert_eq!(problem.kind, Kind::ClusterError);
+        assert_eq!(problem.status, 500);
+        assert!(
+            problem.detail.contains("no endpoints available"),
+            "{problem:?}"
+        );
+        assert_eq!(Kind::from_status("", 501), Kind::ClusterError);
     }
 
     /// Exhaustive: a new kind does not compile until it has an index here, which is the
@@ -776,7 +860,21 @@ mod tests {
             Kind::LogUnavailable => 13,
             Kind::QuotaExceeded => 14,
             Kind::PolicyDenied => 15,
+            Kind::AlreadyExists => 16,
+            Kind::Expired => 17,
+            Kind::Changed => 18,
+            Kind::ClusterError => 19,
+            Kind::Refused => 20,
+            // Read only, never sent, so not in `Kind::ALL`.
+            Kind::Unknown => usize::MAX,
         }
+    }
+
+    #[test]
+    fn a_kind_from_a_newer_server_reads_as_unknown_and_is_never_written() {
+        let read: Kind = serde_json::from_str("\"kind-from-a-newer-server\"").unwrap();
+        assert_eq!(read, Kind::Unknown);
+        assert!(serde_json::to_string(&Kind::Unknown).is_err());
     }
 
     /// A client that does not know a kind treats it by its status; Zeabur's own refinements
@@ -786,12 +884,15 @@ mod tests {
         for (index, kind) in Kind::ALL.into_iter().enumerate() {
             assert_eq!(position(kind), index, "{kind:?}");
             let expected = match kind {
-                Kind::Managed => Kind::Conflict,
+                Kind::Managed | Kind::AlreadyExists | Kind::Changed => Kind::Conflict,
                 Kind::PlanExpired => Kind::BadRequest,
-                Kind::SystemNamespace => Kind::Invalid,
+                Kind::SystemNamespace | Kind::Refused => Kind::Invalid,
                 Kind::SignedOut => Kind::Unauthenticated,
                 Kind::QuotaExceeded | Kind::PolicyDenied => Kind::Forbidden,
-                Kind::LogUnavailable => Kind::NotFound,
+                Kind::LogUnavailable | Kind::Expired => Kind::NotFound,
+                // Only kube-apiserver's answers are read by their code, and a `500` there is the
+                // cluster's.
+                Kind::Internal => Kind::ClusterError,
                 Kind::BadRequest
                 | Kind::Unauthenticated
                 | Kind::Forbidden
@@ -800,7 +901,8 @@ mod tests {
                 | Kind::Invalid
                 | Kind::TooManyRequests
                 | Kind::Unavailable
-                | Kind::Internal => kind,
+                | Kind::ClusterError
+                | Kind::Unknown => kind,
             };
             assert_eq!(Kind::from_code(kind.status()), expected, "{kind:?}");
         }

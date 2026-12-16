@@ -1,5 +1,5 @@
 // What a service's pods use, against what they request and are limited to: live usage from
-// `GET /projects/{p}/usage` (metrics-server) and history from `.../history` (the metrics store).
+// `GET /projects/{p}/usage` (metrics-server) and history from `.../metrics` (the metrics store).
 // Requests and limits come from the pod template. Over its memory limit a container is
 // OOM-killed; over its CPU limit it is throttled, slower but not restarted [k8s-resources]. Under
 // node memory pressure, pods using more than they request are evicted first [k8s-eviction].
@@ -8,10 +8,15 @@
 // [k8s-eviction]: https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/
 import type { Schemas } from "@/api/client"
 import type { Pod, Service } from "@/model/service"
+import { memoryOf, millicoresOf, parseQuantity } from "@/lib/amount"
 
 export type ProjectUsage = Schemas.ProjectUsage
-export type ServiceHistory = Schemas.ServiceHistory
-export type Series = Schemas.PrometheusSeries
+export type ServiceMetrics = Schemas.ServiceMetrics
+/** One pod's values, one per time of the range; `null` where it had no sample. */
+export interface Series {
+  pod: string
+  values: (number | null)[]
+}
 export type Restart = Schemas.PrometheusRestart
 
 export const ranges = [
@@ -53,12 +58,12 @@ export function templateAmounts(service: Service): { requests: Amount; limits: A
   }
   return {
     requests: {
-      cpu: some((c) => c.resources?.requests?.cpuMillicores ?? undefined),
-      memory: some((c) => c.resources?.requests?.memoryBytes ?? undefined),
+      cpu: some((c) => millicoresOf(c.resources?.requests)),
+      memory: some((c) => memoryOf(c.resources?.requests)),
     },
     limits: {
-      cpu: all((c) => c.resources?.limits?.cpuMillicores ?? undefined),
-      memory: all((c) => c.resources?.limits?.memoryBytes ?? undefined),
+      cpu: all((c) => millicoresOf(c.resources?.limits)),
+      memory: all((c) => memoryOf(c.resources?.limits)),
     },
   }
 }
@@ -93,36 +98,98 @@ export function sumUsage(rows: Measured[]): Amount & { pods: number } {
   }
 }
 
-/** At or above this share of the memory limit a pod is close to being OOM-killed. Ours, not a
- * Kubernetes threshold. */
-export const NEAR_LIMIT = 0.9
-
 export type Note =
-  | { kind: "oom" }
-  | { kind: "memory-near-limit"; share: number }
-  | { kind: "cpu-at-limit"; share: number }
+  | { kind: "oom"; at?: string }
   | { kind: "memory-over-request" }
   | { kind: "no-sample" }
+
+/** Whether a container of the pod last stopped `OOMKilled`, over its memory limit, as the kubelet
+ * reports it, with when the latest such stop was. A container's last stop is its current run's
+ * when that has ended, else its previous run's. */
+export function outOfMemory(pod: Pod): { at?: string } | undefined {
+  let found: { at?: string } | undefined
+  for (const status of pod.containerStatuses ?? []) {
+    const stop = status.terminated ?? status.lastTermination
+    if (stop?.reason !== "OOMKilled") continue
+    const at = stop.finishedAt ?? undefined
+    if (!found || (at && (!found.at || at > found.at))) found = { at }
+  }
+  return found
+}
 
 /** What to say about one pod, worst first. */
 export function notesFor(row: Measured, requests: Amount, limits: Amount): Note[] {
   const notes: Note[] = []
-  if (row.pod.reason === "OOMKilled") notes.push({ kind: "oom" })
+  const oom = outOfMemory(row.pod)
+  if (oom) notes.push({ kind: "oom", ...oom })
   if (row.memory === undefined) {
     notes.push({ kind: "no-sample" })
     return notes
   }
-  if (limits.memory && row.memory / limits.memory >= NEAR_LIMIT)
-    notes.push({ kind: "memory-near-limit", share: row.memory / limits.memory })
-  else if (!limits.memory && requests.memory && row.memory > requests.memory)
+  if (!limits.memory && requests.memory && row.memory > requests.memory)
     notes.push({ kind: "memory-over-request" })
-  if (limits.cpu && row.cpu !== undefined && row.cpu / limits.cpu >= NEAR_LIMIT)
-    notes.push({ kind: "cpu-at-limit", share: row.cpu / limits.cpu })
   return notes
+}
+
+/** A usage bar: the share of the room it fills, where the request sits, and its tone. Without a
+ * limit the room is a quarter over the larger of use and request. */
+export function usageBar({
+  used,
+  request,
+  limit,
+}: {
+  used?: number
+  request?: number
+  limit?: number
+}): { share?: number; mark?: number; tone: "over" | "ok" } {
+  const room = limit ?? Math.max(request ?? 0, used ?? 0) * 1.25
+  const share = used !== undefined && room > 0 ? used / room : undefined
+  const mark = request !== undefined && room > 0 ? request / room : undefined
+  if (request && used !== undefined && used > request) return { share, mark, tone: "over" }
+  return { share, mark, tone: "ok" }
 }
 
 // ---------------------------------------------------------------------------------------------
 // History
+
+const RANGE_SECONDS: Record<Schemas.PrometheusRange, number> = {
+  "1h": 3_600,
+  "6h": 21_600,
+  "24h": 86_400,
+  "7d": 604_800,
+}
+
+/** The range's times (Unix seconds, oldest first), and CPU (millicores) and memory (bytes) per
+ * pod on them, from the samples. A pod is in a list when it has a sample of it. */
+export function seriesOf(metrics: ServiceMetrics): {
+  times: number[]
+  cpu: Series[]
+  memory: Series[]
+} {
+  const end = Math.floor(Date.parse(metrics.end) / 1000)
+  const start = end - RANGE_SECONDS[metrics.range]
+  const times: number[] = []
+  for (let time = start; time <= end; time += metrics.step) times.push(time)
+  const cpu = new Map<string, (number | null)[]>()
+  const memory = new Map<string, (number | null)[]>()
+  const put = (into: Map<string, (number | null)[]>, pod: string, at: number, value?: number) => {
+    if (value === undefined) return
+    const values = into.get(pod) ?? times.map(() => null)
+    values[at] = value
+    into.set(pod, values)
+  }
+  for (const item of metrics.items) {
+    const at = Math.round((Date.parse(item.timestamp) / 1000 - start) / metrics.step)
+    if (at < 0 || at >= times.length) continue
+    const nanocores = item.usage.cpu === undefined ? undefined : parseQuantity(item.usage.cpu, -9)
+    const bytes = item.usage.memory === undefined ? undefined : parseQuantity(item.usage.memory)
+    put(cpu, item.metadata.name, at, nanocores === undefined ? undefined : nanocores / 1e6)
+    put(memory, item.metadata.name, at, bytes)
+  }
+  const listed = (by: Map<string, (number | null)[]>) =>
+    [...by].map(([pod, values]) => ({ pod, values })).sort((a, b) => a.pod.localeCompare(b.pod))
+  return { times, cpu: listed(cpu), memory: listed(memory) }
+}
 
 /** The sum of every series at each time; `null` where none has a value. */
 export function total(series: Series[]): Series {
@@ -155,9 +222,9 @@ export const hasValues = (series: Series[]) =>
   series.some((s) => s.values.some((v) => v !== null && v !== undefined))
 
 /** The pods of a history that no longer exist (a rollout replaced them). */
-export const replaced = (history: ServiceHistory, service: Service): Set<string> => {
+export const replaced = (memory: Series[], service: Service): Set<string> => {
   const now = new Set(service.pods.map((p) => p.name))
-  return new Set(history.memory.map((s) => s.pod).filter((pod) => !now.has(pod)))
+  return new Set(memory.map((s) => s.pod).filter((pod) => !now.has(pod)))
 }
 
 /** The colours of `series`, in order: current pods take the theme's chart colours in turn (the
@@ -169,19 +236,14 @@ export function colours(series: Series[], gone: Set<string>): string[] {
   )
 }
 
-/** A service's live total and whether a measured replica runs near its memory maximum, for the
- * project's services table; nothing when no replica was measured. */
+/** A service's live total and whether a replica last stopped `OOMKilled`, for the project's
+ * services table; nothing when no replica was measured. */
 export function serviceUsage(
   service: Service,
   usage?: ProjectUsage,
-): (Amount & { pods: number; nearLimit: boolean }) | undefined {
+): (Amount & { pods: number; outOfMemory: boolean }) | undefined {
   if (!hasUsage(service) || usage?.state !== "available") return undefined
-  const rows = measured(service, usage)
-  const sum = sumUsage(rows)
+  const sum = sumUsage(measured(service, usage))
   if (sum.pods === 0) return undefined
-  const { requests, limits } = templateAmounts(service)
-  const nearLimit = rows.some((row) =>
-    notesFor(row, requests, limits).some((n) => n.kind === "memory-near-limit"),
-  )
-  return { ...sum, nearLimit }
+  return { ...sum, outOfMemory: service.pods.some((pod) => outOfMemory(pod) !== undefined) }
 }

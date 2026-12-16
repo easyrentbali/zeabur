@@ -54,7 +54,7 @@ test("an admin invites a Developer and a Viewer, who each get what their role al
     viewerLink = await invite(page, "e2e-viewer", [{ project: second, role: "viewer" }])
   })
 
-  await test.step("the Developer sees both projects' names and restarts a service in theirs", async () => {
+  await test.step("the Developer sees only their project and restarts a service in it", async () => {
     developer = await member(browser, developerLink, "e2e-developer", zeabur)
     await developer.goto("/projects")
     const main = developer.getByRole("main")
@@ -64,8 +64,9 @@ test("an admin invites a Developer and a Viewer, who each get what their role al
       timeout: 30_000,
     })
     await expect(
-      main.getByText(await shownName(developer, second), { exact: true }).first(),
+      main.getByText(/^You do not have permission to view \d+ more projects?\.$/),
     ).toBeVisible()
+    await expect(main.getByText(await shownName(developer, second), { exact: true })).toHaveCount(0)
 
     await developer.goto(servicePage(first))
     await expect(developer.getByRole("heading", { level: 1, name: service })).toBeVisible()
@@ -105,17 +106,22 @@ test("an admin invites a Developer and a Viewer, who each get what their role al
     ).toBeVisible({ timeout: 30_000 })
     const namespace = (await (
       await developer.request.get(`/api/v1/projects/${encodeURIComponent(first)}/namespace`)
-    ).json()) as { displayName?: string; canChange: string; canAdopt: string }
-    expect(namespace).toMatchObject({ displayName: name, canChange: "allowed", canAdopt: "denied" })
+    ).json()) as { displayName?: string; canChange: unknown; canAdopt: unknown }
+    expect(namespace).toMatchObject({
+      displayName: name,
+      canChange: { allowed: true },
+      canAdopt: { allowed: false, denied: true },
+    })
 
     await developer.getByRole("button", { name: "Remove", exact: true }).click()
     const help = developer.getByRole("dialog", { name: `You can't change ${first}` })
     await expect(help).toContainText("zeabur-manage")
     await help.getByRole("button", { name: "Close" }).click()
 
-    // Past the interface, the cluster's admission policy refuses the label change itself.
+    // Past the interface, the cluster's admission policy refuses the label change in the plan's
+    // dry run.
     const refused = await planAndApply(developer, first, [{ op: "unadopt" }])
-    expect(refused.stage, JSON.stringify(refused.body)).toBe("apply")
+    expect(refused.stage, JSON.stringify(refused.body)).toBe("plan")
     expect(refused.status).toBe(403)
     expect(refused.body.kind).toBe("policy-denied")
     expect(refused.body.why?.params?.policy).toBe("zeabur-project-namespace")
@@ -133,16 +139,20 @@ test("an admin invites a Developer and a Viewer, who each get what their role al
     const usage = async (project: string) =>
       (await (
         await developer.request.get(
-          `/api/v1/projects/${encodeURIComponent(project)}/services/deployment/${service}/history`,
+          `/api/v1/projects/${encodeURIComponent(project)}/services/deployment/${service}/metrics`,
         )
-      ).json()) as { state: string; source: { via: string }; unreadable: { resource: string }[] }
+      ).json()) as {
+        state: string
+        source: { via: string }
+        errors: { code: number; details?: { kind: string; name: string } }[]
+      }
     const own = await usage(first)
     expect(own.source.via).toBe("zeabur-proxy")
     expect(["available", "unavailable"]).toContain(own.state)
     const other = await usage(second)
     expect(other.state).toBe("unreadable")
-    expect(other.unreadable.map((u) => u.resource)).toEqual([
-      `metrics.proxy.zeabur.com (${second})`,
+    expect(other.errors.map((e) => [e.code, e.details?.kind, e.details?.name])).toEqual([
+      [403, "metrics.proxy.zeabur.com", second],
     ])
     await developer.context().close()
   })
@@ -158,27 +168,34 @@ test("an admin invites a Developer and a Viewer, who each get what their role al
 
     const namespace = (await (
       await viewer.request.get(`/api/v1/projects/${encodeURIComponent(second)}/namespace`)
-    ).json()) as { role?: string; can: Record<string, string> }
+    ).json()) as {
+      role?: string
+      readOnly?: boolean | null
+      canChange: unknown
+      canReadLogs: unknown
+      canReadSecrets: unknown
+    }
     expect(namespace.role).toBe("viewer")
-    expect(namespace.can).toMatchObject({
-      deploy: "denied",
-      changeServices: "denied",
-      openTerminal: "denied",
-      readSecrets: "denied",
-      changeMembers: "denied",
+    expect(namespace.readOnly).toBe(true)
+    expect(namespace).toMatchObject({
+      canChange: { allowed: false, denied: true },
+      canReadLogs: { allowed: false, denied: true },
+      canReadSecrets: { allowed: false, denied: true },
     })
 
-    // Closed rather than missing, each with the role that opens it.
+    // Closed rather than missing, each naming the missing action and whom to ask.
     const header = viewer.locator("main header").first()
-    // Base UI's tooltip popup carries no tooltip role; it opens outside the app's root.
-    const tip = viewer
-      .locator("body > :not(#root)")
-      .getByText("Needs Developer access", { exact: true })
-    for (const name of ["Restart", "Terminal"]) {
+    for (const [name, action] of [
+      ["Restart", "change services"],
+      ["Terminal", "open a terminal"],
+    ]) {
+      const reason = `You don't have permission to ${action} here. Ask a project admin.`
+      // Base UI's tooltip popup carries no tooltip role; it opens outside the app's root.
+      const tip = viewer.locator("body > :not(#root)").getByText(reason, { exact: true })
       const button = viewer.getByRole("button", { name, exact: true })
       await expect(header.locator(button)).toBeDisabled({ timeout: 30_000 })
       const closed = header.locator("span[tabindex='0']").filter({ has: button })
-      await expect(closed).toContainText("Needs Developer access")
+      await expect(closed).toContainText(reason)
       await closed.hover()
       await expect(tip).toBeVisible()
       await viewer.mouse.move(0, 0)
@@ -189,7 +206,7 @@ test("an admin invites a Developer and a Viewer, who each get what their role al
     await header.getByRole("button", { name: "More" }).click()
     const remove = viewer.getByRole("menuitem", { name: /^Delete/ })
     await expect(remove).toHaveAttribute("aria-disabled", "true")
-    await expect(remove).toContainText("Needs Developer access")
+    await expect(remove).toContainText("Ask a project admin.")
     await viewer.keyboard.press("Escape")
 
     await viewer.goto(`/projects/${encodeURIComponent(second)}`)

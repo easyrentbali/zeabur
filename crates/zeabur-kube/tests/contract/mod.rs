@@ -4,16 +4,29 @@
 //! suite is what makes that trust checked rather than assumed [swe-doubles].
 //!
 //! Each behaviour takes a [`Cluster`] acting as a person who may get, create and patch
-//! ConfigMaps and Deployments, and delete ConfigMaps, in `namespace`, which starts empty.
+//! ConfigMaps and Deployments, and list, watch and delete ConfigMaps, in `namespace`, which starts
+//! empty. The Secret behaviour also needs `get`, `list` and `create` on Secrets.
 //!
 //! [swe-doubles]: https://abseil.io/resources/swe-book/html/ch13.html
 
+use std::time::Duration;
+
+use base64::Engine as _;
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
-use zeabur_core::json_patch::apply_patch;
-use zeabur_core::problem::KubernetesStatus;
+use zeabur_core::problem::Status;
 use zeabur_kube::{
-    Cluster, ClusterError, ClusterExt as _, ObjectTarget, Preconditions, WriteBody, WriteRequest,
+    Cluster, ClusterError, ClusterExt as _, ObjectTarget, Preconditions, ResourceRef, WriteBody,
+    WriteRequest,
 };
+
+/// `document` with the JSON Patch `operations` applied.
+fn applied(document: &Value, operations: &Value) -> Value {
+    let patch: json_patch::Patch = serde_json::from_value(operations.clone()).unwrap();
+    let mut out = document.clone();
+    json_patch::patch(&mut out, &patch).unwrap();
+    out
+}
 
 fn target(
     namespace: &str,
@@ -142,7 +155,7 @@ fn content(object: &Value) -> Value {
 }
 
 /// kube-apiserver's answer, or a panic naming what came instead.
-fn answer(result: Result<zeabur_kube::Written, ClusterError>) -> KubernetesStatus {
+fn answer(result: Result<zeabur_kube::Written, ClusterError>) -> Status {
     match result {
         Err(ClusterError::Status(status)) => status,
         other => panic!("a status answer: {other:?}"),
@@ -177,7 +190,7 @@ pub(crate) async fn a_patch_whose_tests_hold_is_stored_as_computed(
         .await
         .expect("patch");
     let after = stored(cluster, &settings).await;
-    let computed = apply_patch(&before, operations.as_array().unwrap()).unwrap();
+    let computed = applied(&before, &operations);
     assert_eq!(content(&after), content(&computed));
     let version = text(&after, "/metadata/resourceVersion");
     assert_eq!(written.resource_version.as_deref(), Some(version.as_str()));
@@ -200,7 +213,7 @@ pub(crate) async fn a_patch_whose_tests_hold_is_stored_as_computed(
         .await
         .expect("patch");
     let after = stored(cluster, &web).await;
-    let computed = apply_patch(&before, operations.as_array().unwrap()).unwrap();
+    let computed = applied(&before, &operations);
     assert_eq!(content(&after), content(&computed));
     assert_eq!(generation(&after), generation(&before) + 1);
 
@@ -237,7 +250,7 @@ pub(crate) async fn a_test_that_fails_refuses_the_write_and_stores_nothing(
     for operations in stale {
         let answer = answer(cluster.write(&patch(&settings, operations)).await);
         assert_eq!((answer.code, answer.reason.as_str()), (422, "Invalid"));
-        assert!(!answer.names_invalid_field, "{answer:?}");
+        assert!(!answer.names_invalid_field(), "{answer:?}");
     }
     assert_eq!(stored(cluster, &settings).await, before);
 
@@ -249,7 +262,7 @@ pub(crate) async fn a_test_that_fails_refuses_the_write_and_stores_nothing(
     ]);
     let answer = answer(cluster.write(&patch(&web, operations)).await);
     assert_eq!((answer.code, answer.reason.as_str()), (422, "Invalid"));
-    assert!(!answer.names_invalid_field, "{answer:?}");
+    assert!(!answer.names_invalid_field(), "{answer:?}");
     let after = stored(cluster, &web).await;
     assert_eq!(after.pointer("/spec/replicas"), Some(&json!(0)));
     assert_eq!(generation(&after), generation(&before));
@@ -325,7 +338,7 @@ pub(crate) async fn a_dry_run_validates_strictly_and_stores_nothing(
             .await;
         let answer = answer(patched);
         assert_eq!((answer.code, answer.reason.as_str()), (422, "Invalid"));
-        assert!(answer.names_invalid_field, "{answer:?}");
+        assert!(answer.names_invalid_field(), "{answer:?}");
     }
 
     assert_eq!(stored(cluster, &settings).await, before);
@@ -382,6 +395,51 @@ pub(crate) async fn of_concurrent_patches_of_one_version_exactly_one_is_stored(
     assert_eq!(text(&after, "/data/a"), format!("plan {}", winners[0]));
 }
 
+/// Given a ConfigMap and a watch of it, when it is patched and then deleted, then the watch
+/// shows it as it was, then as patched, then gone.
+pub(crate) async fn a_watch_follows_an_object_until_it_is_deleted(
+    cluster: &impl Cluster,
+    namespace: &str,
+) {
+    let settings = config_map(namespace, "settings");
+    new_config_map(cluster, &settings, json!({"a": "1"})).await;
+    let resource = settings.resource();
+    let mut states = cluster.watch_object(
+        &resource,
+        settings.namespace(),
+        &settings.name,
+        Duration::from_secs(60),
+    );
+    let mut next = async || {
+        tokio::time::timeout(Duration::from_secs(30), states.next())
+            .await
+            .expect("a state within 30 s")
+            .expect("the watch goes on")
+            .expect("a state")
+            .map(|object| serde_json::to_value(object).expect("JSON"))
+    };
+    let first = next().await.expect("the ConfigMap");
+    assert_eq!(text(&first, "/data/a"), "1");
+    cluster
+        .write(&patch(
+            &settings,
+            json!([{"op": "replace", "path": "/data/a", "value": "2"}]),
+        ))
+        .await
+        .expect("patch the ConfigMap");
+    let patched = next().await.expect("the patched ConfigMap");
+    assert_eq!(text(&patched, "/data/a"), "2");
+    cluster
+        .write(&write(
+            &settings,
+            WriteBody::Delete(Preconditions::default()),
+            false,
+        ))
+        .await
+        .expect("delete the ConfigMap");
+    assert_eq!(next().await, None);
+}
+
 /// Given a ConfigMap, when it is deleted with a `uid` or `resourceVersion` precondition it no
 /// longer meets, then the deletion is refused with `409 Conflict` and it stays; a dry run that
 /// meets them keeps it too; a deletion that meets them takes it away, and deleting it again is
@@ -399,6 +457,7 @@ pub(crate) async fn a_deletion_keeps_to_its_preconditions(cluster: &impl Cluster
                 uid: Some(uid.to_owned()),
                 resource_version: Some(version.to_owned()),
                 grace_period_seconds: None,
+                foreground: false,
             }),
             dry_run,
         )
@@ -423,4 +482,140 @@ pub(crate) async fn a_deletion_keeps_to_its_preconditions(cluster: &impl Cluster
     assert_eq!(read(cluster, &settings).await, Ok(None));
     let again = status(cluster.write(&delete(&uid, &version, false)).await);
     assert_eq!(again.0, 404, "{again:?}");
+}
+
+/// Given a Secret with a type and two keys, when it is read as any other object (a list, a get
+/// and a typed list), then its type and keys are there and no value is, in plain text or in the
+/// base64 kube-apiserver stores; the person's explicit request for its values returns them.
+pub(crate) async fn a_secret_read_generically_keeps_its_keys_but_not_its_values(
+    cluster: &impl Cluster,
+    namespace: &str,
+) {
+    let secret = target(namespace, "v1", "Secret", "secrets", "db");
+    let body = json!({"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+        "metadata": {"name": "db"},
+        "stringData": {"password": "hunter2-value", "user": "admin-value"}});
+    cluster
+        .write(&write(&secret, WriteBody::Create(body), false))
+        .await
+        .expect("create the Secret");
+
+    let resource = ResourceRef::new("", "v1", "secrets", "Secret");
+    let listed = cluster
+        .list_objects(&resource, Some(namespace))
+        .await
+        .expect("list the Secrets")
+        .expect("Secrets are served");
+    let got = cluster
+        .get_object(&resource, Some(namespace), "db")
+        .await
+        .expect("get the Secret")
+        .expect("Secrets are served");
+    let typed = cluster
+        .list::<k8s_openapi::api::core::v1::Secret>(Some(namespace))
+        .await
+        .expect("list the Secrets as Secrets");
+
+    let texts = [
+        serde_json::to_string(&listed).unwrap(),
+        serde_json::to_string(&got).unwrap(),
+        serde_json::to_string(&typed).unwrap(),
+    ];
+    for value in ["hunter2-value", "admin-value"] {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(value);
+        for text in &texts {
+            assert!(!text.contains(value) && !text.contains(&encoded), "{text}");
+        }
+    }
+    let [only] = listed.as_slice() else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(only.data["type"], "Opaque");
+    let keys = |object: &zeabur_kube::DynamicObject| -> Vec<String> {
+        object.data["data"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    };
+    assert_eq!(keys(only), ["password", "user"]);
+    assert_eq!(keys(&got), ["password", "user"]);
+    assert_eq!(typed.len(), 1);
+    assert_eq!(typed[0].type_.as_deref(), Some("Opaque"));
+    assert_eq!(
+        typed[0].data.as_ref().map(std::collections::BTreeMap::len),
+        Some(2)
+    );
+
+    let revealed = cluster
+        .reveal_secret(namespace, "db")
+        .await
+        .expect("reveal the Secret");
+    assert_eq!(revealed["password"], b"hunter2-value");
+    assert_eq!(revealed["user"], b"admin-value");
+}
+
+/// Given a ConfigMap whose field another manager applied, when Zeabur applies another value
+/// without `force`, then kube-apiserver refuses it with `409 Conflict` and a
+/// `FieldManagerConflict` cause that names the field and the manager [k8s-ssa-conflicts]; a dry
+/// run is refused too. A forced apply writes the value and takes the field over, so a later apply
+/// without `force` passes.
+///
+/// [k8s-ssa-conflicts]: https://kubernetes.io/docs/reference/using-api/server-side-apply/#conflicts
+pub(crate) async fn an_apply_conflicts_on_a_field_another_manager_owns_until_it_is_forced(
+    cluster: &impl Cluster,
+    namespace: &str,
+) {
+    let target = config_map(namespace, "owned");
+    let body = |mode: &str| {
+        json!({"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "owned", "namespace": namespace}, "data": {"mode": mode}})
+    };
+    let as_other = WriteBody::ApplyAs {
+        field_manager: "contract-other",
+        object: body("fast"),
+        force: false,
+    };
+    cluster
+        .write(&write(&target, as_other, false))
+        .await
+        .expect("the other manager applies");
+
+    for dry_run in [true, false] {
+        let refused = answer(
+            cluster
+                .write(&write(&target, WriteBody::Apply(body("slow")), dry_run))
+                .await,
+        );
+        assert_eq!((refused.code, refused.reason.as_str()), (409, "Conflict"));
+        let cause = refused
+            .causes()
+            .iter()
+            .find(|c| c.reason == "FieldManagerConflict")
+            .expect("a FieldManagerConflict cause");
+        assert_eq!(cause.field, ".data.mode");
+        assert!(
+            cause
+                .message
+                .starts_with("conflict with \"contract-other\""),
+            "{cause:?}"
+        );
+    }
+    assert_eq!(text(&stored(cluster, &target).await, "/data/mode"), "fast");
+
+    let forced = WriteBody::ApplyAs {
+        field_manager: zeabur_kube::FIELD_MANAGER,
+        object: body("slow"),
+        force: true,
+    };
+    cluster
+        .write(&write(&target, forced, false))
+        .await
+        .expect("the forced apply");
+    assert_eq!(text(&stored(cluster, &target).await, "/data/mode"), "slow");
+    cluster
+        .write(&write(&target, WriteBody::Apply(body("slower")), false))
+        .await
+        .expect("Zeabur owns the field now");
 }

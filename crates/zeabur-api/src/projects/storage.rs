@@ -7,26 +7,29 @@
 //! How a class behaves comes from its provisioner [k8s-sc]: k3s's local-path provisioner keeps a
 //! volume in a directory of one node and pins it there with the PersistentVolume's node affinity
 //! [local-path]; Longhorn keeps replicas on several nodes and runs a volume's engine on the node
-//! of the pod that uses it [longhorn].
+//! of the pod that uses it [longhorn], unless its class asks for one replica with
+//! `dataLocality: strict-local`, which keeps the one replica on the engine's node
+//! [longhorn-locality].
 //!
 //! [k8s-sc]: https://kubernetes.io/docs/concepts/storage/storage-classes/
 //! [local-path]: https://github.com/rancher/local-path-provisioner/blob/master/README.md
 //! [longhorn]: https://longhorn.io/docs/1.9.0/concepts/
+//! [longhorn-locality]: https://longhorn.io/docs/1.9.0/high-availability/data-locality/
 
-use axum::Json;
-use axum::extract::Path;
+use std::collections::BTreeMap;
+
 use serde::Serialize;
-use serde_json::Value;
 use utoipa::ToSchema;
-use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem};
-use zeabur_kube::k8s_openapi::api::core::v1::PersistentVolumeClaim;
+use zeabur_core::problem::{Kind, Problem, Status};
+use zeabur_kube::k8s_openapi::api::core::v1::{PersistentVolume, PersistentVolumeClaim};
 use zeabur_kube::k8s_openapi::api::storage::v1::StorageClass;
 use zeabur_kube::{Cluster, ClusterExt, ResourceRef};
-use zeabur_model::Origin;
+use zeabur_model::ObjectReference;
+use zeabur_modules::{Reading, longhorn};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path};
 use crate::handlers::Person;
-use crate::views::UnreadableView;
 
 /// The annotation marking the cluster's default `StorageClass` [k8s-default-class].
 ///
@@ -36,12 +39,13 @@ const DEFAULT_CLASS: &str = "storageclass.kubernetes.io/is-default-class";
 /// The node label a local volume's node affinity names its node by.
 const HOSTNAME: &str = "kubernetes.io/hostname";
 
-/// What kind of disk a `StorageClass` gives, from its provisioner.
+/// What kind of disk a `StorageClass` gives, from its provisioner and its parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum StorageKind {
     /// A directory or disk of one node (`rancher.io/local-path`, `openebs.io/local`,
-    /// `kubernetes.io/no-provisioner`): a volume stays on the node it was made on.
+    /// `kubernetes.io/no-provisioner`), or a Longhorn class with one replica and
+    /// `dataLocality: strict-local`: a volume stays on the node it was made on.
     Local,
     /// Longhorn (`driver.longhorn.io`): copies on several nodes; a volume follows its pod.
     Replicated,
@@ -50,15 +54,23 @@ pub enum StorageKind {
 }
 
 impl StorageKind {
-    fn of(provisioner: &str) -> Self {
-        match provisioner {
+    fn of(class: &StorageClass) -> Self {
+        match class.provisioner.as_str() {
             "rancher.io/local-path" | "openebs.io/local" | "kubernetes.io/no-provisioner" => {
                 Self::Local
             }
+            "driver.longhorn.io" if strict_local(class) => Self::Local,
             "driver.longhorn.io" => Self::Replicated,
             _ => Self::Other,
         }
     }
+}
+
+/// Whether a Longhorn class keeps one replica on the node that uses the volume.
+fn strict_local(class: &StorageClass) -> bool {
+    let parameter = |key| class.parameters.as_ref().and_then(|p| p.get(key));
+    parameter("numberOfReplicas").is_some_and(|n| n == "1")
+        && parameter("dataLocality").is_some_and(|l| l == "strict-local")
 }
 
 /// A `StorageClass`.
@@ -66,7 +78,7 @@ impl StorageKind {
 #[serde(rename_all = "camelCase")]
 pub struct StorageClassView {
     /// The `StorageClass`.
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// Its name.
     pub name: String,
     /// `provisioner`.
@@ -89,7 +101,7 @@ pub struct StorageClassView {
 #[serde(rename_all = "camelCase")]
 pub struct ClaimStorage {
     /// The PersistentVolumeClaim.
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// Its name.
     pub claim: String,
     /// `spec.storageClassName`; absent when it names none.
@@ -108,6 +120,10 @@ pub struct ClaimStorage {
     /// The one node the PersistentVolume's node affinity names, by `kubernetes.io/hostname`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// Its Longhorn volume and the healthy copies of it; absent when another driver provides the
+    /// PersistentVolume or the person may not read `longhorn-system`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub longhorn: Option<longhorn::Volume>,
 }
 
 /// A project's storage.
@@ -120,9 +136,11 @@ pub struct ProjectStorage {
     pub classes: Vec<StorageClassView>,
     /// The project's PersistentVolumeClaims, by name.
     pub claims: Vec<ClaimStorage>,
+    /// The size a new disk starts at, a Kubernetes quantity.
+    pub new_disk_size: String,
     /// What could not be read: `storageclasses.storage.k8s.io`, `persistentvolumeclaims`,
     /// `persistentvolumes`.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
 }
 
 /// The `StorageClasses` a new volume of the project can use, and what each of its claims is
@@ -131,14 +149,14 @@ pub struct ProjectStorage {
 /// in `unreadable` instead of failing the answer.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/storage", tag = "projects",
     operation_id = "getProjectStorage",
-    params(("project" = String, Path, description = "The project's namespace")),
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
     responses((status = 200, body = ProjectStorage),
-              (status = 400, body = Problem, content_type = PROBLEM)))]
+              Problems<400>))]
 pub(crate) async fn get(
     Person(cluster): Person,
     Path(project): Path<String>,
 ) -> Result<Json<ProjectStorage>, ApiError> {
-    if !zeabur_plan::checks::is_dns_label(&project) {
+    if !zeabur_core::dns::is_dns_label(&project) {
         return Err(ApiError::from(Problem::new(
             Kind::BadRequest,
             format!("{project:?} is not a project's name."),
@@ -167,16 +185,17 @@ async fn read(cluster: &dyn Cluster, project: &str) -> Result<ProjectStorage, Ap
         }
     };
     claims.sort_by(|a: &ClaimStorage, b| a.claim.cmp(&b.claim));
-    let volumes = ResourceRef::new("", "v1", "persistentvolumes", "PersistentVolume");
+    let mut volumes = Vec::new();
     for claim in &mut claims {
-        let Some(name) = claim.volume.clone() else {
+        let Some(name) = claim.volume.as_deref() else {
             continue;
         };
-        match cluster.find_object(&volumes, None, &name).await {
+        match persistent_volume(cluster, name).await {
             Ok(Some(volume)) => {
-                let (pinned, node) = placement(&volume.data);
+                let (pinned, node) = placement(&volume);
                 claim.pinned = Some(pinned);
                 claim.node = node;
+                volumes.push(volume);
             }
             Ok(None) => {}
             Err(error) => {
@@ -185,18 +204,67 @@ async fn read(cluster: &dyn Cluster, project: &str) -> Result<ProjectStorage, Ap
             }
         }
     }
+    let longhorn = longhorn_volumes(cluster, &volumes).await?;
+    for claim in &mut claims {
+        claim.longhorn = claim
+            .volume
+            .as_ref()
+            .and_then(|name| longhorn.get(name))
+            .cloned();
+    }
     Ok(ProjectStorage {
         id: format!("projects/{project}/storage"),
         classes,
         claims,
-        unreadable,
+        new_disk_size: zeabur_model::starting::DISK.to_owned(),
+        errors: unreadable,
     })
 }
 
-fn refused(error: zeabur_kube::ClusterError, resource: &str) -> Result<UnreadableView, ApiError> {
+/// The PersistentVolume `name`, read as the person.
+pub(crate) async fn persistent_volume(
+    cluster: &dyn Cluster,
+    name: &str,
+) -> Result<Option<PersistentVolume>, zeabur_kube::ClusterError> {
+    let found = cluster
+        .find_object(&ResourceRef::of::<PersistentVolume>(), None, name)
+        .await?;
+    Ok(found.map(|volume| volume.try_parse::<PersistentVolume>().unwrap_or_default()))
+}
+
+/// The Longhorn volume of each of `persistent_volumes`, by PersistentVolume name. Longhorn is
+/// read only when one of them is Longhorn's. It is empty when Longhorn is not installed or the
+/// person may not read `longhorn-system`: the volumes then show without these details, and this
+/// is no error.
+pub(crate) async fn longhorn_volumes(
+    cluster: &dyn Cluster,
+    persistent_volumes: &[PersistentVolume],
+) -> Result<BTreeMap<String, longhorn::Volume>, ApiError> {
+    if !persistent_volumes.iter().any(longhorn::is_longhorn) {
+        return Ok(BTreeMap::new());
+    }
+    let read = |what| crate::cluster::modules::read_in(cluster, what, Some(longhorn::NAMESPACE));
+    let (volumes, replicas) =
+        futures_util::future::try_join(read(&longhorn::VOLUMES), read(&longhorn::REPLICAS))
+            .await
+            .map_err(|e| ApiError::from(e.into_problem("volumes.longhorn.io")))?;
+    let (Reading::Objects(volumes), Reading::Objects(replicas)) = (volumes, replicas) else {
+        return Ok(BTreeMap::new());
+    };
+    let volumes = longhorn::volumes(&volumes, &replicas);
+    Ok(persistent_volumes
+        .iter()
+        .filter_map(|pv| {
+            let name = pv.metadata.name.clone()?;
+            longhorn::of_persistent_volume(pv, &volumes).map(|v| (name, v.clone()))
+        })
+        .collect())
+}
+
+fn refused(error: zeabur_kube::ClusterError, resource: &str) -> Result<Status, ApiError> {
     error
         .into_unreadable(resource)
-        .map(UnreadableView::from)
+        .map(zeabur_kube::Unreadable::into_status)
         .map_err(|e| ApiError::from(e.into_problem(resource)))
 }
 
@@ -213,9 +281,9 @@ pub(crate) fn is_default(class: &StorageClass) -> bool {
 fn view(class: &StorageClass) -> StorageClassView {
     let name = class.metadata.name.clone().unwrap_or_default();
     StorageClassView {
-        origin: Origin::complete("storage.k8s.io/v1", "StorageClass", None, &name),
+        origin: ObjectReference::complete("storage.k8s.io/v1", "StorageClass", None, &name),
         name,
-        kind: StorageKind::of(&class.provisioner),
+        kind: StorageKind::of(class),
         provisioner: class.provisioner.clone(),
         default: is_default(class),
         allow_expansion: class.allow_volume_expansion == Some(true),
@@ -234,7 +302,7 @@ fn claim(project: &str, claim: &PersistentVolumeClaim) -> ClaimStorage {
     let name = claim.metadata.name.clone().unwrap_or_default();
     let spec = claim.spec.as_ref();
     ClaimStorage {
-        origin: Origin::complete("v1", "PersistentVolumeClaim", Some(project), &name),
+        origin: ObjectReference::complete("v1", "PersistentVolumeClaim", Some(project), &name),
         claim: name,
         storage_class: spec.and_then(|s| s.storage_class_name.clone()),
         capacity: claim
@@ -246,24 +314,27 @@ fn claim(project: &str, claim: &PersistentVolumeClaim) -> ClaimStorage {
         volume: spec.and_then(|s| s.volume_name.clone()),
         pinned: None,
         node: None,
+        longhorn: None,
     }
 }
 
 /// Whether a PersistentVolume is pinned by a required node affinity, and the node, when its only
 /// term names one by hostname.
-fn placement(volume: &Value) -> (bool, Option<String>) {
+fn placement(volume: &PersistentVolume) -> (bool, Option<String>) {
     let terms = volume
-        .pointer("/spec/nodeAffinity/required/nodeSelectorTerms")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
+        .spec
+        .as_ref()
+        .and_then(|s| s.node_affinity.as_ref())
+        .and_then(|a| a.required.as_ref())
+        .map_or(&[][..], |r| r.node_selector_terms.as_slice());
     let node = match terms {
-        [term] => term["matchExpressions"]
-            .as_array()
-            .into_iter()
+        [term] => term
+            .match_expressions
+            .iter()
             .flatten()
-            .find(|e| e["key"] == HOSTNAME && e["operator"] == "In")
-            .and_then(|e| match e["values"].as_array().map(Vec::as_slice) {
-                Some([one]) => one.as_str().map(str::to_owned),
+            .find(|e| e.key == HOSTNAME && e.operator == "In")
+            .and_then(|e| match e.values.as_deref() {
+                Some([one]) => Some(one.clone()),
                 _ => None,
             }),
         _ => None,
@@ -277,25 +348,56 @@ mod tests {
 
     use super::*;
 
+    fn class(provisioner: &str, parameters: &serde_json::Value) -> StorageClass {
+        let class = json!({"provisioner": provisioner, "parameters": parameters});
+        serde_json::from_value(class).unwrap()
+    }
+
     #[test]
     fn a_class_kind_follows_its_provisioner() {
-        assert_eq!(StorageKind::of("rancher.io/local-path"), StorageKind::Local);
+        let kind = |provisioner| StorageKind::of(&class(provisioner, &json!({})));
+        assert_eq!(kind("rancher.io/local-path"), StorageKind::Local);
+        assert_eq!(kind("driver.longhorn.io"), StorageKind::Replicated);
+        assert_eq!(kind("ebs.csi.aws.com"), StorageKind::Other);
+    }
+
+    #[test]
+    fn a_longhorn_class_with_one_strict_local_replica_is_local() {
+        let longhorn = |parameters| StorageKind::of(&class("driver.longhorn.io", &parameters));
         assert_eq!(
-            StorageKind::of("driver.longhorn.io"),
+            longhorn(json!({"numberOfReplicas": "1", "dataLocality": "strict-local"})),
+            StorageKind::Local
+        );
+        assert_eq!(
+            longhorn(json!({"numberOfReplicas": "1", "dataLocality": "best-effort"})),
             StorageKind::Replicated
         );
-        assert_eq!(StorageKind::of("ebs.csi.aws.com"), StorageKind::Other);
+        assert_eq!(
+            longhorn(json!({"numberOfReplicas": "3", "dataLocality": "strict-local"})),
+            StorageKind::Replicated
+        );
+    }
+
+    fn volume(value: serde_json::Value) -> PersistentVolume {
+        serde_json::from_value(value).unwrap()
     }
 
     #[test]
     fn a_local_volume_names_its_node_and_a_zonal_one_only_says_it_is_pinned() {
-        let local = json!({"spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [
-            {"matchExpressions": [{"key": HOSTNAME, "operator": "In", "values": ["vps-3"]}]}]}}}});
+        let local = volume(
+            json!({"spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": HOSTNAME, "operator": "In", "values": ["vps-3"]}]}]}}}}),
+        );
         assert_eq!(placement(&local), (true, Some("vps-3".to_owned())));
-        let zonal = json!({"spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [
+        let zonal = volume(
+            json!({"spec": {"nodeAffinity": {"required": {"nodeSelectorTerms": [
             {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In",
-                "values": ["a"]}]}]}}}});
+                "values": ["a"]}]}]}}}}),
+        );
         assert_eq!(placement(&zonal), (true, None));
-        assert_eq!(placement(&json!({"spec": {"csi": {}}})), (false, None));
+        assert_eq!(
+            placement(&volume(json!({"spec": {"csi": {}}}))),
+            (false, None)
+        );
     }
 }

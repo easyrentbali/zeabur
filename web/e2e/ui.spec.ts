@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test"
 
 import { expect, test } from "./fixtures.ts"
+import { present } from "./present.ts"
 
 // Runs on a real cluster (scripts/e2e-ui.sh) or the demo server. ZEABUR_E2E_URL: see
 // playwright.config.ts.
@@ -62,6 +63,10 @@ test("Home names the failing service across projects and lists the project", asy
   await expect(attention).toContainText("Errors in the app")
   await expect(row).not.toContainText("cluster administrator")
   if (!namespace.startsWith("kube-")) {
+    const projectSection = page.getByRole("region", { name: "Projects", exact: true })
+    const projectsTop = present(await projectSection.boundingBox(), "Projects section").y
+    const problemsTop = present(await attention.boundingBox(), "Problems section").y
+    expect(projectsTop).toBeLessThan(problemsTop)
     // Failing projects sort first.
     const projects = page.getByRole("list", { name: "Projects" })
     await expect(
@@ -184,9 +189,11 @@ test("the cluster page shows the cluster itself, and its components on their own
 
   await page.getByRole("tab", { name: "Components" }).click()
   await expect(page).toHaveURL(/\/cluster\/components$/)
-  const installed = page.getByRole("region", { name: "Installed" })
-  await expect(installed.getByRole("listitem").first()).toBeVisible()
-  await expect(page.getByRole("region", { name: "Catalog" })).toBeVisible()
+  const catalog = page.getByRole("region", { name: "Catalog" })
+  await catalog.getByRole("button", { name: /^Installed/ }).click()
+  await expect(catalog.getByRole("listitem").first()).toContainText(
+    /Installed|Failing|Incomplete|Update available|Changes to apply/,
+  )
   await page.goBack()
   await expect(page).toHaveURL(/\/cluster$/)
 })
@@ -276,6 +283,20 @@ test("the services list filters, sorts, and leads from a pod to its logs", async
   await expect(logsPod(page)).toHaveAccessibleName(`Replica ${pod}`)
 })
 
+test("the replica list on the service page opens a pod's YAML with Delete", async ({ page }) => {
+  await page.goto(`${project}/services/Deployment/${healthy}`)
+  await page
+    .getByRole("button", { name: /^Replicas \d+\/\d+$/ })
+    .first()
+    .click()
+  await page.getByRole("link", { name: `YAML of ${pod}` }).click()
+  await expect(page).toHaveURL(new RegExp(`object=core%2Fv1%2Fpods%2F${pod}`))
+  const sheet = page.getByRole("dialog")
+  await sheet.getByRole("button", { name: "YAML" }).click()
+  await expect(sheet.getByRole("button", { name: "Delete" })).toBeEnabled()
+  await expect(sheet).toContainText(`${healthy} creates a new one`)
+})
+
 test("the service page has eight tabs and an actions menu, and Logs follows a pod", async ({
   page,
 }) => {
@@ -362,7 +383,7 @@ test("each project keeps its own map zoom", async ({ page }) => {
   const mine = (await canvasZoom(page).textContent()) ?? ""
 
   await page.getByRole("button", { name: "Switch project" }).first().click()
-  await page.getByRole("button", { name: new RegExp(`^${otherProject}\\b`) }).click()
+  await page.getByRole("link", { name: new RegExp(`^${otherProject}\\b`) }).click()
   await expect(page).toHaveURL(new RegExp(`/projects/${otherProject}`))
   // The URL changes before the page does; until then the wheel would zoom the first project.
   await expect(page.getByRole("heading", { level: 1, name: otherProject })).toBeVisible()
@@ -544,13 +565,12 @@ test("Objects reads every served kind when it opens", async ({ page }) => {
   await expect(list.getByRole("button", { name: /^editor-config/ })).toBeVisible()
 })
 
-test("YAML never shows a Secret's values", async ({ page }) => {
+test("a Secret's YAML has its values in base64; a workload's YAML has none", async ({ page }) => {
   await page.goto(`${project}/objects?object=core/v1/secrets/${secret}`)
   await page.getByRole("button", { name: "YAML", exact: true }).click()
   const yaml = page.getByRole("figure", { name: `YAML of ${secret}` })
   await expect(yaml).toContainText("kind: Secret")
-  await expect(yaml).toContainText("greeting")
-  await expect(yaml).not.toContainText(secretValue)
+  await expect(yaml).toContainText(`greeting: ${btoa(secretValue)}`)
 
   await page.goto(`${project}/services/Deployment/${healthy}?tab=settings&mode=yaml`)
   const workload = page.getByRole("figure", { name: `YAML of ${healthy}` })
@@ -602,10 +622,11 @@ async function applyNow(page: Page, change: Record<string, unknown>) {
     data: { changes: [change] },
   })
   expect(plan.status()).toBe(200)
-  const { token } = (await plan.json()) as { token: string }
+  const { objects } = (await plan.json()) as { objects: Record<string, unknown>[] }
+  const writes = objects.map(({ target, write, fill, change }) => ({ target, write, fill, change }))
   const applied = await page.request.post(`/api/v1/projects/${namespace}/apply`, {
     headers,
-    data: { token },
+    data: { changes: [change], writes },
   })
   expect(applied.status()).toBe(200)
 }
@@ -685,6 +706,60 @@ test("leaving with unsaved variables asks first", async ({ page }) => {
   await expect(ask).toBeVisible()
   await ask.getByRole("button", { name: "Stay" }).click()
   await expect(panel.getByRole("textbox", { name: "Value of NOTE" })).toHaveValue("unsaved")
+})
+
+test("a variable moved to a new Secret keeps its place in env and is edited in the Secret", async ({
+  page,
+}) => {
+  await page.goto(`${project}/services/Deployment/${editor}?tab=variables`)
+  const panel = page.getByRole("tabpanel", { name: "Variables" })
+  await expect(panel).toContainText("E2E_DOTENV", { timeout: 15_000 })
+  await panel.getByRole("button", { name: "Edit", exact: true }).click()
+  await panel.getByRole("button", { name: "Move E2E_DOTENV to a secret" }).click()
+  const move = page.getByRole("dialog", { name: "Move E2E_DOTENV to a secret" })
+  await move.getByRole("combobox", { name: "Secret" }).click()
+  await page.getByRole("option", { name: "New secret" }).click()
+  await expect(move.getByRole("textbox", { name: "Name of the new secret" })).toHaveValue(
+    `${editor}-env`,
+  )
+  await move.getByRole("button", { name: "Move", exact: true }).click()
+  await expect(panel.getByText(`E2E_DOTENV in secret ${editor}-env`)).toBeVisible()
+  await panel.getByText(".env", { exact: true }).click()
+  await expect(panel.getByRole("textbox", { name: "Variables as .env" })).not.toHaveValue(
+    /E2E_DOTENV/,
+  )
+  await panel.getByText("List", { exact: true }).click()
+  await page.getByRole("button", { name: "Save", exact: true }).click()
+  await confirmPlan(page, `Save changes to ${editor}`, /^Apply/, `${editor}-env`)
+  await expect(panel.locator("#vars-secrets")).toContainText("E2E_DOTENV", { timeout: 15_000 })
+  await expect(panel).not.toContainText("a # b")
+
+  await panel.getByRole("button", { name: "Edit", exact: true }).click()
+  await expect(panel.getByRole("textbox", { name: "Value of E2E_DOTENV" })).toHaveCount(0)
+  await expect(
+    panel.getByRole("button", { name: "Move E2E_DOTENV back to the service" }),
+  ).toBeDisabled()
+  await panel.getByRole("button", { name: "Edit in the secret" }).click()
+  const sheet = page.getByRole("dialog").filter({ hasText: `${editor}-env` })
+  await expect(sheet.getByRole("textbox", { name: "E2E_DOTENV", exact: true })).toBeVisible()
+})
+
+test("a Secret's key editor hides each value until its eye is pressed", async ({ page }) => {
+  await page.goto(`${project}/services/Deployment/${healthy}?tab=variables`)
+  const panel = page.getByRole("tabpanel", { name: "Variables" })
+  await panel.getByRole("button", { name: `greeting in secret ${secret}` }).click()
+  const sheet = page.getByRole("dialog").filter({ hasText: secret })
+  const value = sheet.getByRole("textbox", { name: "greeting", exact: true })
+  await expect(value).toHaveValue("")
+  await expect(sheet).not.toContainText(secretValue)
+  await sheet.getByRole("button", { name: "Show the value of greeting" }).click()
+  await expect(value).toHaveValue(secretValue)
+  await sheet.getByRole("button", { name: "Hide the value of greeting" }).click()
+  await expect(value).toHaveValue("")
+  await value.fill("x")
+  await value.fill("")
+  await expect(sheet.getByText("No changes.")).toBeVisible()
+  await page.keyboard.press("Escape")
 })
 
 test("a ConfigMap value is edited where it lives, its key highlighted", async ({ page }) => {
@@ -909,20 +984,32 @@ test("the project's suggestions list what it misses, and a fix is planned and ap
   await expect(limits).toHaveCount(0, { timeout: 15_000 })
 })
 
-// scripts/dev-cluster.sh leaves out the installer's record, so the sheet prints the manifests.
-test("a component is installed from the server, not from the panel", async ({ page }) => {
-  await page.goto("/cluster/components?component=config-reload/reloader")
-  const sheet = page.getByRole("dialog", { name: /Reloader/ })
-  await expect(sheet).toContainText("zeaburctl components export config-reload/reloader")
-  await expect(sheet).not.toContainText("sudo zeabur-installer apply")
-  await expect(sheet.getByRole("button", { name: /install/i })).toHaveCount(0)
+test("a component's install plan lists its steps before anything is written", async ({ page }) => {
+  await page.goto("/cluster/components")
+  await page
+    .getByRole("article")
+    .filter({ has: page.getByRole("heading", { name: /Reloader$/ }) })
+    .getByRole("button")
+    .click()
+  const sheet = page.getByRole("dialog", { name: /^Install .*Reloader$/ })
+  await expect(sheet.getByText("Steps")).toBeVisible({ timeout: 30_000 })
+  await expect(sheet.getByText("Not started").first()).toBeVisible()
+  await expect(sheet.getByRole("button", { name: "Install" })).toBeEnabled()
+  await expect(sheet.getByText("zeaburctl components export reloader --format flux")).toBeVisible()
+  await expect(
+    sheet.getByText("zeaburctl components export reloader --format argocd"),
+  ).toBeVisible()
 })
 
+// `<namespace>/<name>` of a Deployment whose container has no shell.
 const noShell = env("ZEABUR_E2E_NO_SHELL")
 
 test("a service without a shell opens a debug terminal through a plan", async ({ page }) => {
   test.skip(!noShell, "ZEABUR_E2E_NO_SHELL is not set")
-  await page.goto(`${project}/services/Deployment/${noShell}?tab=logs`)
+  const [noShellNamespace, noShellName] = noShell.split("/")
+  await page.goto(
+    `/projects/${encodeURIComponent(noShellNamespace)}/services/Deployment/${noShellName}?tab=logs`,
+  )
   await page
     .getByRole("tabpanel", { name: "Logs" })
     .getByRole("button", { name: "Terminal", exact: true })
@@ -939,7 +1026,7 @@ test("a service without a shell opens a debug terminal through a plan", async ({
 test("Networking shows the short address and the full one", async ({ page }) => {
   await page.goto(`${project}/services/Deployment/${healthy}?tab=networking`)
   const panel = page.getByRole("tabpanel", { name: "Networking" })
-  const network = panel.getByRole("region", { name: "Private network" })
+  const network = panel.getByRole("region", { name: "Addresses", exact: true })
   await expect(network.getByText(`${healthy}:80`, { exact: true })).toBeVisible()
   await expect(network).toContainText(`${healthy}.${namespace}.svc.cluster.local:80`)
 })
@@ -968,6 +1055,29 @@ test("a domain waiting in the draft shows in the list, in the review, and goes w
   await added.getByRole("button", { name: "Undo" }).click()
   await expect(domains).toContainText(`${healthy} has no public domain yet`)
   await expect(page.getByText("1 change pending")).toHaveCount(0)
+})
+
+test("a port opened on another external port lists its Service with the load balancer and node addresses", async ({
+  page,
+}) => {
+  await page.goto(`${project}/services/Deployment/${healthy}?tab=networking`)
+  const services = page
+    .getByRole("tabpanel", { name: "Networking" })
+    .getByRole("region", { name: "Addresses", exact: true })
+  await services.getByRole("button", { name: "Open a port" }).click()
+  await page.getByRole("textbox", { name: "External port" }).fill("18045")
+  await page.getByRole("button", { name: "Review changes", exact: true }).click()
+  await confirmPlan(page, /^Open port \d+ of /, "Open port", "external port 18045")
+  const card = services.getByRole("listitem").filter({ hasText: `${healthy}-public-` })
+  await expect(card).toContainText("LoadBalancer", { timeout: 15_000 })
+  await expect(card).toContainText(/Opens \S+ to the internet/)
+  // Without a load balancer controller, the port waits for an address.
+  await expect(card).toContainText(/:18045|Port 18045 waits/)
+  // The cluster gives the Service a node port, open on every node.
+  await expect(card).toContainText("On the nodes")
+  await card.getByRole("button", { name: "Close port 18045" }).click()
+  await confirmPlan(page, /^Close port \d+ of /, "Close port")
+  await expect(card).toHaveCount(0, { timeout: 15_000 })
 })
 
 test("Networking shows who may reach a service, and a ready-made policy isolates it", async ({

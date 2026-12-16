@@ -1,19 +1,25 @@
 //! Resource usage against an in-memory cluster: live usage from `PodMetrics` per project and per
-//! namespace across the cluster, history from a
-//! metrics store reached through the service proxy (canned answers), disk use from the same
-//! store, and the metrics store setting, kept in a ConfigMap written as the person.
+//! namespace across the cluster, history from a metrics store reached through the service proxy
+//! (canned answers) or, in the cluster, at the default store's address after an access review, disk
+//! use from the same store, and the metrics store setting, kept in a ConfigMap written as the
+//! person.
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use zeabur_api::Settings;
-    use zeabur_core::problem::KubernetesStatus;
+    use zeabur_api::services::direct::{Read, ServiceHttp};
+    use zeabur_core::problem::Status;
     use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, Pod};
     use zeabur_kube::memory::{MemoryCluster, State};
-    use zeabur_kube::{Identity, NamespaceObjects, ServedResource, WriteBody};
+    use zeabur_kube::{Identity, NamespaceObjects, ServedResource, ServicePort, WriteBody};
 
     use crate::common::send;
     use crate::support::TestApi;
@@ -26,6 +32,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: vec!["developers".to_owned()],
+                ..Identity::default()
             },
             namespaces: vec![
                 serde_json::from_value(json!({"metadata": {"name": "shop"}})).unwrap(),
@@ -115,8 +122,57 @@ mod tests {
         });
         let usage = get(&cluster, "/api/v1/projects/shop/usage").await;
         assert_eq!(usage["state"], "unreadable");
-        assert_eq!(usage["unreadable"][0]["resource"], "pods.metrics.k8s.io");
-        assert_eq!(usage["unreadable"][0]["kubernetes"]["code"], 403);
+        assert_eq!(usage["errors"][0]["details"]["kind"], "pods");
+        assert_eq!(usage["errors"][0]["code"], 403);
+    }
+
+    #[tokio::test]
+    async fn a_pod_metrics_object_that_does_not_read_makes_usage_unavailable() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.served.push(ServedResource::readable(
+                "metrics.k8s.io",
+                "v1beta1",
+                "pods",
+                "PodMetrics",
+                true,
+            ));
+            let mut bad = pod_metrics("web-7c9d8-abcde", &json!([]));
+            bad.data["timestamp"] = json!("not a time");
+            s.dynamic.push(bad);
+        });
+        let usage = get(&cluster, "/api/v1/projects/shop/usage").await;
+        assert_eq!(usage["state"], "unavailable");
+        assert_eq!(usage["pods"], json!([]));
+    }
+
+    // zeabur-oss/zeabur#371: kube-apiserver waits about a minute on an aggregated API it cannot
+    // reach, and the pages waited with it.
+    #[tokio::test(start_paused = true)]
+    async fn a_metrics_api_that_does_not_answer_is_unavailable_after_a_few_seconds() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            for (resource, kind) in [("nodes", "NodeMetrics"), ("pods", "PodMetrics")] {
+                s.served.push(ServedResource::readable(
+                    "metrics.k8s.io",
+                    "v1beta1",
+                    resource,
+                    kind,
+                    resource == "pods",
+                ));
+                s.hanging.insert(format!("{resource}.metrics.k8s.io"));
+            }
+        });
+        for (uri, field) in [
+            ("/api/v1/cluster/nodes", "metrics"),
+            ("/api/v1/cluster/usage", "metrics"),
+            ("/api/v1/projects/shop/usage", "state"),
+        ] {
+            let start = tokio::time::Instant::now();
+            let body = get(&cluster, uri).await;
+            assert_eq!(body[field], "unavailable", "{uri}: {body}");
+            assert!(start.elapsed() < Duration::from_secs(10), "{uri}");
+        }
     }
 
     fn pod(namespace: &str, name: &str, phase: &str, resources: &Value) -> Pod {
@@ -156,6 +212,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: vec![],
+                ..Identity::default()
             },
             namespaces: vec![
                 serde_json::from_value(json!({"metadata": {"name": "shop",
@@ -216,14 +273,8 @@ mod tests {
         assert_eq!(shop["displayName"], "Shop");
         // The finished pod reserves nothing; the pod without limits adds none.
         assert_eq!(shop["pods"], 2);
-        assert_eq!(
-            shop["requests"],
-            json!({"cpuMillicores": 350, "memoryBytes": 384 << 20})
-        );
-        assert_eq!(
-            shop["limits"],
-            json!({"cpuMillicores": 1000, "memoryBytes": 512 << 20})
-        );
+        assert_eq!(shop["requests"], json!({"cpu": "350m", "memory": "384Mi"}));
+        assert_eq!(shop["limits"], json!({"cpu": "1", "memory": "512Mi"}));
         assert_eq!(shop["unlimited"], json!({"cpu": 1, "memory": 1}));
         assert!(shop.get("usage").is_none(), "unknown, not zero: {shop}");
         let lab = item(&usage, "lab");
@@ -236,7 +287,7 @@ mod tests {
             (&system["adopted"], &system["system"]),
             (&json!(false), &json!(true))
         );
-        assert_eq!(usage["totals"]["requests"]["cpuMillicores"], 550);
+        assert_eq!(usage["totals"]["requests"]["cpu"], "550m");
         assert!(usage["totals"].get("usage").is_none());
 
         cluster.update(|s| {
@@ -258,13 +309,13 @@ mod tests {
         assert_eq!(usage["window"], "15s");
         assert_eq!(
             item(&usage, "shop")["usage"],
-            json!({"cpuMillicores": 122, "memoryBytes": 300 << 20, "pods": 2})
+            json!({"cpu": "122m", "memory": "300Mi", "pods": "2"})
         );
         // Pending, so metrics-server has no sample of it.
-        assert_eq!(item(&usage, "lab")["usage"]["pods"], 0);
+        assert_eq!(item(&usage, "lab")["usage"]["pods"], "0");
         assert_eq!(
             usage["totals"]["usage"],
-            json!({"cpuMillicores": 125, "memoryBytes": 320 << 20, "pods": 3})
+            json!({"cpu": "125m", "memory": "320Mi", "pods": "3"})
         );
 
         cluster.update(|s| {
@@ -273,8 +324,8 @@ mod tests {
         });
         let usage = get(&cluster, "/api/v1/cluster/usage").await;
         assert_eq!(usage["metrics"], "unreadable");
-        assert_eq!(usage["unreadable"][0]["resource"], "pods.metrics.k8s.io");
-        assert_eq!(item(&usage, "shop")["requests"]["cpuMillicores"], 350);
+        assert_eq!(usage["errors"][0]["details"]["kind"], "pods");
+        assert_eq!(item(&usage, "shop")["requests"]["cpu"], "350m");
         assert!(item(&usage, "shop").get("usage").is_none());
     }
 
@@ -334,7 +385,7 @@ mod tests {
     /// A store with kube-state-metrics: two pods at a quarter core and 100 MiB, one of which
     /// restarted at its fourth point after an out-of-memory kill.
     #[expect(clippy::unnecessary_wraps, reason = "a `ProxyAnswer`, which may fail")]
-    fn store(path: &str) -> Result<Value, KubernetesStatus> {
+    fn store(path: &str) -> Result<Value, Status> {
         if path == "/api/v1/status/buildinfo" {
             return Ok(json!({"status": "success", "data": {"version": "2.24.0"}}));
         }
@@ -352,7 +403,7 @@ mod tests {
     }
 
     /// The same store without kube-state-metrics: no restart counts at all.
-    fn store_without_ksm(path: &str) -> Result<Value, KubernetesStatus> {
+    fn store_without_ksm(path: &str) -> Result<Value, Status> {
         let (query, ..) = range_query(path);
         if query.contains("kube_pod") {
             return Ok(
@@ -362,8 +413,8 @@ mod tests {
         store(path)
     }
 
-    fn refused(_: &str) -> Result<Value, KubernetesStatus> {
-        Err(KubernetesStatus::new(
+    fn refused(_: &str) -> Result<Value, Status> {
+        Err(Status::new(
             403,
             "Forbidden",
             "services \"vmsingle-vm-victoria-metrics-k8s-stack:8428\" is forbidden: User \"alice\" \
@@ -371,15 +422,23 @@ mod tests {
         ))
     }
 
-    fn no_endpoints(_: &str) -> Result<Value, KubernetesStatus> {
-        Err(KubernetesStatus::new(
+    fn no_endpoints(_: &str) -> Result<Value, Status> {
+        Err(Status::new(
             503,
             "ServiceUnavailable",
             "no endpoints available for service \"vmsingle-vm-victoria-metrics-k8s-stack:8428\"",
         ))
     }
 
-    const HISTORY: &str = "/api/v1/projects/shop/services/deployment/web/history";
+    const HISTORY: &str = "/api/v1/projects/shop/services/deployment/web/metrics";
+
+    fn seconds(time: &Value) -> i64 {
+        time.as_str()
+            .unwrap()
+            .parse::<zeabur_kube::k8s_openapi::jiff::Timestamp>()
+            .unwrap()
+            .as_second()
+    }
 
     #[tokio::test]
     async fn history_comes_from_the_store_as_the_person() {
@@ -397,14 +456,22 @@ mod tests {
             (history["range"].as_str(), history["step"].as_i64()),
             (Some("6h"), Some(60))
         );
-        let times = history["times"].as_array().unwrap();
-        assert_eq!(times.len(), 361);
-        assert_eq!(history["cpu"][0]["pod"], "web-7c9d8-abcde");
-        assert_eq!(history["cpu"][0]["values"][0], 250.0);
-        assert_eq!(history["memory"][1]["values"][360], 104_857_600.0);
+        let end = seconds(&history["end"]);
+        let items = history["items"].as_array().unwrap();
+        let first = &items[0];
+        assert_eq!(first["metadata"]["name"], "web-7c9d8-abcde");
+        assert_eq!(seconds(&first["timestamp"]), end - 6 * 3_600);
+        assert_eq!(first["window"], "120s");
+        assert_eq!(
+            first["usage"],
+            json!({"cpu": "250000000n", "memory": "104857600"})
+        );
+        let last = items.last().unwrap();
+        assert_eq!(last["metadata"]["name"], "web-7c9d8-fghij");
+        assert_eq!(seconds(&last["timestamp"]), end);
         assert_eq!(
             history["restarts"],
-            json!([{"pod": "web-7c9d8-abcde", "at": times[3], "oomKilled": true}])
+            json!([{"pod": "web-7c9d8-abcde", "at": end - 6 * 3_600 + 3 * 60, "oomKilled": true}])
         );
         // Zeabur's own queries, naming the project and the service's pods; the person's words
         // never reach the store.
@@ -425,7 +492,7 @@ mod tests {
         });
         let history = get(&cluster, HISTORY).await;
         assert_eq!(history["state"], "available");
-        assert_eq!(history["times"].as_array().unwrap().len(), 241);
+        assert_eq!(history["items"][0]["window"], "120s");
         assert!(history.get("restarts").is_none(), "unknown, not none");
 
         cluster.update(|s| {
@@ -433,11 +500,8 @@ mod tests {
         });
         let history = get(&cluster, HISTORY).await;
         assert_eq!(history["state"], "unreadable");
-        assert_eq!(
-            history["unreadable"][0]["resource"],
-            "services/proxy (observability/vmsingle-vm-victoria-metrics-k8s-stack)"
-        );
-        assert_eq!(history["cpu"], json!([]));
+        assert_eq!(history["errors"][0]["details"]["kind"], "services/proxy");
+        assert_eq!(history["items"], json!([]));
 
         cluster.update(|s| {
             s.proxied.insert(STORE.to_owned(), no_endpoints);
@@ -457,8 +521,8 @@ mod tests {
         let cluster = cluster();
         for uri in [
             format!("{HISTORY}?range=30d"),
-            "/api/v1/projects/shop/services/service/web/history".to_owned(),
-            "/api/v1/projects/shop/services/deployment/web%7C.*/history".to_owned(),
+            "/api/v1/projects/shop/services/service/web/metrics".to_owned(),
+            "/api/v1/projects/shop/services/deployment/web%7C.*/metrics".to_owned(),
         ] {
             let (status, body) = call(&cluster, Settings::default(), "GET", &uri, None).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
@@ -485,7 +549,10 @@ mod tests {
         assert_eq!(setting["service"], STORE);
         assert_eq!(setting["source"], "default");
         assert_eq!(setting["state"], "available");
-        assert_eq!(setting["canChange"], "denied");
+        assert_eq!(
+            setting["canChange"],
+            json!({"allowed": false, "denied": true})
+        );
         assert!(setting.get("storedIn").is_none());
         let change = json!({"service": "monitoring/prometheus-operated:9090"});
         let (status, problem) = call(
@@ -588,7 +655,7 @@ mod tests {
     /// A store scraping node-exporter, whose node is at its address, and the kubelet: vps-1's
     /// filesystem and shop's one volume, both nearly full.
     #[expect(clippy::unnecessary_wraps, reason = "a `ProxyAnswer`, which may fail")]
-    fn disk_store(path: &str) -> Result<Value, KubernetesStatus> {
+    fn disk_store(path: &str) -> Result<Value, Status> {
         let query = instant_query(path);
         let series = |name: &str, labels: Value, value: u64| {
             let mut metric = labels;
@@ -616,7 +683,7 @@ mod tests {
 
     /// A store that scrapes neither.
     #[expect(clippy::unnecessary_wraps, reason = "a `ProxyAnswer`, which may fail")]
-    fn bare_store(_: &str) -> Result<Value, KubernetesStatus> {
+    fn bare_store(_: &str) -> Result<Value, Status> {
         Ok(vector(&json!([])))
     }
 
@@ -646,7 +713,7 @@ mod tests {
         assert_eq!(
             volumes["items"],
             json!([{"claim": "data-db-0", "capacityBytes": 10, "usedBytes": 9,
-                    "availableBytes": 1}])
+                    "availableBytes": 1, "health": "warn"}])
         );
         let nodes = get(&cluster, "/api/v1/cluster/nodes").await;
         assert_eq!(nodes["disk"], "available");
@@ -682,10 +749,7 @@ mod tests {
         });
         let volumes = get(&cluster, "/api/v1/projects/shop/volumes").await;
         assert_eq!(volumes["state"], "unreadable");
-        assert_eq!(
-            volumes["unreadable"][0]["resource"],
-            "services/proxy (observability/vmsingle-vm-victoria-metrics-k8s-stack)"
-        );
+        assert_eq!(volumes["errors"][0]["details"]["kind"], "services/proxy");
         let nodes = get(&cluster, "/api/v1/cluster/nodes").await;
         assert_eq!(nodes["disk"], "unreadable");
         assert!(nodes["items"][0].get("disk").is_none());
@@ -705,5 +769,102 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// The default store at its address: what it was asked, and its answers.
+    #[derive(Default)]
+    struct AtAddress {
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl ServiceHttp for AtAddress {
+        fn get<'a>(
+            &'a self,
+            service: &'a ServicePort,
+            port: u16,
+            path_and_query: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Read> + Send + 'a>> {
+            Box::pin(async move {
+                assert_eq!(format!("{service}"), STORE);
+                assert_eq!(port, 8428);
+                self.asked.lock().unwrap().push(path_and_query.to_owned());
+                let answer = if path_and_query.contains("query_range")
+                    || path_and_query.contains("buildinfo")
+                {
+                    store(path_and_query)
+                } else {
+                    disk_store(path_and_query)
+                };
+                Read::Answer(200, answer.unwrap().to_string().into_bytes())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn in_the_cluster_the_default_store_is_read_at_its_address_after_an_access_review() {
+        const VOLUMES: &str = "/api/v1/projects/shop/volumes";
+        const NODES: &str = "/api/v1/cluster/nodes";
+        const SETTING: &str = "/api/v1/settings/metrics-store";
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.nodes = vec![
+                serde_json::from_value(json!({"metadata": {"name": "vps-1"},
+                    "status": {"conditions": [{"type": "Ready", "status": "True"}],
+                        "addresses": [{"type": "InternalIP", "address": "10.0.0.1"}]}}))
+                .unwrap(),
+            ];
+        });
+        let store = Arc::new(AtAddress::default());
+        let router = TestApi::new(&cluster)
+            .with_settings(kept())
+            .with_store_http(Arc::<AtAddress>::clone(&store))
+            .router();
+        let read = async |uri: &str| {
+            let (status, body) = send(&router, "GET", uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            body
+        };
+
+        assert_eq!(read(HISTORY).await["state"], "available");
+        assert_eq!(read(VOLUMES).await["state"], "available");
+        assert_eq!(read(NODES).await["disk"], "available");
+        assert_eq!(read(SETTING).await["state"], "available");
+        let asked = store.asked.lock().unwrap().clone();
+        for part in [
+            "container_cpu_usage_seconds_total",
+            "kubelet_volume_stats",
+            "node_filesystem",
+            "/api/v1/status/buildinfo",
+        ] {
+            assert!(asked.iter().any(|path| path.contains(part)), "{part}");
+        }
+        assert_eq!(cluster.inspect(|s| s.proxy_requests.len()), Some(0));
+
+        // Without `get` on the Service's `services/proxy`, nothing reaches the store.
+        store.asked.lock().unwrap().clear();
+        cluster.update(|s| {
+            s.refused_rights.insert("get services/proxy".to_owned());
+        });
+        let history = read(HISTORY).await;
+        assert_eq!(history["state"], "unreadable");
+        assert_eq!(history["errors"][0]["details"]["kind"], "services/proxy");
+        let volumes = read(VOLUMES).await;
+        assert_eq!(volumes["state"], "unreadable");
+        assert_eq!(volumes["errors"][0]["details"]["kind"], "services/proxy");
+        assert_eq!(read(NODES).await["disk"], "unreadable");
+        assert_eq!(read(SETTING).await["state"], "unreadable");
+        assert_eq!(store.asked.lock().unwrap().len(), 0);
+        assert_eq!(cluster.inspect(|s| s.proxy_requests.len()), Some(0));
+
+        // A store a person chose is read through the service proxy, as before.
+        cluster.update(|s| {
+            s.refused_rights.clear();
+        });
+        let change = json!({"service": "monitoring/prometheus-operated:9090"});
+        let (status, body) = send(&router, "PUT", SETTING, Some(&change)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        read(HISTORY).await;
+        assert_eq!(store.asked.lock().unwrap().len(), 0);
+        assert!(cluster.inspect(|s| s.proxy_requests.len()).unwrap() > 0);
     }
 }

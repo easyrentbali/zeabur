@@ -1,7 +1,8 @@
 import { useQuery } from "@tanstack/react-query"
-import { useId, useState } from "react"
+import { useId, useState, type ReactNode } from "react"
 import { toast } from "sonner"
 
+import { membersQuery } from "@/api/members"
 import { projectsQuery } from "@/api/queries"
 import { Frame } from "@/components/members/frame"
 import { MemberPlan, useProjectMention } from "@/components/members/member-plan"
@@ -138,8 +139,19 @@ export function AccessFields({
   )
 }
 
+/** The roles a member can be given, as the server lists them. */
+function useRoles() {
+  const t = useT()
+  const members = useQuery(membersQuery)
+  return (members.data?.assignableRoles ?? []).map((value) => ({
+    value,
+    label: t(`roles.${value}`),
+    hint: t(`roles.${value}Hint`),
+  }))
+}
+
 /** Every project with a box to pick it and, once picked, its role; a filter once there are many. */
-function ProjectPicker({
+export function ProjectPicker({
   chosen,
   onChosen,
   held,
@@ -151,6 +163,8 @@ function ProjectPicker({
   const t = useT()
   const id = useId()
   const projects = useQuery(projectsQuery)
+  const roles = useRoles()
+  const defaultRole = useQuery(membersQuery).data?.defaultRole
   const [query, setQuery] = useState("")
   const [first] = useState(() => new Set(chosen.keys()))
   const [others, setOthers] = useState(false)
@@ -169,16 +183,9 @@ function ProjectPicker({
     else next.delete(name)
     onChosen(next)
   }
-  const roles = [
-    { value: "developer" as const, label: t("roles.developer") },
-    { value: "viewer" as const, label: t("roles.viewer") },
-  ]
   return (
     <div className="flex min-w-0 flex-col gap-2">
-      <ul className="flex flex-col gap-1 type-meta text-muted-foreground">
-        <li>{t("roles.developerHint")}</li>
-        <li>{t("roles.viewerHint")}</li>
-      </ul>
+      <RoleHints roles={roles} />
       {names.length === 0 ? (
         <p className="text-muted-foreground">{t("roles.noProjects")}</p>
       ) : (
@@ -206,7 +213,7 @@ function ProjectPicker({
                     <Checkbox
                       id={`${id}-${name}`}
                       checked={role !== undefined}
-                      onCheckedChange={(checked) => pick(name, checked ? "viewer" : undefined)}
+                      onCheckedChange={(checked) => pick(name, checked ? defaultRole : undefined)}
                     />
                     <Label htmlFor={`${id}-${name}`} className="min-w-0 flex-1">
                       <ProjectLabel name={name} title={title(name)} />
@@ -225,9 +232,7 @@ function ProjectPicker({
               })
             )}
           </ul>
-          <p className="type-meta text-muted-foreground">
-            {chosen.size === 0 ? t("roles.noneChosen") : t("roles.chosen", chosen.size)}
-          </p>
+          <ChosenCount size={chosen.size} />
         </>
       )}
       <ShowOthers
@@ -235,6 +240,25 @@ function ProjectPicker({
         onShow={() => setOthers(true)}
       />
     </div>
+  )
+}
+
+function RoleHints({ roles }: { roles: { value: ProjectRole; hint: string }[] }) {
+  return (
+    <ul className="flex flex-col gap-1 type-meta text-muted-foreground">
+      {roles.map(({ value, hint }) => (
+        <li key={value}>{hint}</li>
+      ))}
+    </ul>
+  )
+}
+
+function ChosenCount({ size }: { size: number }) {
+  const t = useT()
+  return (
+    <p className="type-meta text-muted-foreground">
+      {size === 0 ? t("roles.noneChosen") : t("roles.chosen", size)}
+    </p>
   )
 }
 
@@ -319,20 +343,10 @@ export function AccessDialog({
     )
   }
   return (
-    <Frame
+    <ReviewFrame
       title={t("roles.title", name)}
-      wide
       onClose={onClose}
-      footer={
-        <>
-          <Button variant="ghost" size="sm" onClick={onClose}>
-            {t("plan.cancel")}
-          </Button>
-          <Button size="sm" onClick={() => setReviewing(true)}>
-            {t("create.review")}
-          </Button>
-        </>
-      }
+      onReview={() => setReviewing(true)}
     >
       <AccessFields
         projectRoles={projectRoles}
@@ -342,6 +356,40 @@ export function AccessDialog({
         onChosen={setChosen}
         held={held}
       />
+    </ReviewFrame>
+  )
+}
+
+/** A form in a wide dialog, with Cancel and Review changes. */
+export function ReviewFrame({
+  title,
+  onClose,
+  onReview,
+  children,
+}: {
+  title: string
+  onClose: () => void
+  onReview: () => void
+  children: ReactNode
+}) {
+  const t = useT()
+  return (
+    <Frame
+      title={title}
+      wide
+      onClose={onClose}
+      footer={
+        <>
+          <Button variant="ghost" size="sm" onClick={onClose}>
+            {t("plan.cancel")}
+          </Button>
+          <Button size="sm" onClick={onReview}>
+            {t("create.review")}
+          </Button>
+        </>
+      }
+    >
+      {children}
     </Frame>
   )
 }

@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { getRouteApi } from "@tanstack/react-router"
 import { useState } from "react"
+import ArchiveIcon from "~icons/ph/archive"
 import ListBulletsIcon from "~icons/ph/list-bullets"
 import LightbulbIcon from "~icons/ph/lightbulb"
 import TreeStructureIcon from "~icons/ph/tree-structure"
@@ -8,6 +9,13 @@ import TreeStructureIcon from "~icons/ph/tree-structure"
 import type { Schemas } from "@/api/client"
 import { projectGapsQuery, projectIncidentsQuery, projectQuery } from "@/api/queries"
 import { Segmented } from "@/components/bits"
+import {
+  CoverageState,
+  failingCoverage,
+  toolsOf,
+  useBackups,
+  type Coverage,
+} from "@/components/backups"
 import { useDatabases } from "@/components/databases"
 import { AddMenu } from "@/components/add/menu"
 import { Freshness } from "@/components/freshness"
@@ -32,27 +40,17 @@ import { groupProblems, type ProblemGroup } from "@/model/attention"
 import { mapReadable } from "@/model/layout"
 import { suggestionsOf } from "@/model/overview"
 import { projectTitle } from "@/model/project"
-import { needsAttention, statusOf, summarise, type Project, type Service } from "@/model/service"
+import { needsAttention, statusOf, type Project, type Service } from "@/model/service"
+import { projectHealth } from "@/model/service-rows"
 import { mapLayout, ProjectMap } from "@/routes/project/architecture"
 import { ProjectData, refusedPlaces, useProjectEvents } from "@/routes/project/data"
 import { NextStep } from "@/routes/project/next-step"
 import { ServicesTable } from "@/routes/project/services-table"
-import {
-  Activity,
-  Alerts,
-  Backups,
-  Databases,
-  ObjectStorageSection,
-  Domains,
-  SectionChips,
-  Storage,
-} from "@/routes/project/side"
+import { Activity, Resources } from "@/routes/project/side"
 import { projectSearch, type ProjectView } from "@/routes/search"
 
 const route = getRouteApi("/projects/$project")
 
-/** Up to this many services a phone shows each section inline rather than behind a button. */
-const FEW = 4
 /** Groups Needs attention lists before "Show all". */
 const PROBLEMS_SHOWN = 5
 const PROBLEMS_SHOWN_PHONE = 3
@@ -109,11 +107,12 @@ function ProjectBody({
 }: {
   project: string
   data: Project
-  unreadable: Schemas.UnreadableView[]
+  unreadable: Schemas.Status[]
 }) {
   const view = useView(project, data)
   const refused = refusedAmong(unreadable, refusedPlaces.services)
-  const empty = data.services.length === 0 && refused.length === 0
+  const databases = useProjectDatabases(project)
+  const empty = [data.services, databases, refused].every((list) => list.length === 0)
   const deleting = useProjectSummary(project)?.deleting ?? false
   return (
     <>
@@ -155,7 +154,7 @@ function Header({ project, data, view }: { project: string; data: Project; view?
                   {project}
                 </span>
               ) : null}
-              <HealthPill data={data} />
+              <HealthPill project={project} data={data} />
             </>
           }
           description={
@@ -208,26 +207,28 @@ function Header({ project, data, view }: { project: string; data: Project; view?
   )
 }
 
-function HealthPill({ data }: { data: Project }) {
+function useProjectDatabases(project: string) {
+  return useDatabases(project).data?.items ?? []
+}
+
+function HealthPill({ project, data }: { project: string; data: Project }) {
   const t = useT()
-  const summary = summarise(data)
-  if (summary.services === 0) return null
-  const count = (health: string) =>
-    data.services.filter((s) => statusOf(s).health === health).length
-  if (summary.health === "fail")
+  const health = projectHealth(data.services, useProjectDatabases(project))
+  if (health.services === 0) return null
+  if (health.worst === "fail")
     return (
       <StatusPill health="fail">
-        {count("warn") > 0
+        {health.warning > 0
           ? [
-              t("overview.failingCount", count("fail")),
-              t("overview.degradedCount", count("warn")),
+              t("overview.failingCount", health.failing),
+              t("overview.degradedCount", health.warning),
             ].join(t("common.sep"))
-          : t("overview.failingCount", count("fail"))}
+          : t("overview.failingCount", health.failing)}
       </StatusPill>
     )
-  if (summary.health === "warn")
-    return <StatusPill health="warn">{t("overview.degradedCount", count("warn"))}</StatusPill>
-  if (summary.health === "progress")
+  if (health.worst === "warn")
+    return <StatusPill health="warn">{t("overview.degradedCount", health.warning)}</StatusPill>
+  if (health.worst === "progress")
     return <StatusPill health="progress">{t("status.rollingOut")}</StatusPill>
   return <StatusPill health="ok">{t("overview.healthy")}</StatusPill>
 }
@@ -259,7 +260,7 @@ function Suggestions({ project, data }: { project: string; data: Project }) {
         closeLabel={t("common.close")}
       >
         <GapList gaps={items} project={project} document={data} />
-        {gaps.data && gaps.data.unreadable.length > 0 ? (
+        {gaps.data && gaps.data.errors.length > 0 ? (
           <p className="type-meta text-muted-foreground">{t("gap.unreadable")}</p>
         ) : null}
       </Drawer>
@@ -267,25 +268,41 @@ function Suggestions({ project, data }: { project: string; data: Project }) {
   )
 }
 
-function Problems({ project, services }: { project: string; services: Service[] }) {
+/** Needs attention: incidents, services by cause and failing backups, each once. `className`
+ * puts it in a page column of its own, above the map. */
+function Problems({
+  project,
+  services,
+  className,
+}: {
+  project: string
+  services: Service[]
+  className?: string
+}) {
   const incidents = useQuery(projectIncidentsQuery(project)).data?.items ?? []
   const down = takenDown(incidents)
   const groups = groupProblems(services.filter((s) => !isTakenDown(down, project, s)))
-  if (groups.length === 0 && incidents.length === 0) return null
-  return <ProblemsCard project={project} incidents={incidents} groups={groups} />
+  const backups = failingCoverage(useBackups(project).data?.coverage ?? [])
+  if (groups.length === 0 && incidents.length === 0 && backups.length === 0) return null
+  const card = (
+    <ProblemsCard project={project} incidents={incidents} groups={groups} backups={backups} />
+  )
+  return className ? <PageColumn className={className}>{card}</PageColumn> : card
 }
 
 function ProblemsCard({
   project,
   incidents,
   groups,
+  backups,
 }: {
   project: string
   incidents: Schemas.Incident[]
   groups: ProblemGroup[]
+  backups: Coverage[]
 }) {
   const t = useT()
-  const broken = groups.reduce((sum, g) => sum + g.services.length, 0)
+  const broken = groups.reduce((sum, g) => sum + g.services.length, 0) + backups.length
   return (
     <section aria-labelledby="project-problems">
       <Card variant="list">
@@ -300,7 +317,7 @@ function ProblemsCard({
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <ProblemList project={project} incidents={incidents} groups={groups} />
+          <ProblemList project={project} incidents={incidents} groups={groups} backups={backups} />
         </CardContent>
       </Card>
     </section>
@@ -311,10 +328,12 @@ function ProblemList({
   project,
   incidents,
   groups,
+  backups,
 }: {
   project: string
   incidents: Schemas.Incident[]
   groups: ProblemGroup[]
+  backups: Coverage[]
 }) {
   const t = useT()
   const phone = useMedia(PHONE)
@@ -330,6 +349,9 @@ function ProblemList({
         {shown.map((group) => (
           <ProblemGroupRow key={group.key} project={project} group={group} />
         ))}
+        {backups.map((c) => (
+          <BackupProblemRow key={`${c.target.kind}/${c.target.name}`} coverage={c} />
+        ))}
       </ul>
       {shown.length < groups.length || all ? (
         <div className="border-t border-rule px-2 py-1.5">
@@ -342,6 +364,24 @@ function ProblemList({
   )
 }
 
+function BackupProblemRow({ coverage }: { coverage: Coverage }) {
+  const t = useT()
+  return (
+    <li className="flex items-center gap-x-4 border-t border-rule px-4 py-3 first:border-t-0">
+      <ArchiveIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+          <span className="font-semibold" translate="no">
+            {coverage.target.kind === "namespace" ? t("backups.namespace") : coverage.target.name}
+          </span>
+          <CoverageState coverage={coverage} />
+        </div>
+        <span className="type-meta text-muted-foreground">{toolsOf(coverage).join(", ")}</span>
+      </div>
+    </li>
+  )
+}
+
 function MapView({
   project,
   data,
@@ -349,7 +389,7 @@ function MapView({
 }: {
   project: string
   data: Project
-  unreadable: Schemas.UnreadableView[]
+  unreadable: Schemas.Status[]
 }) {
   const search = route.useSearch()
   const navigate = route.useNavigate()
@@ -357,10 +397,9 @@ function MapView({
   const wide = useMedia(WIDE)
   const select = (id?: string) =>
     void navigate({ search: (previous) => ({ ...previous, service: id }) })
-  const broken = data.services.some((s) => needsAttention(statusOf(s)))
   const activity = (
     <div className="flex flex-col gap-7">
-      <Alerts project={project} services={data.services} />
+      <Resources project={project} data={data} unreadable={unreadable} />
       <Activity
         project={project}
         services={data.services}
@@ -372,12 +411,8 @@ function MapView({
   )
   return (
     <>
-      {broken ? (
-        <PageColumn className="mb-4 shrink-0">
-          <Problems project={project} services={data.services} />
-        </PageColumn>
-      ) : null}
-      <RefusedKinds unreadable={refusedAmong(unreadable, refusedPlaces.services)} />
+      <Problems project={project} services={data.services} className="mb-4 shrink-0" />
+      <RefusedKinds errors={refusedAmong(unreadable, refusedPlaces.services)} />
       <ProjectMap project={project} data={data} selected={search.service} onSelect={select}>
         {wide ? (
           <aside className="w-80 shrink-0 overflow-y-auto border-l border-main px-5 py-5">
@@ -397,13 +432,14 @@ function ListView({
 }: {
   project: string
   data: Project
-  unreadable: Schemas.UnreadableView[]
+  unreadable: Schemas.Status[]
 }) {
   // After Back, Forward or a link, the filter box starts again from the URL.
   const entry = useHistoryIndex()
   const typed = useLocationText((search) => projectSearch.parse(search).q ?? "")
   const events = useProjectEvents(project)
   const phone = useMedia(PHONE)
+  const databases = useProjectDatabases(project)
   const refused = (resources: readonly string[]) => refusedAmong(unreadable, resources)
   const activity = (
     <Activity
@@ -416,33 +452,24 @@ function ListView({
   )
   const services = (
     <div className="flex flex-col gap-3">
-      <RefusedKinds unreadable={refused(refusedPlaces.services)} />
-      <ServicesTable key={entry} project={project} data={data} typed={typed} />
+      <RefusedKinds errors={refused(refusedPlaces.services)} />
+      <ServicesTable
+        key={entry}
+        project={project}
+        data={data}
+        databases={databases}
+        typed={typed}
+      />
     </div>
   )
-  const side = (
-    <>
-      <Alerts project={project} services={data.services} />
-      <Domains project={project} data={data} refused={refused(refusedPlaces.routes)} />
-      <Storage project={project} data={data} refused={refused(refusedPlaces.claims)} />
-      <Databases project={project} />
-      <ObjectStorageSection project={project} />
-      <Backups project={project} />
-    </>
-  )
+  const resources = <Resources project={project} data={data} unreadable={unreadable} />
   if (phone)
     return (
       <PageColumn gap="md" className="mb-12">
         <Problems project={project} services={data.services} />
         {services}
-        {data.services.length > FEW ? (
-          <SectionChips project={project} data={data} events={events} unreadable={unreadable} />
-        ) : (
-          <>
-            {side}
-            {activity}
-          </>
-        )}
+        {resources}
+        {activity}
       </PageColumn>
     )
   return (
@@ -452,7 +479,7 @@ function ListView({
       <div className="@container">
         <div className="overview-columns">
           <div className="flex min-w-0 flex-col">{services}</div>
-          <div className="flex min-w-0 flex-col gap-7 empty:hidden">{side}</div>
+          <div className="flex min-w-0 flex-col gap-7 empty:hidden">{resources}</div>
           <div className="min-w-0">{activity}</div>
         </div>
       </div>

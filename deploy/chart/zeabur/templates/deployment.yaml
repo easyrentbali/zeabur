@@ -36,35 +36,28 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       securityContext:
-        runAsUser: 65532
-        runAsGroup: 65532
-        runAsNonRoot: true
-        # Secret volume files belong to root with mode 0440; the kubelet gives them this group.
-        fsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: zeabur
-          {{- if .Values.image.digest }}
-          image: "{{ .Values.image.repository }}@{{ .Values.image.digest }}"
-          {{- else }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
-          {{- end }}
+          image: {{ include "zeabur.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             # IPv4 and IPv6, so the pod answers in single-stack and dual-stack clusters alike.
             - name: ZEABUR_LISTEN
               value: "[::]:8080"
             - name: ZEABUR_PUBLIC_URL
-              value: {{ required "publicUrl is required" .Values.publicUrl | quote }}
+              value: {{ include "zeabur.publicUrl" . | quote }}
             {{- with .Values.clusterName }}
             - name: ZEABUR_CLUSTER_NAME
               value: {{ . | quote }}
             {{- end }}
-            {{- with .Values.domains.suffixes }}
+            {{- with include "zeabur.domainSuffixes" . }}
             - name: ZEABUR_DOMAIN_SUFFIXES
-              value: {{ join "," . | quote }}
+              value: {{ . | quote }}
             {{- end }}
             {{- with .Values.domains.clusterIssuer }}
             - name: ZEABUR_CLUSTER_ISSUER
@@ -73,17 +66,10 @@ spec:
             {{- with .Values.builds.registry }}
             - name: ZEABUR_BUILD_REGISTRY
               value: {{ . | quote }}
-            {{- if $.Values.builds.caBundle.configMap }}
-            - name: ZEABUR_BUILD_REGISTRY_CA_FILE
-              value: /etc/zeabur/registry-ca/{{ $.Values.builds.caBundle.key }}
             {{- end }}
-            {{- end }}
-            {{- if or .Values.extraTrustedCA.configMap .Values.extraTrustedCA.secret }}
-            - name: ZEABUR_EXTRA_CA_FILE
-              value: /etc/zeabur/extra-ca/{{ .Values.extraTrustedCA.key }}
-            {{- end }}
+            {{- with include "zeabur.outboundEnv" . }}{{ . | trim | nindent 12 }}{{- end }}
             - name: ZEABUR_ISSUER_URL
-              value: {{ required "issuer.url is required" $issuer.url | quote }}
+              value: {{ include "zeabur.issuerUrl" . | quote }}
             - name: ZEABUR_CLIENT_ID
               value: {{ $issuer.clientId | quote }}
             - name: ZEABUR_CLIENT_SECRET_FILE
@@ -99,6 +85,10 @@ spec:
                   fieldPath: metadata.namespace
             {{- with .Values.metricsStore.service }}
             - name: ZEABUR_METRICS_SERVICE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.logsStore.service }}
+            - name: ZEABUR_LOGS_SERVICE
               value: {{ . | quote }}
             {{- end }}
             {{- with .Values.terminal }}
@@ -139,10 +129,21 @@ spec:
             - name: ZEABUR_TELEMETRY_ENABLED
               value: "true"
             - name: ZEABUR_INSTALLATION_ID
-              value: {{ required "telemetry.installationId is required with telemetry.enabled" .Values.telemetry.installationId | quote }}
+              {{- with .Values.telemetry.installationId }}
+              value: {{ . | quote }}
+              {{- else }}
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "zeabur.installationIdConfigMap" . }}
+                  key: id
+              {{- end }}
             {{- end }}
+            - name: ZEABUR_CATALOG_URL
+              value: {{ .Values.catalog.url | quote }}
             - name: ZEABUR_UPDATE_CHECK
               value: {{ .Values.updateCheck.enabled | quote }}
+            - name: ZEABUR_TEMPLATE_FETCH
+              value: {{ .Values.templateFetch.enabled | quote }}
             - name: ZEABUR_DEPLOYMENT
               value: {{ include "zeabur.fullname" . | quote }}
             {{- if .Values.proxy.enabled }}
@@ -168,11 +169,7 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            runAsNonRoot: true
-            capabilities:
-              drop: ["ALL"]
+            {{- toYaml .Values.securityContext | nindent 12 }}
           volumeMounts:
             - name: kube-api
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
@@ -191,16 +188,7 @@ spec:
               mountPath: /etc/zeabur/issuer-ca
               readOnly: true
             {{- end }}
-            {{- if and .Values.builds.registry .Values.builds.caBundle.configMap }}
-            - name: registry-ca
-              mountPath: /etc/zeabur/registry-ca
-              readOnly: true
-            {{- end }}
-            {{- if or .Values.extraTrustedCA.configMap .Values.extraTrustedCA.secret }}
-            - name: extra-ca
-              mountPath: /etc/zeabur/extra-ca
-              readOnly: true
-            {{- end }}
+            {{- with include "zeabur.extraCaMount" . }}{{ . | trim | nindent 12 }}{{- end }}
             {{- if .Values.proxy.enabled }}
             - name: proxy-ca
               mountPath: /etc/zeabur/proxy-ca
@@ -228,7 +216,7 @@ spec:
                         fieldPath: metadata.namespace
         - name: client-secret
           secret:
-            secretName: {{ required "issuer.clientSecret.existingSecret is required" $issuer.clientSecret.existingSecret }}
+            secretName: {{ include "zeabur.clientSecret" . }}
             defaultMode: 0440
             items:
               - key: {{ $issuer.clientSecret.key }}
@@ -258,32 +246,7 @@ spec:
               - key: {{ $issuer.caBundle.key }}
                 path: {{ $issuer.caBundle.key }}
         {{- end }}
-        {{- if and .Values.builds.registry .Values.builds.caBundle.configMap }}
-        - name: registry-ca
-          configMap:
-            name: {{ .Values.builds.caBundle.configMap }}
-            items:
-              - key: {{ .Values.builds.caBundle.key }}
-                path: {{ .Values.builds.caBundle.key }}
-        {{- end }}
-        {{- with .Values.extraTrustedCA }}
-        {{- if .configMap }}
-        - name: extra-ca
-          configMap:
-            name: {{ .configMap }}
-            items:
-              - key: {{ .key }}
-                path: {{ .key }}
-        {{- else if .secret }}
-        - name: extra-ca
-          secret:
-            secretName: {{ .secret }}
-            defaultMode: 0440
-            items:
-              - key: {{ .key }}
-                path: {{ .key }}
-        {{- end }}
-        {{- end }}
+        {{- with include "zeabur.extraCaVolume" . }}{{ . | trim | nindent 8 }}{{- end }}
         {{- if .Values.proxy.enabled }}
         # Only the CA of Zeabur Proxy's certificate, not its key.
         - name: proxy-ca

@@ -2,7 +2,7 @@
 import * as z from "zod/mini"
 
 import type { Problem, Schemas } from "@/api/client"
-import { roleYaml } from "@/model/rbac"
+import { getOpenClusterToolsTerminalUrl, getOpenToolsTerminalUrl } from "@/api/zeabur"
 
 export type ServerFrame = Schemas.ServerFrame
 export type ClientFrame = Schemas.ClientFrame
@@ -84,22 +84,9 @@ export function toolsTerminalUrl(
   name: string,
 ): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:"
-  const base =
-    project === undefined ? "/api/v1/cluster" : `/api/v1/projects/${encodeURIComponent(project)}`
-  return `${scheme}//${location.host}${base}/tools/${encodeURIComponent(name)}/terminal`
-}
-
-/** Both verbs on `pods/exec`: a WebSocket handshake is a GET (RFC 6455 §4.1), so RBAC checks `get`;
- * Zeabur, `kubectl exec` and kube-apiserver from 1.31 also require `create`
- * (https://kubernetes.io/docs/reference/access-authn-authz/authorization/#determine-the-request-verb). */
-export function execRole(namespace: string, user: string): string {
-  return roleYaml({
-    name: "zeabur-terminal",
-    namespace,
-    rules: [
-      { apiGroup: "", resources: ["pods"], verbs: ["get"] },
-      { apiGroup: "", resources: ["pods/exec"], verbs: ["get", "create"] },
-    ],
-    username: user,
-  })
+  const path =
+    project === undefined
+      ? getOpenClusterToolsTerminalUrl(name)
+      : getOpenToolsTerminalUrl(project, name)
+  return `${scheme}//${location.host}${path}`
 }

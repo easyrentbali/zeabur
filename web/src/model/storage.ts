@@ -24,6 +24,16 @@ export const claimStorage = (
   claim: string,
 ): ClaimStorage | undefined => storage?.claims.find((c) => c.claim === claim)
 
+/** The usable copies of a Longhorn volume and the copies it asks for; `undefined` when the claim
+ * is not on Longhorn, Longhorn may not be read, or it does not know. */
+export function copiesOf(
+  claim: ClaimStorage | undefined,
+): { ready: number; wanted: number } | undefined {
+  const longhorn = claim?.longhorn
+  if (longhorn?.replicas == null || longhorn.robustness === "unknown") return undefined
+  return { ready: longhorn.readyReplicas, wanted: longhorn.replicas }
+}
+
 /** Whether a volume on `name` can grow; `undefined` when its class cannot be read, and the
  * cluster decides. */
 export const canGrow = (
@@ -50,7 +60,8 @@ export function placementOf(
 ): Placement | undefined {
   if (claim?.pinned === true)
     return claim.node ? { kind: "node", node: claim.node } : { kind: "pinned" }
-  if (claim?.pinned === false) return { kind: "moves" }
+  // A local Longhorn volume is not pinned by node affinity but stays with its one replica.
+  if (claim?.pinned === false && storageClass?.kind !== "local") return { kind: "moves" }
   if (storageClass?.kind === "replicated") return { kind: "moves" }
   if (storageClass?.kind !== "local") return undefined
   if (claim?.volume || podNode)
@@ -69,3 +80,20 @@ export const chosenClass = (
   storage: ProjectStorage | undefined,
   choice: string | undefined,
 ): string | undefined => (choice && choice !== defaultClass(storage)?.name ? choice : undefined)
+
+/** Static volumes only: a claim waits until someone makes a PersistentVolume for it. */
+const STATIC = "kubernetes.io/no-provisioner"
+
+/** The class a new database's volumes go on when the person picks none. With two or more
+ * instances the engine copies the data itself, so a local class that makes its own volumes, one
+ * that can grow first; else, and with no such class, the cluster's default. */
+export function databaseClass(
+  storage: ProjectStorage | undefined,
+  members: number,
+): string | undefined {
+  if (members < 2) return undefined
+  const local = offeredClasses(storage)
+    .filter((c) => c.kind === "local" && c.provisioner !== STATIC)
+    .toSorted((a, b) => Number(b.allowExpansion) - Number(a.allowExpansion))
+  return chosenClass(storage, local[0]?.name)
+}

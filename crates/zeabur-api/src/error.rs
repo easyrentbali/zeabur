@@ -1,10 +1,15 @@
 //! Problems as HTTP responses.
 
-use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use utoipa::openapi::content::ContentBuilder;
+use utoipa::openapi::response::{Response as ResponseDoc, ResponseBuilder};
+use utoipa::openapi::{Ref, RefOr};
+use utoipa::{IntoResponses, ToSchema};
 use zeabur_core::problem::{Denied, Kind, MEDIA_TYPE, Problem};
 use zeabur_kube::ClusterError;
+
+use crate::extract::Json;
 
 /// A [`Problem`] as an `application/problem+json` response.
 ///
@@ -34,6 +39,21 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// The `STATUS` response of a `#[utoipa::path]`, as an `application/problem+json` [`Problem`].
+///
+/// Write `responses(Problems<403>, Problems<404>)` for the standard problems of a route; a
+/// response only one route returns stays written at that route.
+pub(crate) struct Problems<const STATUS: u16>;
+
+impl<const STATUS: u16> IntoResponses for Problems<STATUS> {
+    fn responses() -> std::collections::BTreeMap<String, RefOr<ResponseDoc>> {
+        let schema = Ref::from_schema_name(Problem::name());
+        let content = ContentBuilder::new().schema(Some(schema)).build();
+        let response = ResponseBuilder::new().content(MEDIA_TYPE, content).build();
+        [(STATUS.to_string(), RefOr::T(response))].into()
+    }
+}
+
 /// The problem for a read of `what` that failed; on a `403` it also names the read that was
 /// refused (`denied`), as a refused write does.
 ///
@@ -46,6 +66,20 @@ pub(crate) fn read_problem(error: ClusterError, what: &str, read: Denied) -> Api
         problem.deny(read);
     }
     ApiError::from(problem)
+}
+
+/// `object` as JSON, for the body of a write.
+#[expect(
+    clippy::disallowed_types,
+    reason = "write bodies and JSON Patch operations are raw JSON"
+)]
+pub(crate) fn to_json(object: &impl serde::Serialize) -> Result<serde_json::Value, ApiError> {
+    serde_json::to_value(object).map_err(|e| {
+        ApiError::from(Problem::new(
+            Kind::Internal,
+            format!("Zeabur could not write an object as JSON: {e}"),
+        ))
+    })
 }
 
 /// `denied`, which a `SelfSubjectAccessReview` answered no to before Zeabur sent it, about
@@ -62,13 +96,7 @@ pub(crate) fn review_refusal(what: &str, denied: Denied) -> ApiError {
 /// A `list` of `resource` in `group` (empty for the core group), in `namespace` or, when that is
 /// `None`, across the cluster.
 pub(crate) fn list_read(group: &str, resource: &str, namespace: Option<&str>) -> Denied {
-    Denied {
-        verb: "list".to_owned(),
-        group: group.to_owned(),
-        resource: resource.to_owned(),
-        name: None,
-        namespace: namespace.map(str::to_owned),
-    }
+    Denied::new("list", group, resource, namespace, None)
 }
 
 /// A `get` of the object `name`; a subresource is part of `resource` (`pods/log`), as RBAC rules
@@ -76,11 +104,7 @@ pub(crate) fn list_read(group: &str, resource: &str, namespace: Option<&str>) ->
 ///
 /// [k8s-subresource]: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources
 pub(crate) fn get_read(group: &str, resource: &str, namespace: Option<&str>, name: &str) -> Denied {
-    Denied {
-        verb: "get".to_owned(),
-        name: Some(name.to_owned()),
-        ..list_read(group, resource, namespace)
-    }
+    Denied::new("get", group, resource, namespace, Some(name))
 }
 
 /// The read refused when a project's objects are refused as a whole: `zeabur-kube` answers with
@@ -98,13 +122,13 @@ pub(crate) fn list_read_of_key(key: &str) -> Denied {
 
 #[cfg(test)]
 mod tests {
-    use zeabur_core::problem::{Denied, Kind, KubernetesStatus};
+    use zeabur_core::problem::{Denied, Kind, Status};
     use zeabur_kube::ClusterError;
 
     use super::{get_read, list_read, list_read_of_key, read_problem};
 
     fn forbidden() -> ClusterError {
-        ClusterError::Status(KubernetesStatus::new(403, "Forbidden", "no"))
+        ClusterError::Status(Status::new(403, "Forbidden", "no"))
     }
 
     fn denied(read: Denied) -> Option<Denied> {
@@ -171,7 +195,7 @@ mod tests {
     #[test]
     fn other_failures_name_no_read() {
         for error in [
-            ClusterError::Status(KubernetesStatus::new(404, "NotFound", "gone")),
+            ClusterError::Status(Status::new(404, "NotFound", "gone")),
             ClusterError::Transport("reset".to_owned()),
         ] {
             let problem = read_problem(error, "it", list_read("", "pods", None)).0;

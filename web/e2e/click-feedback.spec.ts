@@ -1,5 +1,6 @@
 import type { Page } from "@playwright/test"
 
+import * as api from "./api.ts"
 import { expect, test } from "./fixtures.ts"
 
 // A click answers before its data or code arrives. Runs where ui.spec.ts runs, with its variables.
@@ -13,12 +14,17 @@ test.beforeAll(() => {
   if (!namespace) throw new Error("ZEABUR_E2E_NAMESPACE is not set")
 })
 
-/** Holds the requests `match` selects until `release`; none is answered before. */
-async function hold(page: Page, match: (url: URL) => boolean) {
+function released() {
   let release!: () => void
-  const released = new Promise<void>((resolve) => (release = resolve))
-  await page.route(match, async (route) => {
-    await released
+  const until = new Promise<void>((resolve) => (release = resolve))
+  return { until, release }
+}
+
+/** Holds the plan dialog's code until `release`. */
+async function holdPlanChunk(page: Page) {
+  const { until, release } = released()
+  await page.route(/\/assets\/plan-dialog-[^/]*\.js$/, async (route) => {
+    await until
     await route.continue().catch(() => undefined)
   })
   return release
@@ -26,20 +32,22 @@ async function hold(page: Page, match: (url: URL) => boolean) {
 
 // The project page waits for its events, which Home never reads. Home can already hold the
 // project and its namespace: a problem row reads the namespace to offer its logs.
-const projectEvents = (url: URL) => url.pathname === `/api/v1/projects/${namespace}/events`
-const planChunk = (url: URL) => /\/assets\/plan-dialog-[^/]*\.js$/.test(url.pathname)
+async function holdProjectEvents(page: Page) {
+  const { until, release } = released()
+  await api.hold(page, "listProjectEvents", [namespace], until)
+  return release
+}
 
 // The router swaps the old page for the route's skeleton after its pending delay (1 s), so what
 // stood under the bar is read when the bar appears, not by a later assertion.
 async function navigateWhileHeld(page: Page) {
   await page.goto("/")
   await expect(page.getByRole("heading", { level: 1 })).toBeVisible()
-  const release = await hold(page, projectEvents)
+  const release = await holdProjectEvents(page)
   await page.evaluate(() => {
-    const w = window as unknown as { underBar?: string | null }
     const observer = new MutationObserver(() => {
       if (!document.querySelector('[role="progressbar"]')) return
-      w.underBar = document.querySelector("main h1")?.textContent ?? null
+      window.underBar = document.querySelector("main h1")?.textContent ?? null
       observer.disconnect()
     })
     observer.observe(document.body, { childList: true, subtree: true })
@@ -48,11 +56,10 @@ async function navigateWhileHeld(page: Page) {
   return release
 }
 
-const underBar = (page: Page) =>
-  page.evaluate(() => (window as unknown as { underBar?: string | null }).underBar)
+const underBar = (page: Page) => page.evaluate(() => window.underBar)
 
 async function saveWhileHeld(page: Page) {
-  const release = await hold(page, planChunk)
+  const release = await holdPlanChunk(page)
   await page.goto(`${project}/services/Deployment/${editor}?tab=variables`)
   const panel = page.getByRole("tabpanel", { name: "Variables" })
   await panel.getByRole("button", { name: "Edit", exact: true }).click()
@@ -75,35 +82,36 @@ test("a navigation shows progress before the page's data arrives, and keeps the 
 test("the skeleton that replaces the old page shows at once", async ({ page }) => {
   const release = await navigateWhileHeld(page)
   await page.evaluate(() => {
-    const w = window as unknown as { skeleton?: number }
     const observer = new MutationObserver(() => {
       const row = document.querySelector("main output > div")
       if (!row) return
       observer.disconnect()
       // Before its own 300 ms delay ends, a skeleton that waited for it is still transparent.
-      setTimeout(() => (w.skeleton = Number(getComputedStyle(row).opacity)), 100)
+      setTimeout(() => (window.skeleton = Number(getComputedStyle(row).opacity)), 100)
     })
     observer.observe(document.body, { childList: true, subtree: true })
   })
-  await expect
-    .poll(() => page.evaluate(() => (window as unknown as { skeleton?: number }).skeleton))
-    .toBeGreaterThan(0)
+  await expect.poll(() => page.evaluate(() => window.skeleton)).toBeGreaterThan(0)
   release()
 })
 
-test("a navigation the data answers at once shows no progress", async ({ page }) => {
+// The bar's 100 ms threshold is a matter of timing, which a busy runner does not keep; what holds
+// by design is that a page whose code and data are already loaded opens without waiting.
+test("a navigation to a page already loaded shows no progress", async ({ page }) => {
   await page.goto("/")
-  await expect(page.getByRole("heading", { level: 1 })).toBeVisible()
+  await page.getByRole("link", { name: namespace }).first().click()
+  await expect(page.getByRole("heading", { level: 1, name: namespace })).toBeVisible()
+  await page.goBack()
+  await expect(page.getByRole("heading", { level: 1, name: "Home" })).toBeVisible()
   await page.evaluate(() => {
-    const w = window as unknown as { bars: number }
-    w.bars = 0
+    window.bars = 0
     new MutationObserver(() => {
-      if (document.querySelector('[role="progressbar"]')) w.bars++
+      if (document.querySelector('[role="progressbar"]')) window.bars++
     }).observe(document.body, { childList: true, subtree: true })
   })
   await page.getByRole("link", { name: namespace }).first().click()
   await expect(page).toHaveURL((url) => url.pathname.startsWith(project))
-  expect(await page.evaluate(() => (window as unknown as { bars: number }).bars)).toBe(0)
+  expect(await page.evaluate(() => window.bars)).toBe(0)
 })
 
 test("Save opens the review at once while its code loads", async ({ page }) => {

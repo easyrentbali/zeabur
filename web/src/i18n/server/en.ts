@@ -5,15 +5,18 @@ const minutes = (n: number) => `${n} ${n === 1 ? "minute" : "minutes"}`
 const words = (list: string[], and = false) => joinWords(list, ", ", and ? " and " : ", ")
 const duration = (value: string | undefined) => durationOf(value, seconds, minutes)
 
+const runTail = (p: P) =>
+  `${p.output ? ` It printed: “${p.output}”.` : ""}${p.ownerMessage ? ` The ${p.ownerKind ?? "controller"} that runs it says: “${p.ownerMessage}”.` : ""}`
+
 export const serverEn = {
   "sentence.diagnosis.crashLoop.why.backOff": (p: P) =>
     `It has restarted ${p.restarts ?? ""} times; the cluster starts it again each time, waiting longer between tries, up to 5 minutes by default.`,
   "sentence.diagnosis.crashLoop.why.exitsZero": (p: P) =>
     `A service is meant to keep running, so the cluster starts it again whenever its program ends, even cleanly (${p.restarts ?? ""} times so far).`,
   "sentence.diagnosis.runFailed.why.exitCode": (p: P) =>
-    `A run counts as failed when its program ends with an exit code other than 0; this one ended with ${p.exitCode ?? ""}.`,
+    `A run counts as failed when its program ends with an exit code other than 0; this one ended with ${p.exitCode ?? ""}.${runTail(p)}`,
   "sentence.diagnosis.runFailed.why.gaveUp": (p: P) =>
-    `${!p.backoffLimit || p.backoffLimit === "none" ? `The task gave up after its retries; the last run ended with exit code ${p.exitCode ?? ""}.` : `${p.backoffLimit === "0" ? `The task doesn't retry a failed run; this one ended with exit code ${p.exitCode ?? ""}.` : `The task gave up: it retries a failed run ${p.backoffLimit ?? ""} times, and the last one ended with exit code ${p.exitCode ?? ""} too.`}`}`,
+    `${!p.backoffLimit || p.backoffLimit === "none" ? `The task gave up after its retries; the last run ended with exit code ${p.exitCode ?? ""}.` : `${p.backoffLimit === "0" ? `The task doesn't retry a failed run; this one ended with exit code ${p.exitCode ?? ""}.` : `The task gave up: it retries a failed run ${p.backoffLimit ?? ""} times, and the last one ended with exit code ${p.exitCode ?? ""} too.`}`}${runTail(p)}`,
   "sentence.diagnosis.outOfMemory.why.limit": (p: P) =>
     `Each replica may use at most ${p.limit ?? ""} of memory; at that point the system stops it at once, and the program can't catch it.`,
   "sentence.diagnosis.outOfMemory.why.noLimit": () =>
@@ -138,6 +141,18 @@ export const serverEn = {
     `The newest event about it: ${p.event ?? ""}, “${p.note ?? ""}”.${!p.serving || p.serving === "none" ? `` : p.serving === "0" ? `` : p.serving === "1" ? ` The replica of the previous release still serves traffic.` : ` ${p.serving ?? ""} replicas of the previous release still serve traffic.`}`,
   "sentence.diagnosis.unexplained.why.noEvent": (p: P) =>
     `The cluster has recorded no event about it.${!p.serving || p.serving === "none" ? `` : p.serving === "0" ? `` : p.serving === "1" ? ` The replica of the previous release still serves traffic.` : ` ${p.serving ?? ""} replicas of the previous release still serve traffic.`}`,
+  "sentence.diagnosis.unexplained.why.jobFailed": (p: P) =>
+    `The task failed: ${p.reason ?? ""}${p.message ? `, “${p.message}”` : ""}.${p.ownerMessage ? ` The ${p.ownerKind ?? "controller"} that runs it says: “${p.ownerMessage}”.` : ""}${p.event ? ` The newest event about it: ${p.event}, “${p.note ?? ""}”.` : ""}`,
+  "sentence.diagnosis.unexplained.fix.multiAttach": (p: P) =>
+    `The old replica still holds its volume, and a volume attaches to one node at a time. In YAML, set ${p.service || "the service"}'s strategy.type to Recreate so the old replica stops first; each release then takes it offline for the seconds the new one needs to start.`,
+  "sentence.diagnosis.unexplained.fix.outOfMemory": () =>
+    "Raise the memory maximum. Usage shows how close it gets. A maximum reserves nothing, so the node needs that much memory free.",
+  "sentence.diagnosis.unexplained.fix.evictedDisk": () =>
+    "The node ran short of disk and stopped this replica. A new one starts on its own, without what the old one wrote outside a volume. Keep data on a volume and logs small, or ask a cluster administrator to free disk on that node.",
+  "sentence.diagnosis.unexplained.fix.evictedMemory": () =>
+    "The node ran short of memory and stopped this replica first. Reserve memory close to what it uses so it is stopped last. The reservation is held for it even when idle.",
+  "sentence.diagnosis.unexplained.fix.evicted": () =>
+    "The node ran short of resources and stopped this replica. A new one starts on its own. Its events say which resource ran short.",
   "sentence.diagnosis.unexplained.fix.waiting": (p: P) =>
     `Open ${p.pod ?? ""}'s events: the kubelet says there what it waits for.`,
   "sentence.diagnosis.unexplained.fix.terminated": (p: P) =>
@@ -148,6 +163,8 @@ export const serverEn = {
     `Make sure the app answers where its traffic check looks, and read ${p.pod ?? ""}'s logs.`,
   "sentence.diagnosis.unexplained.fix.phase": (p: P) => `Open ${p.pod ?? ""}'s events and logs.`,
   "sentence.diagnosis.unexplained.fix.none": (p: P) => `Open ${p.service ?? ""}'s events.`,
+  "sentence.diagnosis.unexplained.fix.jobFailed": () =>
+    "Fix what the message says, then run the task again.",
   "sentence.diagnosis.crashLoop.cause.exitCode": (p: P) =>
     `${p.container ?? ""} keeps crashing and restarting.`,
   "sentence.diagnosis.crashLoop.cause.exitsZero": (p: P) =>
@@ -187,8 +204,8 @@ export const serverEn = {
     `${p.container ?? ""} ran out of memory and was stopped.`,
   "sentence.diagnosis.outOfMemory.cause.noLimit": (p: P) =>
     `${p.container ?? ""} was stopped because the machine ran short of memory.`,
-  "sentence.diagnosis.outOfMemory.fix.limit": () =>
-    "Raise the memory maximum, or find what uses the memory.",
+  "sentence.diagnosis.outOfMemory.fix.limit": (p: P) =>
+    `Raise the memory maximum${p.limit ? ` above ${p.limit}` : ""}. Usage shows how close it gets. A maximum reserves nothing, so the node needs that much memory free.`,
   "sentence.diagnosis.outOfMemory.fix.noLimit": () =>
     "Set how much memory it reserves, and its maximum, to fit what it uses.",
   "sentence.diagnosis.imagePull.cause.notFound": (p: P) =>
@@ -196,7 +213,7 @@ export const serverEn = {
   "sentence.diagnosis.imagePull.cause.unauthorized": (p: P) =>
     `${p.container ?? ""} can't download its image: the registry refused the login.`,
   "sentence.diagnosis.imagePull.cause.rateLimited": (p: P) =>
-    `${p.container ?? ""} can't download its image: the registry limits how often it may.`,
+    `${p.container ?? ""} can't download its image: the registry's rate limit has been reached.`,
   "sentence.diagnosis.imagePull.cause.unreachable": (p: P) =>
     `${p.container ?? ""} can't download its image: the registry can't be reached.`,
   "sentence.diagnosis.imagePull.cause.invalidName": (p: P) =>
@@ -235,6 +252,10 @@ export const serverEn = {
     `Ingress ${p.ingress ?? ""} uses ${p.class ?? ""}, whose controller is no longer maintained.`,
   "sentence.gap.projectWithoutNetworkPolicy": (p: P) =>
     `Project ${p.namespace ?? ""} has no NetworkPolicy ${p.policy ?? ""}, so any replica in the cluster can reach its services.`,
+  "sentence.gap.podSecurityWarn": (p: P) =>
+    `Project ${p.namespace ?? ""} has no Pod Security warn label, so Zeabur can't show which services fall short of Strict.`,
+  "sentence.gap.storeOpen": (p: P) =>
+    `Any replica in the cluster can connect to ${p.service ?? ""} in ${p.namespace ?? ""} and read every project's history in it.`,
   "sentence.gap.retiredIngressController": (p: P) =>
     `IngressClass ${p.class ?? ""} is served by ${p.controller ?? ""}, which is no longer maintained.`,
   "sentence.gap.danglingRoute.noService": (p: P) =>
@@ -267,6 +288,10 @@ export const serverEn = {
           )}.`
     }`,
   "sentence.gap.volumeWithoutBackup": (p: P) => `Volume ${p.claim ?? ""} has no backup schedule.`,
+  "sentence.gap.degradedVolume.degraded": (p: P) =>
+    `The volume (${p.claim ?? ""}) keeps only ${p.ready ?? ""} of its ${p.replicas ?? ""} copies of data.`,
+  "sentence.gap.degradedVolume.faulted": (p: P) =>
+    `The volume (${p.claim ?? ""}) has no usable copy of its data, so no service can mount it.`,
   "sentence.gap.databaseWithoutBackup": (p: P) =>
     `Database ${p.database ?? ""} has no backup schedule.`,
   "sentence.incident.componentDown.cause.ingressController": (p: P) =>

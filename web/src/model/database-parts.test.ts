@@ -4,57 +4,84 @@ import {
   databaseEdges,
   databaseNodes,
   engineVersion,
-  foldDatabases,
   storageRows,
   versionLabel,
+  withoutDatabases,
 } from "@/model/database-parts"
+import type { Schemas } from "@/api/client"
 import type { Database } from "@/model/databases"
-import type { Claim, Project, Service } from "@/model/service"
+import type { Claim, Service } from "@/model/service"
+import * as fx from "@/test/fixtures"
 
 const mongo = {
+  kind: "PerconaServerMongoDB",
   engine: "mongodb",
   name: "mongo",
-  state: "ready",
+  status: { health: "ok", word: "ready" },
   version: "7.0.43-23",
   claims: ["mongod-data-mongo-rs0-0"],
-  app: { username: "app", database: "app", secret: "mongo-custom-user-secret", passwordKey: "app" },
+  app: {
+    username: "app",
+    database: "app",
+    secretName: "mongo-custom-user-secret",
+    passwordKey: "app",
+  },
 } as Database
 
 const pg = {
+  kind: "Cluster",
   engine: "postgresql",
   name: "pg",
-  state: "ready",
+  status: { health: "ok", word: "ready" },
   version: "17.2",
   storage: "5Gi",
   claims: ["pg-1"],
-  app: { username: "app", database: "app", secret: "pg-app", passwordKey: "password" },
+  app: {
+    username: "app",
+    database: "app",
+    secretName: "pg-app",
+    passwordKey: "password",
+  },
 } as Database
 
 const service = (name: string, fields: Partial<Service> = {}) =>
-  ({
-    kind: "Deployment",
-    name,
-    containers: [],
-    pods: [],
-    ...fields,
-  }) as unknown as Service
+  fx.service({ kind: "Deployment", name, ...fields })
+
+const owner = (kind: string, name: string, engine?: string) =>
+  fx.owner({
+    id: `${kind}/${name}`,
+    apiVersion: "example.com/v1",
+    kind,
+    metadata: { name, uid: `uid-${kind}-${name}` },
+    engine,
+  })
+
+const psmdb = owner("PerconaServerMongoDB", "mongo", "MongoDB")
+
+const ownedBy = (root: Schemas.Owner) => ({
+  ownerReferences: [{ uid: root.metadata.uid, controller: true }],
+})
 
 const rs0 = service("mongo-rs0", {
   kind: "StatefulSet",
-  managedBy: { kind: "PerconaServerMongoDB", name: "mongo", engine: "MongoDB" },
-} as Partial<Service>)
+  ...ownedBy(psmdb),
+})
 
 const reader = (name: string, secret: string) =>
   service(name, {
     containers: [
-      { name, env: [{ name: "URL", source: { kind: "Secret", name: secret, key: "uri" } }] },
+      fx.container({
+        name,
+        env: [fx.envVar({ name: "URL", source: { kind: "Secret", name: secret, key: "uri" } })],
+      }),
     ],
-  } as unknown as Partial<Service>)
+  })
 
 const api = reader("api", "pg-app")
 const editor = reader("editor", "mongo-custom-user-secret")
 
-const project = {
+const project = fx.project({
+  owners: [psmdb],
   services: [api, editor, rs0],
   connections: [
     {
@@ -70,8 +97,7 @@ const project = {
       evidence: [],
     },
   ],
-  resources: [],
-} as unknown as Project
+})
 
 const claim = (name: string, services: Service[], fields: Partial<Claim> = {}): Claim => ({
   name,
@@ -82,14 +108,31 @@ const claim = (name: string, services: Service[], fields: Partial<Claim> = {}): 
 
 describe("a database's own workloads", () => {
   test("are not services of the project, nor ends of its connections", () => {
-    const folded = foldDatabases(project)
-    expect(folded.services.map((s) => s.name)).toStrictEqual(["api", "editor"])
-    expect(folded.connections.map((c) => c.to.name)).toStrictEqual(["editor"])
+    const rest = withoutDatabases(project)
+    expect(rest.services.map((s) => s.name)).toStrictEqual(["api", "editor"])
+    expect(rest.connections.map((c) => c.to.name)).toStrictEqual(["editor"])
+  })
+
+  test("are found whatever their labels, under an owner that is not a database", () => {
+    const backup = {
+      ...owner("Backup", "nightly"),
+      metadata: { name: "nightly", uid: "b" },
+    }
+    const job = service("nightly", {
+      kind: "Job",
+      ownerReferences: [{ uid: "b", controller: true }],
+    })
+    const plain = {
+      ...project,
+      owners: [psmdb, backup],
+      services: [api, job, rs0],
+    }
+    expect(withoutDatabases(plain).services.map((s) => s.name)).toStrictEqual(["api", "nightly"])
   })
 
   test("leave a project without any as it is", () => {
     const plain = { ...project, services: [api], connections: [] }
-    expect(foldDatabases(plain)).toBe(plain)
+    expect(withoutDatabases(plain)).toBe(plain)
   })
 })
 
@@ -101,6 +144,38 @@ describe("the map's databases", () => {
       "Deployment/editor database:mongodb/mongo",
     ])
     expect(edges.find((e) => e.to === "database:mongodb/mongo")?.inferred).toBe(true)
+  })
+
+  test("send a connection to the database whose kind runs the workload", () => {
+    const community = {
+      ...mongo,
+      kind: "MongoDBCommunity",
+      provider: "mongodb-kubernetes",
+      unmanaged: true,
+      app: undefined,
+    } as Database
+    const root = owner("MongoDBCommunity", "mongo", "MongoDB")
+    const members = service("mongo-svc", {
+      kind: "StatefulSet",
+      ...ownedBy(root),
+    })
+    const both = fx.project({
+      ...project,
+      owners: [psmdb, root],
+      services: [editor, members],
+      connections: [
+        {
+          from: { kind: "Deployment", name: "editor" },
+          to: { kind: "StatefulSet", name: "mongo-svc" },
+          inferred: true,
+          evidence: [],
+        },
+      ],
+    })
+    const edges = databaseEdges(both, [{ ...mongo, app: undefined } as Database, community])
+    expect(edges.map((e) => `${e.from} ${e.to}`)).toStrictEqual([
+      "Deployment/editor database:mongodb-kubernetes/mongo",
+    ])
   })
 
   test("show each member's volume with the claim's size when the database names none", () => {
@@ -122,6 +197,7 @@ describe("the Storage card", () => {
         claim("uploads", [api], { sizeBytes: 2 ** 30 }),
       ],
       [mongo, pg],
+      [psmdb],
     )
     expect(rows.map((r) => [r.key, r.database?.name, r.bytes])).toStrictEqual([
       ["database:mongodb/mongo", "mongo", 10 * 2 ** 30],
@@ -132,7 +208,7 @@ describe("the Storage card", () => {
   })
 
   test("keeps a database's volume that a service also mounts as its own row", () => {
-    const rows = storageRows([claim("pg-1", [api])], [pg])
+    const rows = storageRows([claim("pg-1", [api])], [pg], [psmdb])
     expect(rows.map((r) => [r.key, r.database])).toStrictEqual([["pg-1", undefined]])
   })
 })

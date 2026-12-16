@@ -2,7 +2,7 @@
 
 Zeabur Proxy: lets a person read a shared backend's data for one namespace, as far as their own
 Kubernetes RBAC rights reach. The backends are VictoriaLogs (log history, `/logs/`) and
-VictoriaMetrics (usage history, `/metrics/`). Zeabur calls it with the person's token; browsers
+VictoriaMetrics (usage history, `/metrics/`). Zeabur OSS calls it with the person's token; browsers
 never reach it.
 
 ## A request
@@ -15,14 +15,12 @@ never reach it.
    `metrics`) in the group `proxy.zeabur.com` in that namespace. No: 403. kube-apiserver failing
    or slow: 503, never let through. Answers are reused for 10 s, keyed by a hash of the token, the
    namespace and the resource.
-5. The namespace is read with the person's token for its `creationTimestamp`; not readable: 403.
-6. The backend's request is rebuilt from the parsed query alone, with the namespace filter
-   (VictoriaLogs' `extra_stream_filters`, VictoriaMetrics' `extra_label=namespace=<namespace>`),
-   the time range cut to start no earlier than the namespace's creation, and the module's limits.
-   The original query string and headers are never sent on. A filter parameter in the request is
-   refused, not merged.
-7. The answer is streamed back within a time and a size, with only `Content-Type` of its headers.
-8. One audit line: user, namespace, backend, path, decision, duration and bytes; never the token,
+5. The backend's request is rebuilt from the parsed query alone, with the namespace filter
+   (VictoriaLogs' `extra_stream_filters`, VictoriaMetrics' `extra_label=namespace=<namespace>`)
+   and the module's limits. The original query string and headers are never sent on. A filter
+   parameter in the request is refused, not merged.
+6. The answer is streamed back within a time and a size, with only `Content-Type` of its headers.
+7. One audit line: user, namespace, backend, path, decision, duration and bytes; never the token,
    the query or the data.
 
 Types hold this order: a `Namespace` only comes from its validator, a `Grant` only from the
@@ -32,22 +30,22 @@ a query and a grant for the same namespace and resource make. The rules (`rules`
 
 The metrics module serves the Prometheus query, range query, series, label names and label values
 APIs, the ones VictoriaMetrics applies `extra_label` to. Export, federate, TSDB status, metadata
-and the vmalert APIs are refused. A range selector, subquery or `offset` reads samples before the
-range's start, so for metrics the cut at the namespace's creation is not a boundary: a namespace
-recreated under the same name may show the earlier one's usage. The namespace label is the
-boundary.
+and the vmalert APIs are refused.
+
+The namespace's name is the boundary, as in Kubernetes RBAC: a namespace recreated under the same
+name shows the earlier one's logs and usage until the backends' retention drops them.
 
 ## Deployment
 
-The Zeabur chart installs it with `proxy.enabled` (`deploy/chart/zeabur`). Its pod mounts no
-service account token: the proxy can only ask as the person. Zeabur reaches it over TLS; the
+The Zeabur OSS chart installs it with `proxy.enabled` (`deploy/chart/zeabur`). Its pod mounts no
+service account token: the proxy can only ask as the person. Zeabur OSS reaches it over TLS; the
 chart makes a CA and a certificate, or takes a Secret (for example from cert-manager), and the
 proxy reads a renewed certificate without a restart.
 
 ## Place in the workspace
 
 Level 1. It runs as its own component, so it may depend on no workspace crate
-(`[workspace.metadata.isolated]`, checked by `scripts/check-levels.sh`), and it
+(`[workspace.metadata.isolated]`, checked by `zeabur-oss-levels`), and it
 talks to kube-apiserver with kube-rs directly rather than through `zeabur-kube`, keeping what it
 trusts small. The parser has a fuzz target in `fuzz/` (`cargo fuzz run parse`).
 

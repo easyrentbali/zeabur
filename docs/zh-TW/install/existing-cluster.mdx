@@ -1,102 +1,156 @@
 ---
-title: 把 Zeabur 裝進既有叢集
-description: 設定 Zeabur Identity 用戶端並以 Helm 安裝可用通行密鑰登入的管理介面。
-source: "9ee36cc14a38"
+title: 把 Zeabur 開源版裝進既有叢集
+description: 用一個 Helm 指令裝好 Zeabur 開源版和 Zeabur Identity，再用通行密鑰登入。
 ---
 
-先在 Zeabur Identity 註冊 Zeabur 用戶端，把 client secret 存進叢集，再安裝 Helm chart。完成後，開啟 Zeabur 網址，以通行密鑰登入並查看現有 Namespace。
+照這一頁做完，你會有一個用 HTTPS 打開、用通行密鑰登入的 Zeabur 開源版。叢集裡原本的應用程式，會出現在**專案**頁。
 
-## 先準備登入與 HTTPS
+還沒有叢集？[用 Zeatend 安裝](one-command.mdx)會先在新伺服器上裝好 Kubernetes。想讓 Claude Code 或 Codex 代你做，見[交給 Agent 安裝或搬家](agent.mdx)。
 
-- 可管理目標叢集的 kubeconfig，以及 `kubectl`、Helm 4 和 `zeabur-identityctl`。
-- Kubernetes 1.30 以上。chart 預設會建立專案成員角色，並用 `ValidatingAdmissionPolicy` 限制開發者能改的 Namespace 欄位。這個 API 從 1.30 起正式提供。
-- 已可透過 HTTPS 登入的 Zeabur Identity，且 kube-apiserver 已信任它簽發的 Kubernetes token。安裝方式見 [Zeabur Identity 入門](https://oss.zeabur.com/docs/identity/get-started)。
-- Zeabur 的 HTTPS 網域、可用的 Ingress controller，以及該網域的 TLS 機密變數。以下使用 Traefik、`zeabur.example.com` 和 `zeabur-tls`。
-- 要安裝的 Zeabur 版本。chart 發布在 `oci://ghcr.io/zeabur-oss/charts/zeabur`，預設映像檔已釘選到同一版的 digest。下載與驗證方式見[發布成品](../reference/releases.mdx)。以下用 `<version>` 代表版本。
+<Figure label="一個 helm install 把 Zeabur 開源版裝進 zeabur Namespace、Zeabur Identity 裝進 zeabur-identity，並加上負責 HTTPS 的 cert-manager，你原本的應用程式留在原處">
+<FigFlow>
+<FigCard title="helm install" note="一個指令" />
+<FigArrow label="安裝" />
+<FigGroup label="你的 Kubernetes 叢集">
+<FigCard accent title="zeabur Namespace" note="Zeabur 開源版和網址" />
+<FigCard title="zeabur-identity Namespace" note="Zeabur Identity，負責登入" />
+<FigCard title="cert-manager" note="向 Let's Encrypt 取得 HTTPS 憑證" />
+<FigCard title="你原本的應用程式" note="留在原處，不會搬動" />
+</FigGroup>
+</FigFlow>
+</Figure>
 
-Zeabur 自己的登入網域與之後部署服務的公開網域分開設定。先讓管理介面可登入，再準備應用程式的 DNS 和憑證。
+Kubernetes 是在一台或多台主機上執行容器的開源系統，Zeabur 開源版就裝在它上面。Helm 是 Kubernetes 的安裝工具，下面的指令都用它安裝和升級 Zeabur 開源版。從 Zeabur 過來，想先知道有哪些不一樣，見[從 Zeabur 搬家到自己的主機](../get-started/from-zeabur-com.mdx)。
 
-## 註冊 Zeabur 用戶端
+## 開始之前
 
-以下使用 `https://identity.example.com` 作為 Identity issuer。將兩個網域換成實際值，並使用叢集管理員的 kubeconfig 執行：
+- **一個 Kubernetes 叢集**，版本 1.30 以上，以及能管理它的 kubeconfig。kubeconfig 是 `kubectl` 連到叢集用的設定檔。
+- **一個 Ingress controller**，而且是叢集預設的 IngressClass，例如 K3s 和 RKE2 內建的 Traefik。80 和 443 埠要能從網際網路連進來，Let's Encrypt 才能檢查網址、核發憑證。
+- **電腦上的工具**：`kubectl`、Helm 4 和 `zeabur-identityctl`。
+- **要安裝的版本**。下面用 `<version>` 代表版本。請用這份文件對應的版本，也就是 [CHANGELOG](../../../CHANGELOG.md) 最上面的標題，例如 `0.3.0` 或 `0.3.0-beta.2`，開頭不加 `v`。照範例一律加上 `--version`。chart 發布在 `oci://ghcr.io/zeabur-oss/charts/zeabur`，預設映像檔固定在同一版的 digest。版本和驗證方式見[發行檔與驗證](../reference/releases.mdx)。
+
+Kubernetes 要 1.30 以上，是因為 chart 預設會建立專案成員的角色，並用 `ValidatingAdmissionPolicy` 限制開發者能改的 Namespace 欄位。這個 API 從 1.30 起正式提供。Namespace 是 Kubernetes 用來分組的單位，Zeabur 開源版的每個專案就是一個 Namespace。
+
+## 安裝 Zeabur 開源版
+
+<Steps>
+<Step>
+
+### 選好網域
+
+Zeabur 開源版的網址是 `zeabur.<網域>`，負責登入的 Zeabur Identity 是 `identity.<網域>`。沒有自己的網域時，用 `<IP>.sslip.io`，`<IP>` 填伺服器的公開 IP 位址。sslip.io 是公開的 DNS 服務，這類名稱一律解析成名稱裡的 IP 位址，所以不用新增 DNS 紀錄：
 
 ```sh
-zeabur-identityctl client create zeabur \
-  --type confidential \
-  --audience kubernetes \
-  --display-name Zeabur \
-  --redirect-uri https://zeabur.example.com/auth/callback \
-  --home-url https://zeabur.example.com/ \
-  | kubectl apply -f -
+DOMAIN=203.0.113.10.sslip.io
 ```
 
-指令會在 stderr 顯示一次 client secret。建立 Namespace 後，在 Bash 互動式讀入這個值，不放進指令參數：
+要用自己的網域，例如 `example.com`，把 `zeabur.example.com` 和 `identity.example.com`（或 `*.example.com`）指向 Ingress controller，再設定 `DOMAIN=example.com`。
 
-```bash
-kubectl create namespace zeabur
-read -rs CLIENT_SECRET
-printf %s "$CLIENT_SECRET" | kubectl -n zeabur create secret generic zeabur-oidc \
-  --from-file=client-secret=/dev/stdin
-unset CLIENT_SECRET
+</Step>
+<Step>
+
+### 讓叢集信任登入
+
+Zeabur 開源版用每個人自己的登入權杖操作叢集，所以 kube-apiserver 要接受 Zeabur Identity 發的權杖。在 K3s 上，下面的指令會印出設定和存放位置：
+
+```sh
+zeabur-identityctl kube-config --issuer "https://identity.$DOMAIN" --distro k3s --discovery public
 ```
 
-執行 `read` 後貼上 client secret，再按 Enter。值不放在指令參數裡，同一台機器的其他使用者就無法從行程列表看到。chart 只記錄 Secret 名稱，實際值不會進入 Helm 的 release 紀錄。
+RKE2 改用 `--distro rke2`。在每個伺服器節點照印出的步驟做。下一步裝好 Zeabur Identity 後，叢集就會開始接受權杖。
 
-## 安裝管理介面
+</Step>
+<Step>
 
-先確認 `zeabur-tls` 已位於 `zeabur` Namespace，再執行：
+### 用 Helm 安裝
+
+把 `<version>` 換成要安裝的版本：
 
 ```sh
 helm install zeabur oci://ghcr.io/zeabur-oss/charts/zeabur \
   --version <version> \
-  --namespace zeabur \
-  --set clusterName=production \
-  --set publicUrl=https://zeabur.example.com \
-  --set issuer.url=https://identity.example.com \
-  --set issuer.clientSecret.existingSecret=zeabur-oidc \
-  --set ingress.enabled=true \
-  --set ingress.className=traefik \
-  --set ingress.tls.secretName=zeabur-tls
-kubectl -n zeabur rollout status deployment/zeabur
+  --namespace zeabur --create-namespace \
+  --set global.domain="$DOMAIN"
 ```
 
-`clusterName` 是介面顯示的叢集名稱。`publicUrl` 要與用戶端的 callback 網域一致。chart 會拒絕 HTTP 或含路徑的公開網址。
+Zeabur 開源版用 helm-controller 安裝元件，K3s 和 RKE2 都內建。其他叢集，例如 KubeSolo、EKS、GKE、AKS 和 kind，要再加上 `--set helmController.enabled=true`，Chart 就會在 `zeabur` Namespace 裝一個 helm-controller。升級時會保留這個設定。K3s 和 RKE2 不要設定，否則會有兩個 helm-controller。
 
-這次安裝會新增 Zeabur 的 Deployment、Service、Ingress、設定、簽署檢查變更的金鑰，以及專案成員使用的 ClusterRole 和 Namespace admission policy。chart 不會把成員角色綁給任何人。登入後由管理員在**成員**設定每個人的存取範圍。
+這一個指令會做完這些事：
 
-管理員用管理員帳號登入，就有整個叢集的權限，Zeabur 這邊不用另外設定。管理員帳號、登入時間和**設定**頁的登入設定，見[權限](../reference/permissions.mdx#管理員帳號和一般帳號)。
+- 把 Zeabur 開源版裝進 `zeabur` Namespace，Zeabur Identity 裝進 `zeabur-identity`。
+- 在 Zeabur Identity 註冊 Zeabur 開源版，並把 client secret 存進叢集。實際值不會進入 Helm 的安裝紀錄。
+- 從 Zeabur Catalog 安裝 cert-manager，做法和**叢集** → **元件**相同，並附上 ClusterIssuer `letsencrypt`。`helm install` 結束後由一個 Job 來裝，大約幾分鐘。失敗會重試約 45 分鐘。
+- 新增專案成員用的 ClusterRole 和 Namespace admission policy。chart 不會把成員角色給任何人，登入後由管理員在**成員**設定每個人的權限。
 
-## 登入並確認現有服務
+`helm install` 結束時會印出建立第一個管理員帳號的連結。請留著它：連結只能用一次，24 小時後失效。
 
-開啟 `https://zeabur.example.com`，完成通行密鑰登入。進入**專案**，在**其他 Namespace** 裡找到既有應用程式，開啟查看服務。
+</Step>
+<Step>
+
+### 建立管理員帳號
+
+打開上一步的連結，建立通行密鑰。安裝完後，憑證可能要等一分鐘。瀏覽器警告憑證有問題時，稍等一下再重新整理。
+
+通行密鑰存好後，頁面會連到 Zeabur 開源版。打開它，用通行密鑰登入。管理員帳號有整個叢集的權限，Zeabur 開源版這邊不用另外設定。
+
+連結過期時，`helm install` 印出的內容裡有再發一個連結的指令。
+
+</Step>
+<Step>
+
+### 找到原本的應用程式
+
+進入**專案**。叢集裡原本的應用程式在**其他 Namespace**。
 
 ![「專案」頁的「其他 Namespace」列出叢集裡還不是專案的 Namespace](../images/shots/existing-namespaces.avif)
 
-要把這個 Namespace 固定列為專案，選擇**使用這個 Namespace**，檢查並套用。這只加上專案標籤，裡面的 Deployment、Service 與資料不會搬動。
+想把其中一個固定列為專案，按**使用這個 Namespace**，檢查並套用。這只會加上專案標籤，裡面的服務和資料都不會搬動。
 
-能登入卻看不到服務時，先確認該使用者的 Kubernetes 權限：Zeabur 用登入者自己的 token 讀取叢集，Zeabur 自己的 ServiceAccount 只能在 `zeabur-terminals` 使用 kubectl 終端機的 Pod。管理員可以在[成員](../cluster/members.mdx)授予專案角色。
+</Step>
+</Steps>
+
+接下來可以[邀請成員](../cluster/members.mdx)，或[部署第一個服務](../get-started/first-project.mdx)。安裝時已經加上 cert-manager，其他元件的安裝方式見[檢視與安裝叢集元件](../cluster/components.mdx)。管理員帳號、登入時限和**設定**頁的登入選項，見[權限](../reference/permissions.mdx#管理員帳號和一般帳號)。
 
 ## 讓新服務有公開網址
 
-準備應用程式網域，例如 `apps.example.com`。將 `*.apps.example.com` 的 DNS 指向 Ingress controller 的入口，並準備可核發憑證的 cert-manager ClusterIssuer，例如 `letsencrypt`。更新同一個 release：
+用 sslip.io 網域時，新服務已經有 HTTPS 的公開網址。部署 `shop` 專案的 `web` 時，表單會建議 `web-shop.203.0.113.10.sslip.io`。
+
+用自己的網域時，準備一個應用程式網域，例如 `apps.example.com`，把 `*.apps.example.com` 的 DNS 指向 Ingress controller 的入口，再更新同一個 release：
 
 ```sh
 helm upgrade zeabur oci://ghcr.io/zeabur-oss/charts/zeabur \
   --version <version> \
   --namespace zeabur --reset-then-reuse-values \
-  --set 'domains.suffixes={apps.example.com}' \
-  --set domains.clusterIssuer=letsencrypt
+  --set 'domains.suffixes={apps.example.com}'
 ```
 
 加上 `--reset-then-reuse-values`，Helm 會先套用新版 chart 的預設值（包含映像檔），再套回你設定過的值。改用 `--reuse-values` 時，Helm 連舊版 chart 的預設值也一起保留，映像檔就停在舊版。
 
-之後部署 `shop` 專案的 `web` 時，表單會建議 `web-shop.apps.example.com`。可以用逗號列出多個應用程式網域，預設用第一個。之後也能在**叢集**頁的**網域**區塊修改，那裡會檢查 DNS 紀錄並列出要新增的紀錄，做法見[設定 DNS 紀錄](../configure/dns.mdx)。留空 `domains.suffixes` 時需手填完整網域。留空 `domains.clusterIssuer` 時，新服務的公開網址使用 HTTP。
+可以用逗號列出多個應用程式網域，預設用第一個。之後也能在**叢集**頁的**網域**區塊修改，那裡會檢查 DNS 紀錄並列出要新增的紀錄，做法見[設定 DNS 紀錄](../configure/dns.mdx)。用自己的網域又留空 `domains.suffixes` 時，要手填完整網域。新服務的憑證由 `domains.clusterIssuer` 指定的 ClusterIssuer 核發，預設是 `letsencrypt`。
 
-這裡只指定服務使用的簽發者名稱。ClusterIssuer 與 DNS 要先備妥，Zeabur 不會依這兩個值建立 ClusterIssuer 或 DNS 紀錄。
+## 遇到問題
+
+| 看到的狀況 | 先檢查 |
+| --- | --- |
+| 瀏覽器打不開 Zeabur 開源版 | 先確認 `kubectl -n zeabur rollout status deployment/zeabur` 成功，再核對 DNS、Ingress class，以及 80 和 443 埠是否開放。 |
+| 瀏覽器警告憑證有問題，好幾分鐘都沒消失 | 執行 `kubectl get certificate -A`。憑證一直沒就緒，通常是 Let's Encrypt 連不到 80 埠，或 sslip.io 網域裡的 IP 不是公開 IP。 |
+| `kubectl -n zeabur get job zeabur-components` 顯示 `Failed` | Zeabur 開源版已經裝好，但 cert-manager 沒裝上。`kubectl -n zeabur logs job/zeabur-components --all-containers` 會顯示原因。排除後，執行 `helm uninstall zeabur -n zeabur`，再執行一次 `helm install` 指令。 |
+| `kubectl -n zeabur get job zeabur-components` 一直是 `Running`，`kubectl -n kube-system get jobs` 也沒有 `helm-install-cert-manager` | 叢集沒有在跑 helm-controller。執行 `helm uninstall zeabur -n zeabur`，再加上 `--set helmController.enabled=true` 執行一次 `helm install` 指令。只升級不夠，因為只有安裝會執行 `zeabur-components`。 |
+| 在 KubeSolo 上，`kubectl -n kube-system get jobs` 的 `helm-install-` Job 一直是 `Suspended` | KubeSolo 的 admission webhook 會改動每個新的 Job，helm-controller 就把它暫停。用 zeatend 設定的主機已經處理好。其他主機每次啟動 KubeSolo 後，從 MutatingWebhookConfiguration `webhook.kubesolo.io` 的規則拿掉 `jobs`，再刪掉暫停的 Job。 |
+| 叢集已經有 cert-manager | 安裝不會動它。確認叢集有名為 `letsencrypt` 的 ClusterIssuer，或把 `ingress.clusterIssuer`、`identity.ingress.clusterIssuer` 和 `domains.clusterIssuer` 改成你的 ClusterIssuer。 |
+| 每一頁都說你沒有登入叢集 | kube-apiserver 還不接受權杖。照[讓叢集信任登入](#讓叢集信任登入)的步驟檢查。 |
+| 能登入，卻看不到服務 | Zeabur 開源版用登入者自己的權限讀取叢集。管理員在[成員](../cluster/members.mdx)給他專案角色。 |
+| 登入後讀取遭拒 | 在 Zeabur Identity 確認成員的身分和群組，再核對那個 Namespace 的 RoleBinding。見[權限](../reference/permissions.mdx)。 |
+| 新服務就緒，但網址打不開 | 核對應用程式網域的 DNS 和憑證。Zeabur 開源版和服務用的是不同網域，要分別設定。 |
+| 升級後要重新登入 | chart 只執行一個 Zeabur 開源版副本，登入狀態存在記憶體裡。換新副本後要重新登入。 |
+
+表格裡的指令用到 `kubectl` 和 `zeaburctl`，新的 K3s 伺服器上兩個都沒有。在伺服器上，把表格裡的 `kubectl` 寫成 `k3s kubectl`。`zeaburctl` 見[發行檔與驗證](../reference/releases.mdx)。
+
+Zeabur 開源版自己的 ServiceAccount 只能在 `zeabur-terminals` 使用 kubectl 終端機的副本，不會替登入者讀取叢集。
 
 ## 信任私有 CA
 
-Zeabur Identity、Registry、物件儲存或 GitHub Enterprise 使用私有 CA 簽發的憑證，或叢集透過會檢查 TLS 的代理伺服器連外時，把 CA 憑證放進 Zeabur 所在 Namespace 的設定檔，再設定 `extraTrustedCA.configMap`：
+Zeabur Identity、Registry、物件儲存或 GitHub Enterprise 使用私有 CA 簽發的憑證，或叢集透過會檢查 TLS 的代理伺服器連外時，把 CA 憑證放進 Zeabur 開源版所在 Namespace 的設定檔，再設定 `extraTrustedCA.configMap`：
 
 ```sh
 kubectl -n zeabur create configmap corp-ca --from-file=ca.crt=corp-ca.pem
@@ -108,46 +162,43 @@ helm upgrade zeabur oci://ghcr.io/zeabur-oss/charts/zeabur \
 
 憑證放在 Secret 時，改設定 `extraTrustedCA.secret`。兩者只能擇一。鍵名預設是 `ca.crt`，可用 `extraTrustedCA.key` 修改，一個檔案可以放多張憑證。
 
-Zeabur 登入 Identity、讀取映像檔、讀取物件儲存裡的備份、連線 GitHub 時，除了內建的 Mozilla CA，也信任這些憑證。Zeabur 只在啟動時讀取這個檔案，修改 ConfigMap 後要執行 `kubectl -n zeabur rollout restart deployment/zeabur`。
+Zeabur 開源版登入 Identity、讀取映像檔、讀取物件儲存裡的備份、連線 GitHub 時，除了內建的 Mozilla CA，也信任這些憑證。Zeabur 開源版只在啟動時讀取這個檔案，修改 ConfigMap 後要執行 `kubectl -n zeabur rollout restart deployment/zeabur`。
 
-`issuer.caBundle` 和 `builds.caBundle` 由 zeabur-installer 設定，分別指向簽發 Identity 憑證的本機 CA 和 Zot 的 CA。Zeabur 會同時信任這兩個 CA 和 `extraTrustedCA`，不需要自己設定。
+## 讓對外連線經過代理
 
-## 常見失敗
+叢集只能經由代理連到網際網路時，開啟 `outboundProxy`。Zeabur 開源版自己發出的請求會改走這個代理，包括向 Registry 讀取映像檔、讀取物件儲存裡的備份，以及連線 GitHub。
 
-| 情況 | 檢查位置 |
-| --- | --- |
-| 瀏覽器無法開啟 Zeabur | 核對公開 DNS、Ingress class、TLS 機密變數和入口連線。先確認 Deployment 就緒，再查入口。 |
-| 登入後回不到 Zeabur | 核對 `publicUrl`、Identity 註冊的 `/auth/callback` 和 `issuer.url`。 |
-| Identity 使用私有 CA | 設定 `extraTrustedCA`，讓 Zeabur 信任簽發 Identity 憑證的 CA。見[信任私有 CA](#信任私有-ca)。 |
-| 登入後讀取遭拒 | 在 Identity 確認成員身分與群組，再核對目標 Namespace 的 RoleBinding。見[權限參考](../reference/permissions.mdx)。 |
-| 新服務就緒，但網址不通 | 核對應用程式網域的 DNS 與憑證。管理介面與應用程式用的是不同網域，要分別設定。 |
-| 升級後需要重新登入 | chart 只執行一個 Zeabur 副本，工作階段存在記憶體中，副本替換後要重新登入。 |
+```sh
+helm upgrade zeabur oci://ghcr.io/zeabur-oss/charts/zeabur \
+  --version <version> \
+  --namespace zeabur --reset-then-reuse-values \
+  --set outboundProxy.enabled=true \
+  --set outboundProxy.httpsProxy=http://proxy.corp.example:3128
+```
+
+HTTPS 目的地設定 `outboundProxy.httpsProxy`，HTTP 目的地設定 `outboundProxy.httpProxy`，也可以兩個都設。位址必須以 `http://` 開頭。Zeabur 開源版用 `CONNECT` 通道經由代理連到 HTTPS 目的地。代理需要帳號密碼時，寫在位址裡（`http://user:password@proxy.corp.example:3128`）。
+
+下列目的地不會經過代理。
+
+- 本機位址，例如 `localhost` 和 `127.0.0.1`。
+- 以 `.svc` 或 `.cluster.local` 結尾的名稱，以及叢集的 Pod 與 Service 網段。網段預設是 k3s 與 RKE2 的 `10.42.0.0/16` 和 `10.43.0.0/16`，你的叢集使用其他網段時，設定 `outboundProxy.clusterNetwork`。
+- 你加進 `outboundProxy.noProxy` 的項目，可以寫網域字尾（`.corp.example`）、位址或 CIDR 網段。
+
+Zeabur 開源版拒絕連線的目標和沒有代理時相同。Registry 或備份位址指向這台機器或連結本地位址（`169.254.0.0/16`、`fe80::/10`）時，即使代理連得到也會被拒絕。Zeabur 開源版會自己檢查位址，再請代理連到那個位址，所以代理的 DNS 回答無法把請求帶到別處。代理本身的位址可以在私有網路內。
+
+這個設定不影響提供記錄與指標的 Zeabur Proxy（`proxy.*`）。以 Identity 登入和呼叫 Kubernetes API 都不經過代理。如果代理會檢查 TLS，也要信任代理的 CA，見[信任私有 CA](#信任私有-ca)。
 
 ## 用 GitOps 管理 chart
 
-Zeabur 用一把金鑰簽署檢查過的變更。chart 在首次安裝時建立這把金鑰，之後用 `helm upgrade` 升級會讀回同一把。Argo CD 或 `helm template` 不連叢集就產生 manifest，每次都會換一把新金鑰，已檢查、還沒套用的變更就會失效。這時先建立固定的金鑰，再設定 `planKey.existingSecret`：
+Zeabur 開源版用一把金鑰簽署檢查過的變更，透過 Zeabur Identity 登入時則用一組用戶端密碼。chart 在首次安裝時建立這兩樣，之後用 `helm upgrade` 升級會讀回同一份。Argo CD 或 `helm template` 不連叢集就產生 manifest，每次都會換新的。金鑰換了，已檢查、還沒套用的變更就會失效；用戶端密碼換了，Zeabur 開源版重新啟動前都無法登入。這時先建立固定的金鑰和用戶端密碼：
 
 ```sh
 kubectl -n zeabur create secret generic zeabur-plan-key \
   --from-literal=plan-key="$(openssl rand -hex 32)"
+CLIENT_SECRET="$(openssl rand -hex 32)"
+kubectl -n zeabur create secret generic zeabur-client \
+  --from-literal=client-secret="$CLIENT_SECRET"
+printf 'sha256:%s\n' "$(printf %s "$CLIENT_SECRET" | openssl dgst -sha256 -r | cut -d' ' -f1)"
 ```
 
-將 `planKey.existingSecret` 設為 `zeabur-plan-key`。chart 的所有設定可用 `helm show values oci://ghcr.io/zeabur-oss/charts/zeabur --version <version>` 查看。
-
-## 安裝 Zeabur 需要的元件
-
-叢集不是用 zeabur-installer 安裝時，Zeabur 的元件頁只會顯示狀態，不會替你安裝。用 [`zeaburctl components export`](../reference/zeaburctl.mdx#components-export) 印出元件的 manifest，再用 `kubectl` 套用，或提交到 GitOps 儲存庫：
-
-```sh
-zeaburctl components export certificates/cert-manager --format flux > cert-manager.yaml
-```
-
-叢集是 K3s 或 RKE2 時，用預設的 `helmchart` 格式，交給內建的 helm-controller 安裝。其他叢集用 `helm`、`flux` 或 `argocd`。
-
-## 移除管理介面
-
-```sh
-helm uninstall zeabur --namespace zeabur
-```
-
-應用程式和提供入口、憑證、儲存空間的元件都會留下。chart 建立的成員角色會隨 release 移除，成員的權限要另外接手。完整保留清單與登入移轉步驟見[移除 Zeabur](../leave/uninstall.mdx)。
+將 `planKey.existingSecret` 設為 `zeabur-plan-key`，`issuer.clientSecret.existingSecret` 設為 `zeabur-client`，`issuer.clientSecret.hash` 設為指令印出的最後一行。chart 的所有設定可用 `helm show values oci://ghcr.io/zeabur-oss/charts/zeabur --version <version>` 列出。這些工具也讀不到伺服器的 IP 位址，所以要設定 `global.domain`。

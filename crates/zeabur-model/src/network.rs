@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::provenance::Provenance;
-use crate::source::Origin;
+use crate::source::ObjectReference;
+use crate::status::Status;
 
 /// The application protocol a Service port speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -74,8 +75,44 @@ pub struct Port {
     /// The application protocol and how it was inferred.
     #[serde(flatten)]
     pub protocol: ProtocolInference,
+    /// Where clients connect to this port: in the project, in the cluster, on the nodes and from
+    /// the load balancer, as far as the Service type gives each.
+    #[serde(default)]
+    pub addresses: Vec<PortAddress>,
     /// The port in its Service.
-    pub origin: Origin,
+    pub origin: ObjectReference,
+}
+
+/// Where clients connect to a Service port: a host and a port, an IPv6 host in brackets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct PortAddress {
+    /// Who can connect to it.
+    pub kind: PortAddressKind,
+    /// The host and the port, such as `api:8080` or `203.0.113.7:30080`.
+    pub address: String,
+}
+
+/// Who can connect to a Service port's address.
+///
+/// A Service type adds kinds to the ones before it: every Service has `project` and `cluster`, a
+/// `NodePort` Service adds `node`, and a `LoadBalancer` Service adds `loadBalancer`
+/// [k8s-service-type].
+///
+/// [k8s-service-type]: https://kubernetes.io/docs/concepts/services-networking/service/#publishing-services-service-types
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum PortAddressKind {
+    /// The Service name, for pods in the same namespace.
+    Project,
+    /// The Service's DNS name, for pods in any namespace.
+    Cluster,
+    /// A node's address and the node port. The node's firewall decides who reaches it.
+    Node,
+    /// An address from the load balancer and the Service port.
+    LoadBalancer,
 }
 
 /// A Kubernetes Service selecting workloads' pods: how they are reached inside the cluster.
@@ -93,14 +130,25 @@ pub struct Endpoint {
     pub cluster_ip: Option<String>,
     /// The ports.
     pub ports: Vec<Port>,
-    /// For a `LoadBalancer` Service, the addresses its load balancer reports in
-    /// `status.loadBalancer.ingress`, an IP or a hostname each; empty while it has none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub external_addresses: Vec<String>,
+    /// For a `LoadBalancer` Service with the name Zeabur gives a public port
+    /// (`<service>-public-<port>`): the Service port it opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opens: Option<OpenedPort>,
     /// The tool that manages the Service, if any.
     pub provenance: Provenance,
     /// The Service object.
-    pub origin: Origin,
+    pub origin: ObjectReference,
+}
+
+/// The Service port that a public port opens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct OpenedPort {
+    /// The Service.
+    pub service: String,
+    /// Its port.
+    pub port: i32,
 }
 
 /// An Ingress or a Gateway API `HTTPRoute` routing to workloads' Services: how they are reached
@@ -157,10 +205,15 @@ pub struct Route {
     /// The Secret that holds each HTTPS host's certificate, from `spec.tls`, sorted by host.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tls: Vec<RouteTls>,
+    /// The fields of the object that are set and do not read. The route is shown without them, so
+    /// what it says about hostnames and backends may be incomplete, and a change that could
+    /// depend on them is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<Status>,
     /// The tool that manages the Ingress, if any.
     pub provenance: Provenance,
     /// The Ingress object.
-    pub origin: Origin,
+    pub origin: ObjectReference,
 }
 
 /// The Secret an Ingress names for one HTTPS host.
@@ -173,7 +226,7 @@ pub struct RouteTls {
     /// The `kubernetes.io/tls` Secret; absent when the entry names none and the controller's
     /// default certificate serves the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>,
+    pub secret_name: Option<String>,
 }
 
 /// A Traefik `Middleware` an Ingress lists.
@@ -215,5 +268,5 @@ pub struct RouteRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<String>,
     /// The backend in its Ingress.
-    pub origin: Origin,
+    pub origin: ObjectReference,
 }

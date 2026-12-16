@@ -7,18 +7,18 @@
 
 use std::cmp::Ordering;
 
-use axum::Json;
-use axum::extract::{Path, RawQuery};
+use axum::extract::RawQuery;
 use utoipa::IntoParams;
-use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::{Kind, Problem};
 use zeabur_kube::ClusterExt as _;
 use zeabur_kube::k8s_openapi::api::events::v1::Event;
-use zeabur_model::{Origin, id};
+use zeabur_model::{ObjectReference, id};
 
-use crate::error::{ApiError, list_read, read_problem};
+use crate::error::{ApiError, Problems, list_read, read_problem};
+use crate::extract::{Json, Path};
 use crate::handlers::Person;
 use crate::query::{EventQuery, LimitParams};
-use crate::views::{EventList, EventView};
+use crate::views::{EventList, EventView, WarningKind};
 
 /// The parameters of the events list (for the description; parsed by [`EventQuery`]).
 #[expect(
@@ -39,9 +39,9 @@ pub(crate) struct EventParams {
 /// then by name. `totalSize` counts every event that matched, also those past the limit.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/events", tag = "projects",
     operation_id = "listProjectEvents",
-    params(("project" = String, Path, description = "The project's namespace"), EventParams, LimitParams),
-    responses((status = 200, body = EventList), (status = 400, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace"), EventParams, LimitParams),
+    responses((status = 200, body = EventList), Problems<400>,
+              Problems<403>))]
 pub(crate) async fn events(
     Person(cluster): Person,
     Path(project): Path<String>,
@@ -126,9 +126,9 @@ pub(crate) fn last_seen(event: &Event) -> Option<zeabur_kube::k8s_openapi::jiff:
 
 pub(crate) fn event_view(project: &str, event: &Event) -> EventView {
     let regarding = event.regarding.as_ref().and_then(|r| {
-        Some(Origin {
+        Some(ObjectReference {
             field_path: r.field_path.clone(),
-            ..Origin::complete(
+            ..ObjectReference::complete(
                 r.api_version.as_deref().unwrap_or("v1"),
                 r.kind.as_deref()?,
                 r.namespace.as_deref(),
@@ -145,15 +145,19 @@ pub(crate) fn event_view(project: &str, event: &Event) -> EventView {
         .or(event.deprecated_count)
         .unwrap_or(1);
     let name = event.metadata.name.as_deref().unwrap_or_default();
+    let r#type = event.type_.clone().unwrap_or_default();
+    let reason = event.reason.clone().unwrap_or_default();
+    let note = event.note.clone().unwrap_or_default();
     EventView {
         id: id::event(project, name),
-        origin: Origin::complete("events.k8s.io/v1", "Event", Some(project), name),
+        origin: ObjectReference::complete("events.k8s.io/v1", "Event", Some(project), name),
         regarding,
-        r#type: event.type_.clone().unwrap_or_default(),
-        reason: event.reason.clone().unwrap_or_default(),
-        note: event.note.clone().unwrap_or_default(),
+        warning: (r#type == "Warning").then(|| WarningKind::of(&reason, &note)),
+        r#type,
+        reason,
+        note,
         count,
-        last_seen: last_seen(event).map(|t| t.to_string()),
+        last_seen_at: last_seen(event),
         reporter: event.reporting_controller.clone().or_else(|| {
             event
                 .deprecated_source

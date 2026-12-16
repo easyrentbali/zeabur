@@ -1,5 +1,5 @@
-//! Packs a folder as the gzip tar Zeabur Builder builds (`docs/archive-source.md`): the
-//! files `.gitignore` and `.dockerignore` leave in, and no `.git` folder.
+//! Packs a folder as the gzip tar Zeabur Builder builds (`docs/archive-source.md` in its
+//! repository): the files `.gitignore` and `.dockerignore` leave in, and no `.git` folder.
 //!
 //! A `.gitignore` applies to its own folder and below, as Git reads it [gitignore]; a
 //! `.dockerignore` only at the top, in the same pattern syntax. A path is left out when either
@@ -357,23 +357,26 @@ impl Walk<'_> {
     }
 }
 
-/// Whether the link at `path` with a relative `target` points inside the folder.
+/// Whether the link at `path` with a relative `target` points inside the folder. The target
+/// must not be empty, and `..` may only lead it: the kernel resolves `a/..` after it follows
+/// `a`, so a `..` after a name could climb out.
 fn stays_inside(path: &str, target: &Path) -> bool {
     let mut depth = Path::new(path).components().count().saturating_sub(1);
+    let mut named = false;
+    let mut any = false;
     for part in target.components() {
+        any = true;
         match part {
-            Component::Normal(_) => depth += 1,
+            Component::Normal(_) => named = true,
             Component::CurDir => {}
-            Component::ParentDir => {
-                if depth == 0 {
-                    return false;
-                }
-                depth -= 1;
-            }
-            Component::RootDir | Component::Prefix(_) => return false,
+            Component::ParentDir if !named => match depth.checked_sub(1) {
+                Some(up) => depth = up,
+                None => return false,
+            },
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
         }
     }
-    true
+    any
 }
 
 #[cfg(test)]
@@ -471,6 +474,22 @@ mod tests {
             "{found:?}"
         );
         assert_eq!(packed.skipped, 2);
+    }
+
+    #[test]
+    fn a_link_may_not_climb_after_a_name_or_be_empty() {
+        for (path, target, inside) in [
+            ("a/b", "../c", true),
+            ("a/b", "./c/d", true),
+            ("a/b", "c/../d", false),
+            ("a/b", "link1/../../../x", false),
+            ("a/b", "../../x", false),
+            ("a/b", "", false),
+            ("a/b", ".", true),
+            ("a/b", "/etc", false),
+        ] {
+            assert_eq!(stays_inside(path, Path::new(target)), inside, "{target:?}");
+        }
     }
 
     #[test]

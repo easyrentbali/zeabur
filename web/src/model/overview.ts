@@ -1,27 +1,11 @@
-// What a service's Overview says, each cause once: the diagnoses that are causes, what they also
-// take down, whether a rollout gets a card of its own, and the warnings no diagnosis explains.
+// What a service's Overview says, each cause once: the diagnoses that are causes, the addresses
+// that wait on them, whether a rollout gets a card of its own, and the warnings no diagnosis explains.
 import type { Schemas } from "@/api/client"
 import { isWarning, type Event } from "@/model/service"
 
 type Diagnosis = Schemas.Diagnosis
 type Rollout = Schemas.RolloutProgress
 type Route = Schemas.RouteTraceView
-
-/** A diagnosis that only follows from another one: no ready replica, because none starts. */
-const isConsequence = (d: Diagnosis) =>
-  d.kind === "unreachable" && d.cause.key.endsWith(".noReadyEndpoints")
-
-/** The kinds that keep a new replica from ever becoming ready, as the API's rollout reads them. */
-const stalls = new Set<Diagnosis["kind"]>([
-  "crashLoop",
-  "outOfMemory",
-  "imagePull",
-  "unschedulable",
-  "quotaBlocked",
-  "configMissing",
-  "runFailed",
-  "podSecurity",
-])
 
 /** The event reasons each kind of diagnosis already explains, on the objects it names. */
 const explains: Record<Diagnosis["kind"], readonly string[]> = {
@@ -49,21 +33,24 @@ export function explainedBy(event: Event, diagnoses: Diagnosis[]): boolean {
 }
 
 /** Why an address can't be reached when the hop that fails is only the replicas' readiness. */
-type Waiting = "cause" | "stopped"
+type Waiting = "cause" | "stopped" | "noReplica"
+
+type LineLabel = "waits" | "stuck" | "notReady"
 
 type RolloutShown =
   | { as: "none" }
   | { as: "card" }
-  /** A line in the cause's card: the release waits on it, and is stuck when it never will. */
-  | { as: "line"; stuck: boolean }
+  /**
+   * A line in the cause's card: the release waits on it, a Deployment's is stuck when it never
+   * will, and a StatefulSet or DaemonSet has a replica not ready for ten minutes.
+   */
+  | { as: "line"; label: LineLabel }
 
 export interface Overview {
   /** The diagnoses to show, causes only. */
   causes: Diagnosis[]
   /** Addresses whose only failing hop is that no replica is ready, and why that is. */
   waiting: Map<string, Waiting>
-  /** The domains and whether the private address are down because of the first cause. */
-  alsoDown: { domains: string[]; private: boolean } | undefined
   rollout: RolloutShown
   /** Warnings no diagnosis explains. */
   warnings: Event[]
@@ -73,82 +60,63 @@ export interface Overview {
 const stopsAtReady = (route: Route) =>
   route.status === "failed" && route.hops.find((h) => h.status === "failed")?.step === "ready"
 
+/** No ready replica answers nothing, whatever a check from outside says. */
+function markNoReplica(
+  waiting: Map<string, Waiting>,
+  routes: Route[],
+  replicas?: { desired: number; ready: number } | null,
+) {
+  if ((replicas?.desired ?? 0) === 0 || replicas?.ready !== 0) return
+  for (const route of routes)
+    if (route.status !== "failed" && !waiting.has(route.address))
+      waiting.set(route.address, "noReplica")
+}
+
 export function overviewOf(
   service: {
     diagnoses?: Diagnosis[] | null
     /** Scaled to zero: no replica is meant to run. */
     stopped: boolean
+    /** Replicas wanted and ready, when the service has them. */
+    replicas?: { desired: number; ready: number } | null
   },
   rollout: Rollout | undefined,
   routes: Route[],
   events: Event[],
 ): Overview {
   const diagnoses = service.diagnoses ?? []
-  const hasCause = diagnoses.some((d) => !isConsequence(d))
-  const causes = hasCause ? diagnoses.filter((d) => !isConsequence(d)) : diagnoses
+  const hasCause = diagnoses.some((d) => !d.consequence)
+  const causes = hasCause ? diagnoses.filter((d) => !d.consequence) : diagnoses
   const known: Waiting | undefined =
     causes.length > 0 ? "cause" : service.stopped ? "stopped" : undefined
   const waiting = new Map<string, Waiting>()
   if (known) for (const route of routes) if (stopsAtReady(route)) waiting.set(route.address, known)
-  const down = routes.filter((r) => waiting.get(r.address) === "cause")
-  const alsoDown =
-    down.length > 0
-      ? {
-          domains: down.filter((r) => r.kind === "domain").map((r) => r.address),
-          private: down.some((r) => r.kind !== "domain"),
-        }
-      : undefined
+  markNoReplica(waiting, routes, service.replicas)
   return {
-    causes: causes.map(concreteFix),
+    causes,
     waiting,
-    alsoDown,
     rollout: rolloutShown(rollout, causes),
     warnings: events.filter((e) => isWarning(e) && !explainedBy(e, diagnoses)),
   }
 }
 
-const lowOnDisk = /ephemeral-storage|nodefs|imagefs|disk/i
+const settled = (rollout: Rollout | undefined): rollout is undefined =>
+  !rollout || rollout.status === "done" || rollout.desired === 0
 
-/**
- * A step to take, with what it costs, where the API's fix only says where to look: a volume held
- * by the replica being replaced, a container stopped for memory, a replica evicted by its machine.
- */
-export function concreteFix(d: Diagnosis): Diagnosis {
-  const why = d.why.params ?? {}
-  const reason = d.cause.params?.reason
-  if (d.kind === "outOfMemory" && d.fix.key.endsWith(".fix.limit"))
-    return { ...d, fix: { key: "fix.outOfMemory", params: { limit: why.limit ?? "" } } }
-  if (d.kind !== "unexplained") return d
-  if (why.event === "FailedAttachVolume" && why.note?.includes("Multi-Attach"))
-    return {
-      ...d,
-      fix: { key: "fix.multiAttach", params: { service: d.cause.params?.service ?? "" } },
-    }
-  if (reason === "OOMKilled")
-    return { ...d, fix: { key: "fix.outOfMemory", params: { limit: "" } } }
-  if (reason === "Evicted" || why.event === "Evicted") {
-    const note = why.note ?? ""
-    const key = lowOnDisk.test(note)
-      ? "fix.evicted.disk"
-      : /memory/i.test(note)
-        ? "fix.evicted.memory"
-        : "fix.evicted"
-    return { ...d, fix: { key, params: {} } }
-  }
-  return d
+const underway = (rollout: Rollout) =>
+  rollout.revision != null && (rollout.old > 0 || rollout.updated < rollout.desired)
+
+function lineLabel(rollout: Rollout): LineLabel {
+  if (rollout.reason === "notReady") return "notReady"
+  return rollout.status === "stuck" && rollout.workload.kind === "Deployment" ? "stuck" : "waits"
 }
 
 function rolloutShown(rollout: Rollout | undefined, causes: Diagnosis[]): RolloutShown {
-  if (!rollout || rollout.status === "done" || rollout.desired === 0) return { as: "none" }
+  if (settled(rollout)) return { as: "none" }
   if (causes.length === 0) return { as: "card" }
   // A replica crashing with no release under way is the diagnosis alone, not a stuck rollout.
-  const underway =
-    rollout.revision != null && (rollout.old > 0 || rollout.updated < rollout.desired)
-  if (!underway) return { as: "none" }
-  return {
-    as: "line",
-    stuck: rollout.status === "stuck" || causes.some((d) => stalls.has(d.kind)),
-  }
+  if (!underway(rollout)) return { as: "none" }
+  return { as: "line", label: lineLabel(rollout) }
 }
 
 /** Plain words for the event reasons people meet most; the reason itself stays beside them. */
@@ -194,3 +162,12 @@ export function suggestionsOf(gaps: Gap[]): Suggestion[] {
   if (unchecked.size > 0) rows.push({ as: "unchecked", services: [...unchecked.values()] })
   return rows
 }
+
+/** The warnings about one object on the map, a workload or a database, by its kind and name. */
+export const warningsAbout = (gaps: Gap[], object: { kind: string; name: string }): Gap[] =>
+  gaps.filter(
+    (gap) =>
+      gap.severity === "warning" &&
+      gap.subject.kind === object.kind &&
+      gap.subject.name === object.name,
+  )

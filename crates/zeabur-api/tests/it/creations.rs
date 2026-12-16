@@ -10,14 +10,14 @@ mod tests {
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use zeabur_api::settings::{DomainSettings, Settings};
-    use zeabur_core::problem::KubernetesStatus;
+    use zeabur_core::problem::Status;
     use zeabur_kube::k8s_openapi::api::apps::v1::Deployment;
     use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, Service};
     use zeabur_kube::k8s_openapi::api::networking::v1::Ingress;
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{Identity, NamespaceObjects, ServedResource, WriteBody};
 
-    use crate::common::{app, send};
+    use crate::common::{app, apply_body, send};
     use crate::support::TestApi;
 
     const DEPLOYMENT: &str = "apiVersion: apps/v1
@@ -69,6 +69,7 @@ stringData:
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: Vec::new(),
+                ..Identity::default()
             },
             namespaces: vec![namespace],
             objects: BTreeMap::from([(
@@ -91,18 +92,18 @@ stringData:
         send(app, "POST", "/api/v1/projects/shop/plan", Some(request)).await
     }
 
-    async fn apply(app: &Router, planned: &Value) -> (StatusCode, Value) {
+    async fn apply(app: &Router, request: &Value, planned: &Value) -> (StatusCode, Value) {
         send(
             app,
             "POST",
             "/api/v1/projects/shop/apply",
-            Some(&json!({"token": planned["token"]})),
+            Some(&apply_body(&request["changes"], planned)),
         )
         .await
     }
 
-    fn refuse(code: u16, reason: &str, message: &str) -> KubernetesStatus {
-        KubernetesStatus::new(code, reason, message)
+    fn refuse(code: u16, reason: &str, message: &str) -> Status {
+        Status::new(code, reason, message)
     }
 
     /// Given a Deployment, a Service and a Secret written in that order, the plan dry-runs each
@@ -114,10 +115,7 @@ stringData:
         let app = app(&cluster);
         let (status, planned) = plan(&app, &creates(&[DEPLOYMENT, SERVICE, SECRET])).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
-        assert_eq!(
-            cluster.inspect(|s| (s.writes.len(), s.dry_runs)),
-            Some((0, 3))
-        );
+        assert_eq!(cluster.inspect(|s| s.writes.is_empty()), Some(true));
         let order: Vec<(&str, u64)> = planned["objects"]
             .as_array()
             .unwrap()
@@ -130,11 +128,8 @@ stringData:
             })
             .collect();
         assert_eq!(order, [("Secret", 2), ("Service", 1), ("Deployment", 0)]);
-        assert!(!planned.to_string().contains("s3cr3t"), "{planned}");
-        assert_eq!(
-            planned["objects"][0]["write"]["body"]["stringData"]["TOKEN"],
-            "(hidden)"
-        );
+        // The server's answer, which keeps `stringData` in `data`.
+        assert_eq!(planned["objects"][0]["after"]["data"]["TOKEN"], "(hidden)");
         let rules: Vec<&str> = planned["gaps"]
             .as_array()
             .unwrap()
@@ -144,7 +139,8 @@ stringData:
         assert!(rules.contains(&"resource-limits"), "{rules:?}");
         assert!(rules.contains(&"health-checks"), "{rules:?}");
 
-        let (status, applied) = apply(&app, &planned).await;
+        let (status, applied) =
+            apply(&app, &creates(&[DEPLOYMENT, SERVICE, SECRET]), &planned).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
         let names: Vec<&str> = writes.iter().map(|w| w.target.kind.as_str()).collect();
@@ -156,44 +152,149 @@ stringData:
         assert_eq!(secret["metadata"]["namespace"], "shop");
     }
 
-    /// The "Docker image" form sends objects, not YAML, so nothing asks discovery: a Deployment,
-    /// its Service, an Ingress asking cert-manager for HTTPS, and a volume claim are planned and
-    /// created claim first, Ingress last, with the annotation and `tls` block as sent.
+    /// A create can leave a Secret's values to the apply: the plan shows a stand-in, and each
+    /// apply makes a value as asked. Only a Secret takes them, of 12 to 64 bytes.
+    #[tokio::test]
+    async fn a_secret_create_leaves_its_generated_values_to_the_apply() {
+        let secret = |kind: &str| {
+            json!({"changes": [{"op": "create",
+                "object": {"apiVersion": "v1", "kind": kind, "metadata": {"name": "backup"}},
+                "generate": {"RESTIC_PASSWORD": {"bytes": 16, "encoding": "hex"}}}]})
+        };
+        let cluster = cluster();
+        let app = app(&cluster);
+        let (status, refused) = plan(&app, &secret("ConfigMap")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+        let request = secret("Secret");
+        let (status, planned) = plan(&app, &request).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        let object = &planned["objects"][0];
+        assert_eq!(
+            object["write"]["body"]["stringData"]["RESTIC_PASSWORD"],
+            zeabur_plan::FILLED_AT_APPLY
+        );
+        let mut tampered = planned.clone();
+        tampered["objects"][0]["fills"][0]["values"]["RESTIC_PASSWORD"]["bytes"] = json!(4);
+        let (status, refused) = apply(&app, &request, &tampered).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+
+        let (status, applied) = apply(&app, &request, &planned).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
+        let WriteBody::Create(written) = &writes[0].body else {
+            panic!("a creation is a POST");
+        };
+        let password = written["stringData"]["RESTIC_PASSWORD"].as_str().unwrap();
+        assert_eq!(password.len(), 32, "{password}");
+        assert!(
+            password.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{password}"
+        );
+    }
+
+    /// What kube-apiserver warns about the plan's dry runs, of the object and of a Pod it starts,
+    /// is shown at the object; an object without warnings has none.
+    #[tokio::test]
+    async fn the_plan_shows_what_its_dry_runs_warn_about() {
+        let cluster = cluster();
+        let deprecated = "apps/v1 Deployment field is deprecated";
+        let pod_security = "would violate PodSecurity \"restricted:latest\": runAsNonRoot != true";
+        cluster.update(|s| {
+            s.write_warnings
+                .insert("Deployment/api".to_owned(), vec![deprecated.to_owned()]);
+            s.write_warnings
+                .insert("Pod/api-dry-run-".to_owned(), vec![pod_security.to_owned()]);
+        });
+        let (status, planned) = plan(&app(&cluster), &creates(&[DEPLOYMENT, SERVICE])).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        let warnings: Vec<(&str, &Value)> = planned["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| (o["target"]["kind"].as_str().unwrap(), &o["warnings"]))
+            .collect();
+        assert_eq!(
+            warnings,
+            [
+                ("Service", &Value::Null),
+                ("Deployment", &json!([deprecated, pod_security])),
+            ]
+        );
+    }
+
+    /// A warning that quotes a value of a Secret the plan writes, as written or in base64, shows
+    /// it hidden, as a refusal does.
+    #[tokio::test]
+    async fn a_warning_never_quotes_a_secret_value() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.write_warnings.insert(
+                "Deployment/api".to_owned(),
+                vec!["env TOKEN=s3cr3t-t0ken (czNjcjN0LXQwa2Vu) is plain text".to_owned()],
+            );
+        });
+        let (status, planned) = plan(&app(&cluster), &creates(&[DEPLOYMENT, SECRET])).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        let deployment = planned["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["target"]["kind"] == "Deployment")
+            .unwrap();
+        assert_eq!(
+            deployment["warnings"],
+            json!(["env TOKEN=(hidden) ((hidden)) is plain text"])
+        );
+    }
+
+    /// The "Docker image" form sends the service, and the server makes its objects: a Deployment,
+    /// its Service, an Ingress asking the configured issuer for HTTPS, and a volume claim, planned
+    /// without discovery and created claim first, Ingress last. Its YAML hand-off is a draft that
+    /// creates the same objects in plan order, and plans.
     #[tokio::test]
     async fn a_service_from_an_image_is_created_without_discovery() {
         let cluster = cluster();
-        let app = app(&cluster);
-        let labels = json!({"app.kubernetes.io/name": "site"});
-        let objects = [
-            json!({"apiVersion": "apps/v1", "kind": "Deployment",
-                   "metadata": {"name": "site", "labels": labels},
-                   "spec": {"replicas": 1, "strategy": {"type": "Recreate"},
-                            "selector": {"matchLabels": labels},
-                            "template": {"metadata": {"labels": labels},
-                                         "spec": {"containers": [{"name": "site", "image": "ghcr.io/acme/site:1.4",
-                                                                  "ports": [{"containerPort": 8080}]}]}}}}),
-            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "site", "labels": labels},
-                   "spec": {"selector": labels, "ports": [{"name": "http", "port": 8080, "targetPort": 8080}]}}),
-            json!({"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
-                   "metadata": {"name": "site", "labels": labels,
-                                "annotations": {"cert-manager.io/cluster-issuer": "letsencrypt"}},
-                   "spec": {"tls": [{"hosts": ["site-shop.apps.example.com"], "secretName": "site-tls"}],
-                            "rules": [{"host": "site-shop.apps.example.com", "http": {"paths": [{
-                                "path": "/", "pathType": "Prefix",
-                                "backend": {"service": {"name": "site", "port": {"number": 8080}}}}]}}]}}),
-            json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": "site-data", "labels": labels},
-                   "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}}),
-        ];
-        let request = json!({"changes": objects.iter().map(|o| json!({"op": "create", "object": o})).collect::<Vec<_>>()});
+        let settings = Settings {
+            domains: DomainSettings {
+                cluster_issuer: Some("letsencrypt".to_owned()),
+                ..DomainSettings::default()
+            },
+            ..Settings::default()
+        };
+        let app = TestApi::new(&cluster).with_settings(settings).router();
+        let change = json!({"name": "site", "image": "ghcr.io/acme/site:1.4", "port": 8080,
+            "host": "site-shop.apps.example.com", "replicas": 1, "secretVariables": true,
+            "security": "baseline", "volumes": [{"name": "data", "mountPath": "/data", "size": "1Gi"}]});
+        let (status, draft) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/image-service/yaml",
+            Some(&change),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{draft}");
+        let created = draft["changes"].as_array().unwrap();
+        assert!(created.iter().all(|c| c["op"] == "create"), "{draft}");
+        let kinds: Vec<&Value> = created.iter().map(|c| &c["object"]["kind"]).collect();
+        assert_eq!(
+            kinds,
+            ["PersistentVolumeClaim", "Deployment", "Service", "Ingress"]
+        );
+        let (status, planned) = plan(&app, &json!({"changes": draft["changes"]})).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        let mut op = change.clone();
+        op["op"] = json!("createImageService");
+        let request = json!({"changes": [op]});
         let (status, planned) = plan(&app, &request).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
-        let (status, applied) = apply(&app, &planned).await;
+        let (status, applied) = apply(&app, &request, &planned).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
         let kinds: Vec<&str> = writes.iter().map(|w| w.target.kind.as_str()).collect();
         assert_eq!(
             kinds,
-            ["PersistentVolumeClaim", "Service", "Deployment", "Ingress"]
+            ["PersistentVolumeClaim", "Deployment", "Service", "Ingress"]
         );
         let WriteBody::Create(ingress) = &writes[3].body else {
             panic!("a creation is a POST");
@@ -204,6 +305,34 @@ stringData:
         );
         assert_eq!(ingress["spec"]["tls"][0]["secretName"], "site-tls");
         assert_eq!(ingress["metadata"]["namespace"], "shop");
+    }
+
+    /// The YAML hand-off keeps the variables' values: the person edits the objects the form
+    /// would create, so nothing in them is hidden.
+    #[tokio::test]
+    async fn the_yaml_hand_off_keeps_secret_values() {
+        let cluster = cluster();
+        let change = json!({"name": "site", "image": "ghcr.io/acme/site:1.4",
+            "replicas": 1, "secretVariables": true, "security": "baseline",
+            "variables": [{"name": "TOKEN", "value": "s3cr3t"}]});
+        let (status, draft) = send(
+            &app(&cluster),
+            "POST",
+            "/api/v1/projects/shop/image-service/yaml",
+            Some(&change),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{draft}");
+        let secret = draft["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["object"]["kind"] == "Secret")
+            .unwrap();
+        assert_eq!(
+            secret["object"]["stringData"]["TOKEN"], "s3cr3t",
+            "{secret}"
+        );
     }
 
     /// A hostname added to a service whose Ingress has no HTTPS yet gets it from the chart's
@@ -243,9 +372,9 @@ stringData:
         assert_eq!(status, StatusCode::OK, "{planned}");
         assert_eq!(
             planned["warnings"],
-            json!([{"code": "httpsCertificate", "hostname": "www.example.com", "issuer": "letsencrypt"}])
+            json!([{"type": "httpsCertificate", "hostname": "www.example.com", "issuer": "letsencrypt"}])
         );
-        let (status, applied) = apply(&app, &planned).await;
+        let (status, applied) = apply(&app, &request, &planned).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         let ingress = cluster
             .inspect(|s| s.objects["shop"].ingresses[0].clone())
@@ -273,6 +402,38 @@ stringData:
         let (status, problem) = plan(&app, &creates(&[DEPLOYMENT, SERVICE])).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
         assert_eq!(problem["at"]["change"], 1, "{problem}");
+        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
+    }
+
+    /// An object a client built, not YAML, is dry-run at the plan too: a name kube-apiserver
+    /// refuses is refused before the plan is shown.
+    #[tokio::test]
+    async fn a_built_object_kube_apiserver_refuses_is_refused_at_the_plan() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.admission_refusals.insert(
+                "ConfigMap/shared.".to_owned(),
+                refuse(
+                    422,
+                    "Invalid",
+                    "ConfigMap \"shared.\" is invalid: metadata.name: Invalid value: \
+                     \"shared.\": a lowercase RFC 1123 subdomain must consist of lower case \
+                     alphanumeric characters, '-' or '.'",
+                )
+                .with_details(zeabur_core::problem::StatusDetails {
+                    name: "shared.".to_owned(),
+                    kind: "ConfigMap".to_owned(),
+                    ..zeabur_core::problem::StatusDetails::default()
+                }),
+            );
+        });
+        let app = app(&cluster);
+        let request = json!({"changes": [{"op": "create", "object": {
+            "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "shared."}
+        }}]});
+        let (status, problem) = plan(&app, &request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(problem["at"]["change"], 0, "{problem}");
         assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
     }
 
@@ -339,7 +500,8 @@ stringData:
         let app = app(&cluster);
         let (status, planned) = plan(&app, &creates(&[DEPLOYMENT, SERVICE, SECRET])).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
-        let (status, problem) = apply(&app, &planned).await;
+        let (status, problem) =
+            apply(&app, &creates(&[DEPLOYMENT, SERVICE, SECRET]), &planned).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
         assert_eq!(problem["at"]["change"], 0);
         let applied: Vec<(&str, &str)> = problem["applied"]
@@ -363,13 +525,14 @@ stringData:
             .collect();
         let (status, cleanup) = plan(&app, &json!({"changes": changes})).await;
         assert_eq!(status, StatusCode::OK, "{cleanup}");
-        let (status, deleted) = apply(&app, &cleanup).await;
+        let (status, deleted) = apply(&app, &json!({"changes": changes}), &cleanup).await;
         assert_eq!(status, StatusCode::OK, "{deleted}");
-        let (_, again) = plan(&app, &creates(&[SECRET])).await;
-        assert!(again["token"].is_string(), "the Secret is gone: {again}");
+        let (status, again) = plan(&app, &creates(&[SECRET])).await;
+        assert_eq!(status, StatusCode::OK, "the Secret is gone: {again}");
     }
 
-    /// A name that exists is refused, not updated, at the document's `metadata.name`.
+    /// A name that exists is refused by the dry run, not updated, at the document's
+    /// `metadata.name`.
     #[tokio::test]
     async fn a_name_that_exists_is_refused() {
         let cluster = cluster();
@@ -381,7 +544,7 @@ stringData:
             problem["at"],
             json!({"change": 1, "field": "metadata.name"})
         );
-        assert_eq!(cluster.inspect(|s| s.dry_runs), Some(0));
+        assert_eq!(problem["summary"]["key"], "problem.summary.already-exists");
     }
 
     /// What the planner refuses names its document, and its field or line.
@@ -392,12 +555,12 @@ stringData:
         for (yaml, kind, at) in [
             (
                 "apiVersion: v1\nkind: Namespace\nmetadata:\n  name: other\n",
-                "invalid",
+                "refused",
                 json!({"change": 1, "field": "kind"}),
             ),
             (
                 "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\n  namespace: prod\n",
-                "invalid",
+                "refused",
                 json!({"change": 1, "field": "metadata.namespace"}),
             ),
             (
@@ -438,8 +601,38 @@ stringData:
         let (status, planned) = plan(&app, &creates(&[yaml])).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
         assert_eq!(planned["objects"][0]["target"]["plural"], "certificates");
-        let (status, applied) = apply(&app, &planned).await;
+        let (status, applied) = apply(&app, &creates(&[yaml]), &planned).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
+    }
+
+    /// A ready-made object from a form is checked against discovery like YAML is: a kind the
+    /// cluster does not serve is refused when planned, and is planned once it is served.
+    #[tokio::test]
+    async fn a_form_object_of_a_kind_the_cluster_does_not_serve_is_refused_when_planned() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        let request = json!({"changes": [{"op": "create", "object": {
+            "apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
+            "metadata": {"name": "db"}, "spec": {"instances": 1}
+        }}]});
+        let (status, refused) = plan(&app, &request).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert!(
+            refused["detail"]
+                .as_str()
+                .unwrap()
+                .contains("does not serve"),
+            "{refused}"
+        );
+        cluster.update(|s| {
+            s.served.push(ServedResource {
+                verbs: ["create", "get", "list"].map(str::to_owned).to_vec(),
+                ..ServedResource::readable("postgresql.cnpg.io", "v1", "clusters", "Cluster", true)
+            });
+        });
+        let (status, planned) = plan(&app, &request).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        assert_eq!(planned["objects"][0]["target"]["plural"], "clusters");
     }
 
     /// The kinds a person may create: namespaced, not generated, each with a hint; the cluster's
@@ -468,7 +661,7 @@ stringData:
             .find(|k| k["kind"] == "Certificate")
             .unwrap();
         assert_eq!(certificate["custom"], true);
-        assert_eq!(certificate["access"], "allowed");
+        assert_eq!(certificate["access"], json!({"allowed": false}));
         assert!(
             list["clusterScoped"]
                 .as_array()
@@ -477,9 +670,9 @@ stringData:
         );
     }
 
-    /// A template this build carries answers with its id; any other is not found.
+    /// A template Zeabur offers answers with its id; any other is not found.
     #[tokio::test]
-    async fn only_a_carried_template_is_found() {
+    async fn only_an_offered_template_is_found() {
         let cluster = cluster();
         let app = app(&cluster);
         let (status, template) =

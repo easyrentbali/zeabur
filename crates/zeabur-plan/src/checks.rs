@@ -1,9 +1,17 @@
 //! Checks for storage, probes and YAML edits, each one fixture operation (`fixtures/mutation`).
 
+use k8s_openapi::api::core::v1::{ExecAction, GRPCAction, HTTPGetAction, Probe, TCPSocketAction};
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
+use serde_json::Value;
+use zeabur_model::kernel::dns::{is_dns_label, is_dns_subdomain};
 use zeabur_model::kernel::quantity;
 
+use crate::json::{meta_of, value_of};
 use crate::rules::Refusal;
 
 fn refusal(code: &str) -> Refusal {
@@ -37,6 +45,19 @@ pub enum AccessMode {
     ReadOnlyMany,
 }
 
+impl AccessMode {
+    /// The mode as Kubernetes names it.
+    #[must_use]
+    pub const fn as_kubernetes(self) -> &'static str {
+        match self {
+            Self::ReadWriteOnce => "ReadWriteOnce",
+            Self::ReadWriteOncePod => "ReadWriteOncePod",
+            Self::ReadWriteMany => "ReadWriteMany",
+            Self::ReadOnlyMany => "ReadOnlyMany",
+        }
+    }
+}
+
 /// A new volume for a workload: a PersistentVolumeClaim and where it is mounted.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -44,9 +65,20 @@ pub enum AccessMode {
 pub struct VolumeRequest {
     /// The volume's name in the pod.
     #[serde(default)]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(max_length = 63, pattern = "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+    )]
     pub name: String,
     /// The claim's name; absent for `<workload>-<name>`. A claim that exists is never reused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(
+            max_length = 253,
+            pattern = r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+        )
+    )]
     pub claim_name: Option<String>,
     /// How the nodes may mount the claim; absent for `ReadWriteOnce`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,56 +150,6 @@ fn is_under(path: &str, parent: &str) -> bool {
             .is_some_and(|r| r.starts_with('/'))
 }
 
-/// Whether `name` is an RFC 1123 label: lower-case letters, digits and `-`, at most 63, starting
-/// and ending with a letter or digit [k8s-names].
-///
-/// [k8s-names]: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#dns-label-names
-#[must_use]
-pub fn is_dns_label(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 63
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-}
-
-/// Whether `name` is an RFC 1123 subdomain, the form of a PersistentVolumeClaim's name.
-///
-/// At most 253 characters, lower-case letters, digits, `-` and `.`, each part between dots
-/// starting and ending with a letter or digit [k8s-subdomain]. Kubernetes does not limit a part to
-/// 63 characters here, unlike a label.
-///
-/// [k8s-subdomain]: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#dns-subdomain-names
-#[must_use]
-pub fn is_dns_subdomain(name: &str) -> bool {
-    name.len() <= 253
-        && name.split('.').all(|part| {
-            let bytes = part.as_bytes();
-            bytes
-                .iter()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-                && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-                && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        })
-}
-
-/// Whether the claim `claim` belongs to StatefulSet `stateful_set` (`mutation.ownedByStatefulSet`):
-/// a StatefulSet names the claims of its `volumeClaimTemplates` `<template>-<set>-<ordinal>`
-/// [k8s-sts-identity].
-///
-/// [k8s-sts-identity]: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#stable-storage
-#[must_use]
-pub fn owned_by_stateful_set(claim: &str, stateful_set: &str) -> bool {
-    claim
-        .rsplit_once('-')
-        .filter(|(_, ordinal)| !ordinal.is_empty() && ordinal.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|(rest, _)| rest.strip_suffix(stateful_set))
-        .is_some_and(|template| template.len() > 1 && template.ends_with('-'))
-}
-
 // ── Probes ───────────────────────────────────────────────────────────────────────────────────
 
 /// How a probe checks the container.
@@ -231,6 +213,10 @@ pub struct ProbeRequest {
 ///
 /// `missing_probe_port`, `invalid_probe_port`, `undeclared_probe_port`, `invalid_probe_path`,
 /// `invalid_probe_scheme`, `missing_probe_command`, `invalid_probe_timing`.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub fn probe_config(request: &ProbeRequest, ports: &[i32]) -> Result<Value, Refusal> {
     let checked_port = || -> Result<i32, Refusal> {
         let port = request.port.ok_or_else(|| refusal("missing_probe_port"))?;
@@ -249,48 +235,69 @@ pub fn probe_config(request: &ProbeRequest, ports: &[i32]) -> Result<Value, Refu
             if !path.starts_with('/') {
                 return Err(refusal("invalid_probe_path"));
             }
-            let mut get = json!({"path": path, "port": port});
-            match request.scheme.as_deref() {
-                None | Some("HTTP") => {}
-                Some("HTTPS") => {
-                    if let Some(map) = get.as_object_mut() {
-                        map.insert("scheme".to_owned(), json!("HTTPS"));
-                    }
-                }
+            let scheme = match request.scheme.as_deref() {
+                None | Some("HTTP") => None,
+                Some("HTTPS") => Some("HTTPS".to_owned()),
                 Some(_) => return Err(refusal("invalid_probe_scheme")),
+            };
+            Probe {
+                http_get: Some(HTTPGetAction {
+                    path: Some(path),
+                    port: IntOrString::Int(port),
+                    scheme,
+                    ..HTTPGetAction::default()
+                }),
+                ..Probe::default()
             }
-            json!({ "httpGet": get })
         }
-        ProbeHandler::TcpSocket => json!({"tcpSocket": {"port": checked_port()?}}),
-        ProbeHandler::Grpc => json!({"grpc": {"port": checked_port()?}}),
+        ProbeHandler::TcpSocket => Probe {
+            tcp_socket: Some(TCPSocketAction {
+                port: IntOrString::Int(checked_port()?),
+                host: None,
+            }),
+            ..Probe::default()
+        },
+        ProbeHandler::Grpc => Probe {
+            grpc: Some(GRPCAction {
+                port: checked_port()?,
+                service: None,
+            }),
+            ..Probe::default()
+        },
         ProbeHandler::Exec => {
             let command = request
                 .command
                 .clone()
                 .filter(|c| c.first().is_some_and(|first| !first.is_empty()))
                 .ok_or_else(|| refusal("missing_probe_command"))?;
-            json!({"exec": {"command": command}})
+            Probe {
+                exec: Some(ExecAction {
+                    command: Some(command),
+                }),
+                ..Probe::default()
+            }
         }
     };
     // The API's minimums [k8s-probe-fields].
     //
     // [k8s-probe-fields]: https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#configure-probes
     let timings = [
-        ("initialDelaySeconds", request.initial_delay_seconds, 0),
-        ("periodSeconds", request.period_seconds, 1),
-        ("timeoutSeconds", request.timeout_seconds, 1),
-        ("failureThreshold", request.failure_threshold, 1),
+        (request.initial_delay_seconds, 0),
+        (request.period_seconds, 1),
+        (request.timeout_seconds, 1),
+        (request.failure_threshold, 1),
     ];
-    for (field, value, min) in timings {
-        let Some(value) = value else { continue };
-        if value < min {
-            return Err(refusal("invalid_probe_timing"));
-        }
-        if let Some(map) = probe.as_object_mut() {
-            map.insert(field.to_owned(), json!(value));
-        }
+    if timings
+        .iter()
+        .any(|(value, min)| value.is_some_and(|v| v < *min))
+    {
+        return Err(refusal("invalid_probe_timing"));
     }
-    Ok(probe)
+    probe.initial_delay_seconds = request.initial_delay_seconds;
+    probe.period_seconds = request.period_seconds;
+    probe.timeout_seconds = request.timeout_seconds;
+    probe.failure_threshold = request.failure_threshold;
+    Ok(value_of(&probe))
 }
 
 // ── Compute ──────────────────────────────────────────────────────────────────────────────────
@@ -307,6 +314,11 @@ type Parse = fn(&str) -> Option<u64>;
 /// # Errors
 ///
 /// `invalid_quantity`, `request_above_limit`.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub fn validate_resources(resources: &Value) -> Result<(), Refusal> {
     for section in ["requests", "limits"] {
         for (name, value) in resources
@@ -417,6 +429,11 @@ pub fn resource_allowed(resource: &ResourceRef) -> Allowed {
 ///
 /// `missing_api_version_or_kind`, `api_version_mismatch`, `kind_mismatch`, `name_mismatch`,
 /// `namespace_mismatch`.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub fn reconcile_identity(
     resource: &ResourceRef,
     kind: &str,
@@ -436,14 +453,11 @@ pub fn reconcile_identity(
     if !body_kind.eq_ignore_ascii_case(kind) {
         return Err(refusal("kind_mismatch"));
     }
-    if body.pointer("/metadata/name").and_then(Value::as_str) != Some(name) {
+    let meta = meta_of(body);
+    if meta.name.as_deref() != Some(name) {
         return Err(refusal("name_mismatch"));
     }
-    if body
-        .pointer("/metadata/namespace")
-        .and_then(Value::as_str)
-        .is_some_and(|ns| ns != namespace)
-    {
+    if meta.namespace.as_deref().is_some_and(|ns| ns != namespace) {
         return Err(refusal("namespace_mismatch"));
     }
     Ok(())
@@ -451,6 +465,8 @@ pub fn reconcile_identity(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]

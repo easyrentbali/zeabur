@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query"
 
 import type { Schemas } from "@/api/client"
 import { buildsQuery } from "@/api/queries"
-import { PartNav } from "@/components/part-nav"
+import { Part as PartOf, PartNav } from "@/components/part-nav"
 import { LoadingRows } from "@/components/page"
 import { cn } from "@/lib/utils"
 import { useDraft } from "@/components/plan/draft"
@@ -29,6 +29,11 @@ const BuildSection = lazy(() =>
     default: m.BuildSection,
   })),
 )
+const ImageUpdates = lazy(() =>
+  import("@/routes/service/image-updates").then((m) => ({
+    default: m.ImageUpdatesSection,
+  })),
+)
 const Security = lazy(() =>
   import("@/routes/service/security").then((m) => ({
     default: m.SecuritySection,
@@ -50,7 +55,7 @@ const HealthChecks = lazy(() =>
   })),
 )
 
-/** Build, schedule, compute, health checks, storage, security and scheduled tasks, one under the other;
+/** Build, automatic updates, schedule, compute, health checks, storage, security and scheduled tasks, one under the other;
  * edits other than the build's wait in the draft. */
 export function SettingsTab({
   project,
@@ -63,14 +68,15 @@ export function SettingsTab({
   project: string
   service: Service
   network: Network
-  unreadable: Schemas.UnreadableView[]
+  unreadable: Schemas.Status[]
   mode?: ServiceMode
   onMode: (mode?: ServiceMode) => void
 }) {
   const t = useT()
   const draft = useDraft()
   const hash = useLocation({ select: (l) => l.hash })
-  const builds = buildsOf(service, useQuery(buildsQuery(project)).data?.builds)
+  const data = useQuery(buildsQuery(project)).data
+  const builds = buildsOf(service, data?.builds)
   const parts = partsOf(service, builds.length > 0)
 
   useEffect(() => {
@@ -96,7 +102,12 @@ export function SettingsTab({
         <Suspense fallback={<LoadingRows label={t("common.loading")} rows={4} />}>
           {parts.includes("build") ? (
             <Part id="build">
-              <BuildSection project={project} builds={builds} />
+              <BuildSection project={project} service={service} builds={builds} />
+            </Part>
+          ) : null}
+          {parts.includes("updates") ? (
+            <Part id="updates">
+              <ImageUpdates project={project} service={service} />
             </Part>
           ) : null}
           {parts.includes("schedule") ? (
@@ -114,7 +125,7 @@ export function SettingsTab({
           ) : null}
           <Part id="storage">
             <div className="flex flex-col gap-4">
-              <RefusedKinds unreadable={refusedAmong(unreadable, refusedPlaces.claims)} />
+              <RefusedKinds errors={refusedAmong(unreadable, refusedPlaces.claims)} />
               <StorageTab project={project} service={service} />
             </div>
           </Part>
@@ -135,8 +146,11 @@ export function SettingsTab({
 }
 
 function partsOf(service: Service, built: boolean): SettingsPart[] {
+  // A long-running service without a Build may connect a repository there.
   return [
-    ...(built ? (["build"] as const) : []),
+    ...(built || !isTask(service.kind) ? (["build"] as const) : []),
+    // A built service deploys its new builds, which the Build tab turns on.
+    ...(!built && service.imageUpdates ? (["updates"] as const) : []),
     ...(service.schedule ? (["schedule"] as const) : []),
     "compute",
     ...(isTask(service.kind) ? [] : (["health-checks"] as const)),
@@ -150,9 +164,9 @@ function partsOf(service: Service, built: boolean): SettingsPart[] {
 function Part({ id, children }: { id: SettingsPart; children: ReactNode }) {
   const t = useT()
   return (
-    <section id={id} aria-label={t(`part.${id}`)} className="scroll-mt-6">
+    <PartOf id={id} label={t(`part.${id}`)}>
       {children}
-    </section>
+    </PartOf>
   )
 }
 

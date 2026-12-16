@@ -1,48 +1,80 @@
-import { describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 
+import type { Schemas } from "@/api/client"
 import { actionOf, describe as describePlan } from "@/components/plan/describe"
-import type { Translate } from "@/i18n"
+import { databaseLink } from "@/lib/place"
+import { databaseNodes } from "@/model/database-parts"
+import { engineTemplates, postgresTemplate } from "@/test/fixtures"
 
 import {
-  backUpNow,
   backUpNowSummary,
-  backupName,
+  backupKeys,
+  backupsForm,
+  backupFieldsUnknown,
   backupsSummary,
-  canBackUpNow,
+  isStalled,
   commands,
   connectionUri,
   createDatabase,
   databaseAddress,
   DATABASE_LABEL,
   deleteDatabase,
-  madeObjects,
-  addPerThreadCaches,
   eventsOf,
-  enableBackups,
   nameProblem,
   newBackupTarget,
   newDatabase,
-  newPassword,
-  presetOf,
+  passwordSecret,
+  outside,
   dragonflyArgs,
-  presetResources,
-  reshapeDatabase,
-  sizePresets,
+  dragonflyLeastMemory,
+  amountsOf,
+  shapeForm,
+  startingResources,
+  missingTemplate,
+  memberOptions,
+  unfinishedRequirement,
+  versionChoices,
+  operatorName,
+  creatable,
+  asksForBackups,
   rseqNote,
   shellCommand,
+  shellPod,
   storageProblem,
   targetProblems,
   type Database,
 } from "@/model/databases"
+import {
+  at,
+  backupSchedule,
+  echoT,
+  eventView,
+  list,
+  objectKind,
+  objectList,
+  objectSummary,
+  origin,
+  pod,
+} from "@/test/fixtures"
+
+const templates = [postgresTemplate(), ...engineTemplates()]
+
+const created = (change: Schemas.Change | undefined): unknown => {
+  if (change?.op !== "create" || !change.object) throw new Error("expected a create change")
+  return change.object
+}
 
 const postgres: Database = {
   apiVersion: "postgresql.cnpg.io/v1",
+  apiGroup: "postgresql.cnpg.io",
+  apiGroupVersion: "v1",
   kind: "Cluster",
   resource: "clusters",
   engine: "postgresql",
   provider: "cloudnative-pg",
   name: "pg",
-  state: "ready",
+  status: { health: "ok", word: "ready" },
+  conditions: [],
   members: 1,
   ready: 1,
   primary: "pg-1",
@@ -54,7 +86,7 @@ const postgres: Database = {
     port: 5432,
     database: "app",
     username: "app",
-    secret: "pg-app",
+    secretName: "pg-app",
     usernameKey: "username",
     passwordKey: "password",
   },
@@ -64,12 +96,13 @@ const postgres: Database = {
     kind: "Cluster",
     metadata: { name: "pg", namespace: "shop", finalizers: ["x"] },
     spec: { instances: 1, plugins: [{ name: "other" }] },
-  } as unknown as Database["object"],
+  },
 }
 
 const mongo: Database = {
   ...postgres,
   apiVersion: "psmdb.percona.com/v1",
+  apiGroup: "psmdb.percona.com",
   kind: "PerconaServerMongoDB",
   resource: "perconaservermongodbs",
   engine: "mongodb",
@@ -80,7 +113,7 @@ const mongo: Database = {
     host: "mongo-rs0.shop.svc",
     port: 27017,
     database: "admin",
-    secret: "mongo-secrets",
+    secretName: "mongo-secrets",
     usernameKey: "MONGODB_DATABASE_ADMIN_USER",
     passwordKey: "MONGODB_DATABASE_ADMIN_PASSWORD",
     options: "replicaSet=rs0",
@@ -90,7 +123,35 @@ const mongo: Database = {
     kind: "PerconaServerMongoDB",
     metadata: { name: "mongo" },
     spec: { replsets: [{ name: "rs0", size: 1 }], backup: { enabled: false, image: "pbm:1" } },
-  } as unknown as Database["object"],
+  },
+}
+
+/** A `MongoDBCommunity` of MongoDB Controllers for Kubernetes, which Zeabur does not create. */
+const community: Database = {
+  ...mongo,
+  apiVersion: "mongodbcommunity.mongodb.com/v1",
+  apiGroup: "mongodbcommunity.mongodb.com",
+  kind: "MongoDBCommunity",
+  resource: "mongodbcommunity",
+  provider: "mongodb-kubernetes",
+  version: "8.0.4",
+  unmanaged: true,
+  connection: {
+    host: "mongo-svc.shop.svc",
+    port: 27017,
+    database: "admin",
+    username: "app",
+    secretName: "mongo-admin-app",
+    usernameKey: "username",
+    passwordKey: "password",
+    options: "replicaSet=mongo",
+  },
+  object: {
+    apiVersion: "mongodbcommunity.mongodb.com/v1",
+    kind: "MongoDBCommunity",
+    metadata: { name: "mongo" },
+    spec: { members: 3, type: "ReplicaSet", version: "8.0.4" },
+  },
 }
 
 const target = {
@@ -104,38 +165,64 @@ const target = {
 describe("a new database", () => {
   test("one member on one node; MongoDB asks for three where there are more", () => {
     expect(newDatabase("postgresql", 3).members).toBe(1)
-    expect(newDatabase("mongodb", 1).members).toBe(1)
-    expect(newDatabase("mongodb", 3).members).toBe(3)
+    expect(newDatabase("mongodb", 1, templates).members).toBe(1)
+    expect(newDatabase("mongodb", 3, templates).members).toBe(3)
   })
 
-  test("PostgreSQL is a Cluster with the chosen image, size and resources", () => {
-    const [change] = createDatabase({ ...newDatabase("postgresql", 1), name: "db", version: "17" })
-    expect(change).toEqual({
-      op: "create",
-      object: {
-        apiVersion: "postgresql.cnpg.io/v1",
-        kind: "Cluster",
-        metadata: { name: "db", labels: { "zeabur.com/database": "db" } },
-        spec: {
-          instances: 1,
-          imageName: "ghcr.io/cloudnative-pg/postgresql:17-standard-trixie",
-          storage: { size: "5Gi" },
-          resources: presetResources.postgresql.small,
+  test("PostgreSQL offers the template's versions and member counts and starts on its default", () => {
+    expect(versionChoices("postgresql", templates)).toEqual(["19", "18", "17", "16"])
+    expect(memberOptions("postgresql", templates)).toEqual([1, 2, 3, 4, 5])
+    expect(newDatabase("postgresql", 1, templates).version).toBe("18")
+  })
+
+  test("PostgreSQL waits for a CloudNativePG whose plan has a step left, such as its image catalog", () => {
+    const requirement = {
+      capability: "databases",
+      component: "cloudnative-pg",
+      name: "CloudNativePG",
+      state: "installed",
+    } as const
+    const withCnpg = [postgresTemplate({ requires: [requirement] })]
+    const cnpg = (unstarted?: string[]): Schemas.Installation => ({
+      component: "cloudnative-pg",
+      displayName: "CloudNativePG",
+      running: true,
+      source: "zeabur",
+      ...(unstarted ? { unstarted } : {}),
+    })
+    expect(unfinishedRequirement("postgresql", withCnpg, [cnpg(["image-catalog"])])).toEqual(
+      requirement,
+    )
+    expect(unfinishedRequirement("postgresql", withCnpg, [cnpg()])).toBeUndefined()
+    expect(unfinishedRequirement("postgresql", withCnpg, undefined)).toBeUndefined()
+  })
+
+  test("PostgreSQL is the catalogue template, with the form's values as its inputs", () => {
+    const form = { ...newDatabase("postgresql", 1, templates), name: "db", version: "17" }
+    expect(createDatabase(form, templates)).toEqual([
+      {
+        op: "template",
+        template: "postgresql",
+        revision: "r1",
+        inputs: {
+          name: "db",
+          version: "17",
+          members: "1",
+          storage: "5Gi",
         },
       },
-    } as never)
+    ])
+    expect(() => createDatabase(form, [])).toThrow()
   })
 
   test("a chosen storage class goes where each operator reads it", () => {
-    const pg = createDatabase({ ...newDatabase("postgresql", 1), storageClass: "longhorn" })[0]
-    expect((pg as never as { object: { spec: { storage: unknown } } }).object.spec.storage).toEqual(
-      { size: "5Gi", storageClass: "longhorn" },
+    const pg = { ...newDatabase("postgresql", 1, templates), storageClass: "longhorn" }
+    expect(createDatabase(pg, templates)[0]).toMatchObject({ inputs: { storageClass: "longhorn" } })
+    const [mongo] = createDatabase(
+      { ...newDatabase("mongodb", 3, templates), storageClass: "local-path" },
+      templates,
     )
-    const mongo = createDatabase({ ...newDatabase("mongodb", 3), storageClass: "local-path" })[0]
-    const replset = (
-      mongo as never as { object: { spec: { replsets: [Record<string, unknown>] } } }
-    ).object.spec.replsets[0]
-    expect(replset.volumeSpec).toEqual({
+    expect(at(created(mongo), "spec", "replsets", 0, "volumeSpec")).toEqual({
       persistentVolumeClaim: {
         storageClassName: "local-path",
         resources: { requests: { storage: "10Gi" } },
@@ -144,24 +231,31 @@ describe("a new database", () => {
   })
 
   test("a MongoDB replica set under three members says so, and is never sharded", () => {
-    const one = createDatabase(newDatabase("mongodb", 1))[0] as never as { object: { spec: never } }
-    const spec = one.object.spec as Record<string, unknown>
-    expect(spec.unsafeFlags).toEqual({ replsetSize: true })
-    expect(spec.sharding).toEqual({ enabled: false })
-    expect(spec.users).toEqual([
+    const [one] = createDatabase(newDatabase("mongodb", 1, templates), templates)
+    const spec = at(created(one), "spec")
+    expect(at(spec, "unsafeFlags")).toEqual({ replsetSize: true })
+    expect(at(spec, "sharding")).toEqual({ enabled: false })
+    expect(at(spec, "users")).toEqual([
       { name: "app", db: "app", roles: [{ name: "readWrite", db: "app" }] },
     ])
-    const three = createDatabase(newDatabase("mongodb", 3))[0] as never as {
-      object: { spec: never }
-    }
-    expect((three.object.spec as Record<string, unknown>).unsafeFlags).toBeUndefined()
+    const [three] = createDatabase(newDatabase("mongodb", 3, templates), templates)
+    expect(at(created(three), "spec", "unsafeFlags")).toBeUndefined()
+  })
+
+  test("a MongoDB names its users Secret, so it is not the operator's shared default", () => {
+    const [change] = createDatabase(
+      { ...newDatabase("mongodb", 3, templates), name: "mongo" },
+      templates,
+    )
+    expect(at(created(change), "spec", "secrets")).toEqual({ users: "mongo-secrets" })
   })
 
   test("a MongoDB takes its data volumes with it when deleted", () => {
-    const [change] = createDatabase({ ...newDatabase("mongodb", 3), name: "mongo" }) as never as [
-      { object: { metadata: unknown } },
-    ]
-    expect(change.object.metadata).toEqual({
+    const [change] = createDatabase(
+      { ...newDatabase("mongodb", 3, templates), name: "mongo" },
+      templates,
+    )
+    expect(at(created(change), "metadata")).toEqual({
       name: "mongo",
       finalizers: ["percona.com/delete-psmdb-pvc"],
       labels: { "zeabur.com/database": "mongo" },
@@ -177,11 +271,26 @@ describe("a new database", () => {
     expect(nameProblem("pg-main", [])).toBeUndefined()
   })
 
-  test("a preset is recognised from the resources", () => {
-    expect(presetOf("mongodb", presetResources.mongodb.large)).toBe("large")
-    const { requests, limits } = presetResources.postgresql.small
-    expect(presetOf("postgresql", { limits, requests })).toBe("small")
-    expect(presetOf("mongodb", { requests: { cpu: "3" } })).toBeUndefined()
+  test("a new database starts from its template's CPU, memory and disk", () => {
+    expect(startingResources("mysql", templates)).toEqual({
+      requests: { cpu: "100m", memory: "512Mi" },
+      limits: { cpu: "1", memory: "1Gi" },
+    })
+    expect(startingResources("mongodb", templates)).toEqual({
+      requests: { cpu: "100m", memory: "1Gi" },
+      limits: { cpu: "1", memory: "1Gi" },
+    })
+    expect(newDatabase("mariadb", 1, templates).storage).toBe("10Gi")
+    const maria = objects(createDatabase(newDatabase("mariadb", 1, templates), templates)).find(
+      (o) => at(o, "kind") === "MariaDB",
+    )
+    expect(at(maria, "spec", "resources")).toEqual(startingResources("mariadb", templates))
+  })
+
+  test("without the engine's template the form has no starting values to offer", () => {
+    expect(missingTemplate("mongodb", [])).toBe(true)
+    expect(missingTemplate("mongodb", templates)).toBe(false)
+    expect(newDatabase("mongodb", 1).storage).toBe("")
   })
 })
 
@@ -191,34 +300,20 @@ const mongodEnv = (changes: unknown[]) =>
 
 describe("MongoDB 8 memory setting", () => {
   test("a new MongoDB 8 keeps rseq in glibc; MongoDB 7 is left alone", () => {
-    const eight = createDatabase({ ...newDatabase("mongodb", 1), version: "8.0" })
+    const eight = createDatabase(
+      { ...newDatabase("mongodb", 1, templates), version: "8.0" },
+      templates,
+    )
     expect(mongodEnv(eight)).toEqual([{ name: "GLIBC_TUNABLES", value: "glibc.pthread.rseq=1" }])
-    const seven = createDatabase({ ...newDatabase("mongodb", 1), version: "7.0" })
+    const seven = createDatabase(
+      { ...newDatabase("mongodb", 1, templates), version: "7.0" },
+      templates,
+    )
     expect(mongodEnv(seven)).toBeUndefined()
   })
 
-  const eight = { ...mongo, version: "8.0.32-14" }
-
-  test("an existing MongoDB 8 without the setting gets a fix that adds it", () => {
-    expect(rseqNote(eight)).toBe("missing")
-    expect(rseqNote({ ...mongo, version: "7.0.43-23" })).toBeUndefined()
-    const [change] = addPerThreadCaches(eight) as { yaml: string }[]
-    const fixed = { ...eight, object: JSON.parse(change?.yaml ?? "{}") as Database["object"] }
-    expect(rseqNote(fixed)).toBe("set")
-  })
-
-  test("the fix keeps other glibc tunables", () => {
-    const tuned = structuredClone(eight)
-    const spec = (tuned.object as unknown as { spec: { replsets: Record<string, unknown>[] } }).spec
-    spec.replsets[0] = {
-      ...spec.replsets[0],
-      env: [{ name: "GLIBC_TUNABLES", value: "glibc.malloc.arena_max=2:glibc.pthread.rseq=0" }],
-    }
-    const [change] = addPerThreadCaches(tuned) as { yaml: string }[]
-    const env = JSON.parse(change?.yaml ?? "{}").spec.replsets[0].env
-    expect(env).toEqual([
-      { name: "GLIBC_TUNABLES", value: "glibc.malloc.arena_max=2:glibc.pthread.rseq=1" },
-    ])
+  test("a MongoDB 8 that Zeabur did not create gets no note", () => {
+    expect(rseqNote(community)).toBeUndefined()
   })
 })
 
@@ -228,121 +323,62 @@ describe("backups", () => {
     expect(targetProblems(target)).toEqual([])
     expect(targetProblems({ ...target, keepDays: 0 })).toEqual(["keep"])
   })
-
-  test("PostgreSQL: keys, an ObjectStore, the plugin added to the cluster, then the schedule", () => {
-    const changes = enableBackups(postgres, { ...target, path: "/shop/", region: "garage" })
-    expect(changes.map((c) => c.op)).toEqual(["create", "create", "edit", "create"])
-    const [secret, store, edit, schedule] = changes as never as [
-      { object: Record<string, never> },
-      { object: { spec: Record<string, unknown> } },
-      { yaml: string; resource: unknown; name: string },
-      { object: { spec: Record<string, unknown> } },
-    ]
-    expect(secret.object).toMatchObject({
-      kind: "Secret",
-      metadata: { name: "pg-backups-s3" },
-      stringData: { ACCESS_KEY_ID: "id", ACCESS_SECRET_KEY: "secret", REGION: "garage" },
-    })
-    expect(store.object.spec).toMatchObject({
-      retentionPolicy: "7d",
-      configuration: {
-        destinationPath: "s3://backups/shop",
-        endpointURL: "http://s3.test:8333",
-        s3Credentials: { region: { name: "pg-backups-s3", key: "REGION" } },
-      },
-    })
-    expect(edit.resource).toEqual({
-      group: "postgresql.cnpg.io",
-      version: "v1",
-      resource: "clusters",
-    })
-    const edited = JSON.parse(edit.yaml)
-    expect(edited.metadata.finalizers).toEqual(["x"])
-    expect(edited.spec.plugins).toEqual([
-      { name: "other" },
-      {
-        name: "barman-cloud.cloudnative-pg.io",
-        isWALArchiver: true,
-        parameters: { barmanObjectName: "pg-backups" },
-      },
-    ])
-    expect(schedule.object.spec).toMatchObject({
-      schedule: "0 0 3 * * *",
-      cluster: { name: "pg" },
-      method: "plugin",
-    })
-    expect((postgres.object as never as { spec: { plugins: unknown[] } }).spec.plugins).toEqual([
-      { name: "other" },
-    ])
-  })
-
-  test("MongoDB: keys, and the storage and a weekly task in the cluster's own spec", () => {
-    const changes = enableBackups(mongo, { ...target, frequency: "weekly", keepDays: 30 })
-    expect(changes.map((c) => c.op)).toEqual(["create", "edit"])
-    const edited = JSON.parse((changes[1] as { yaml: string }).yaml)
-    expect(edited.spec.backup).toEqual({
-      enabled: true,
-      image: "pbm:1",
-      storages: {
-        backups: {
-          type: "s3",
-          s3: {
-            bucket: "backups",
-            prefix: "mongo",
-            endpointUrl: "http://s3.test:8333",
-            region: "us-east-1",
-            credentialsSecret: "mongo-backups-s3",
-            forcePathStyle: true,
-          },
-        },
-      },
-      tasks: [
-        {
-          name: "scheduled",
-          enabled: true,
-          schedule: "0 3 * * 0",
-          storageName: "backups",
-          type: "logical",
-          retention: { type: "count", count: 5, deleteFromStorage: true },
-        },
-      ],
-    })
-    expect(edited.spec.replsets).toEqual([{ name: "rs0", size: 1 }])
-  })
-
-  test("back up now names the cluster and the plugin or the storage", () => {
-    const now = new Date("2026-10-22T08:09:10.123Z")
-    expect(backupName("pg", now)).toBe("pg-20261022-080910")
-    expect(backUpNow(postgres, now)).toEqual([
-      {
-        op: "create",
-        object: {
-          apiVersion: "postgresql.cnpg.io/v1",
-          kind: "Backup",
-          metadata: { name: "pg-20261022-080910", labels: { "zeabur.com/database": "pg" } },
-          spec: {
-            cluster: { name: "pg" },
-            method: "plugin",
-            pluginConfiguration: { name: "barman-cloud.cloudnative-pg.io" },
-          },
-        },
-      } as never,
-    ])
-    const [mongoBackup] = backUpNow(mongo, now) as never as [{ object: { spec: unknown } }]
-    expect(mongoBackup.object.spec).toEqual({
-      clusterName: "mongo",
-      storageName: "backups",
-      type: "logical",
-    })
-  })
 })
 
 describe("connecting", () => {
-  test("a connection string with the password left out unless given", () => {
-    expect(connectionUri(postgres)).toBe("postgresql://app:PASSWORD@pg-rw.shop.svc:5432/app")
-    expect(connectionUri(mongo, "p@ss")).toBe(
-      "mongodb://USER:p%40ss@mongo-rs0.shop.svc:27017/admin?replicaSet=rs0",
+  test("a hidden password is a marked placeholder, a given one is in the string", () => {
+    expect(connectionUri(postgres)).toBe("postgresql://app:<password>@pg-rw.shop.svc:5432/app")
+    expect(connectionUri(postgres, "s3cret")).toBe(
+      "postgresql://app:s3cret@pg-rw.shop.svc:5432/app",
     )
+    expect(connectionUri(mongo, "p@ss")).toBe(
+      "mongodb://<username>:p%40ss@mongo-rs0.shop.svc:27017/admin?replicaSet=rs0",
+    )
+  })
+
+  test("from outside the cluster: forward a local port, read the Secret, connect locally", () => {
+    expect(outside("shop", postgres)).toEqual({
+      forward: "kubectl -n shop port-forward svc/pg-rw 15432:5432",
+      localPort: 15432,
+      reads: [
+        {
+          label: "password",
+          command:
+            "kubectl -n shop get secret pg-app -o go-template='{{.data.password | base64decode}}'",
+        },
+      ],
+      uri: "postgresql://app:<password>@127.0.0.1:15432/app",
+    })
+  })
+
+  test("from outside: a MongoDB string reaches the one member directly", () => {
+    const steps = outside("shop", mongo)
+    expect(steps.forward).toBe("kubectl -n shop port-forward svc/mongo-rs0 37017:27017")
+    expect(steps.uri).toBe(
+      "mongodb://<username>:<password>@127.0.0.1:37017/admin?directConnection=true",
+    )
+  })
+
+  test("from outside: a user name only in the Secret is read too, an odd key through index", () => {
+    const c = { ...postgres.connection, username: null, usernameKey: "user-name" }
+    const steps = outside("shop", { ...postgres, connection: c })
+    expect(steps.reads.map((r) => r.label)).toEqual(["username", "password"])
+    expect(steps.reads[0]?.command).toBe(
+      `kubectl -n shop get secret pg-app -o go-template='{{index .data "user-name" | base64decode}}'`,
+    )
+  })
+
+  test("from outside: a Dragonfly without a Secret takes no password", () => {
+    const cache: Database = {
+      ...postgres,
+      engine: "dragonfly",
+      connection: { host: "cache.shop.svc", port: 6379, secretName: "", passwordKey: "password" },
+    }
+    expect(outside("shop", cache)).toMatchObject({
+      forward: "kubectl -n shop port-forward svc/cache 16379:6379",
+      reads: [],
+      uri: "redis://127.0.0.1:16379",
+    })
   })
 
   test("kubectl commands for the object and a shell in the primary", () => {
@@ -379,13 +415,77 @@ describe("a terminal in the database", () => {
     expect(shellCommand(mongo).slice(0, 2)).toEqual(["bash", "-c"])
     expect(shellCommand(mongo)[2]).toStartWith("mongosh -u")
   })
+
+  test("opens mongosh in the first member of a MongoDBCommunity, which holds no password", () => {
+    expect(shellPod(community)).toBe("mongo-0")
+    expect(shellCommand(community)).toEqual(["mongosh", "--port", "27017"])
+    expect(connectionUri(community)).toBe(
+      "mongodb://app:<password>@mongo-svc.shop.svc:27017/admin?replicaSet=mongo",
+    )
+  })
+
+  test("opens mongosh on the port a MongoDBCommunity's members listen on", () => {
+    const moved = { ...community, connection: { ...community.connection, port: 27018 } }
+    expect(shellCommand(moved)).toEqual(["mongosh", "--port", "27018"])
+    expect(commands("shop", moved).shell).toBe(
+      "kubectl exec -it -n shop mongo-0 -c mongod -- mongosh --port 27018",
+    )
+  })
+
+  test("opens mongosh over TLS with MCK's CA when a MongoDBCommunity's members need TLS", () => {
+    const tls = {
+      ...community,
+      connection: { ...community.connection, options: "replicaSet=mongo&tls=true" },
+    }
+    expect(shellCommand(tls)).toEqual([
+      "bash",
+      "-c",
+      "exec mongosh --port 27017 --tls --tlsCAFile /var/lib/tls/ca/*.pem --tlsAllowInvalidHostnames",
+    ])
+  })
+})
+
+describe("operator names", () => {
+  test("name MongoDB Controllers for Kubernetes apart from the Percona Operator", () => {
+    const operator = (module: string) =>
+      ({
+        engine: "mongodb",
+        module,
+        error: { code: 403, reason: "Forbidden", message: "forbidden" },
+      }) as Schemas.DatabaseOperator
+    expect(operatorName(operator("percona-server-mongodb"))).toBe("MongoDB")
+    expect(operatorName(operator("mongodb-kubernetes"))).toBe("MongoDB Controllers for Kubernetes")
+  })
+
+  test("leave an operator whose databases Zeabur does not create out of creating", () => {
+    const operators = [
+      { engine: "mongodb", module: "mongodb-kubernetes", unmanaged: true },
+      { engine: "mongodb", module: "percona-server-mongodb" },
+    ] as Schemas.DatabaseOperator[]
+    expect(creatable(operators).map((o) => o.module)).toEqual(["percona-server-mongodb"])
+  })
+})
+
+describe("a database Zeabur did not create beside one of the same engine and name", () => {
+  test("has its own address and graph node", () => {
+    expect(databaseLink("shop", mongo).params.engine).toBe("mongodb")
+    expect(databaseLink("shop", community).params.engine).toBe("mongodb-kubernetes")
+    const ids = databaseNodes([mongo, community]).map((n) => n.id)
+    expect(new Set(ids).size).toBe(2)
+  })
+})
+
+describe("asking for backups", () => {
+  test("happens only for a database Zeabur can back up", () => {
+    expect(asksForBackups(mongo)).toBe(true)
+    expect(asksForBackups(community)).toBe(false)
+  })
 })
 
 describe("events", () => {
-  const event = (kind: string, name: string) =>
-    ({ regarding: { kind, name } }) as unknown as Parameters<typeof eventsOf>[0][number]
+  const event = (kind: string, name: string) => eventView({ regarding: origin(kind, name) })
   test("are those about the object, its members and their volumes", () => {
-    const withPods = { ...postgres, pods: [{ name: "pg-1" }] } as unknown as Database
+    const withPods = { ...postgres, pods: [pod({ name: "pg-1" })] }
     const events = [
       event("Cluster", "pg"),
       event("Cluster", "other"),
@@ -408,35 +508,14 @@ describe("reshaping", () => {
     expect(storageProblem(null, "1Gi")).toBeUndefined()
   })
 
-  test("PostgreSQL's instances, size and storage are the Cluster's spec", () => {
-    const [edit] = reshapeDatabase(postgres, { members: 3, size: "medium", storage: "10Gi" })
-    expect(edit).toMatchObject({
-      op: "edit",
-      resource: { group: "postgresql.cnpg.io", version: "v1", resource: "clusters" },
-      name: "pg",
+  test("the form sends the members, the resources and the storage", () => {
+    const resources = { requests: { cpu: "500m" }, limits: { memory: "1Gi" } }
+    expect(shapeForm({ members: 3, resources, storage: " 20Gi " })).toEqual({
+      members: 3,
+      resources,
+      storage: "20Gi",
     })
-    const spec = JSON.parse((edit as { yaml: string }).yaml).spec
-    expect(spec.instances).toBe(3)
-    expect(spec.resources).toEqual(presetResources.postgresql.medium)
-    expect(spec.storage).toEqual({ size: "10Gi" })
-    expect(spec.plugins).toEqual([{ name: "other" }])
-  })
-
-  test("MongoDB's are the first replica set's, with the flags the operator asks for", () => {
-    const grown = { ...mongo, storage: "2Gi" }
-    const [edit] = reshapeDatabase(grown, { members: 3, size: "small", storage: "4Gi" })
-    const spec = JSON.parse((edit as { yaml: string }).yaml).spec
-    expect(spec.replsets[0]).toMatchObject({
-      name: "rs0",
-      size: 3,
-      volumeSpec: { persistentVolumeClaim: { resources: { requests: { storage: "4Gi" } } } },
-    })
-    expect(spec.enableVolumeExpansion).toBe(true)
-    expect(spec.unsafeFlags).toBeUndefined()
-    const [one] = reshapeDatabase(grown, { members: 1, size: "small", storage: "2Gi" })
-    const single = JSON.parse((one as { yaml: string }).yaml).spec
-    expect(single.unsafeFlags).toEqual({ replsetSize: true })
-    expect(single.enableVolumeExpansion).toBeUndefined()
+    expect(shapeForm({ members: 1, storage: "10Gi" }).resources).toBeUndefined()
   })
 
   test("deleting removes the operator's object", () => {
@@ -445,6 +524,7 @@ describe("reshaping", () => {
         op: "delete",
         resource: { group: "psmdb.percona.com", version: "v1", resource: "perconaservermongodbs" },
         name: "mongo",
+        owned: true,
       },
     ])
   })
@@ -453,116 +533,88 @@ describe("reshaping", () => {
     const labels = (changes: ReturnType<typeof createDatabase>) =>
       changes.map((c) =>
         c.op === "create" || c.op === "copyS3Keys"
-          ? (c.object as unknown as { metadata: { labels?: Record<string, string> } }).metadata
-              .labels?.[DATABASE_LABEL]
+          ? at(created(c), "metadata", "labels", DATABASE_LABEL)
           : "edit",
       )
-    const mysql = createDatabase({ ...newDatabase("mysql", 1), name: "shop" }, password)
+    const mysql = createDatabase({ ...newDatabase("mysql", 1, templates), name: "shop" }, templates)
     expect(labels(mysql).every((l) => l === "shop")).toBe(true)
-    const target = {
-      ...newBackupTarget(),
-      endpoint: "https://s3.test",
-      bucket: "b",
-      accessKey: "a",
-      secretKey: "s",
-    }
-    for (const changes of [enableBackups(postgres, target), backUpNow(postgres, new Date())])
-      expect(
-        labels(changes)
-          .filter((l) => l !== "edit")
-          .every((l) => l === "pg"),
-      ).toBe(true)
-  })
-
-  test("deleting also removes what Zeabur made for it, but not what a controller owns or another database reads", () => {
-    const kind = (group: string, resource: string, items: { name: string; ownerKind?: string }[]) =>
-      ({ group, version: "v1", resource, kind: resource, items }) as never
-    const copy = {
-      ...postgres,
-      name: "pg-copy",
-      object: { spec: { env: [{ secretKeyRef: { name: "pg-backups-s3" } }] } },
-    } as unknown as Database
-    const { gone, kept } = madeObjects(
-      postgres,
-      [
-        kind("", "secrets", [{ name: "pg-backups-s3" }, { name: "pg-app-copy" }]),
-        kind("postgresql.cnpg.io", "clusters", [{ name: "pg" }]),
-        kind("postgresql.cnpg.io", "scheduledbackups", [{ name: "pg-daily" }]),
-        kind("postgresql.cnpg.io", "backups", [{ name: "pg-1", ownerKind: "ScheduledBackup" }]),
-      ],
-      [postgres, copy],
-    )
-    expect(kept).toEqual([{ name: "pg-backups-s3", by: "pg-copy" }])
-    expect(deleteDatabase(postgres, gone).map((c) => (c.op === "delete" ? c.name : c.op))).toEqual([
-      "pg",
-      "pg-app-copy",
-      "pg-daily",
-    ])
   })
 })
 
-const password = () => "pw"
 const objects = (changes: ReturnType<typeof createDatabase>) =>
-  changes.map((c) => (c.op === "create" ? (c.object as Record<string, any>) : {}))
+  changes.map((c): unknown => (c.op === "create" ? c.object : {}))
 
 describe("MySQL, MariaDB and Dragonfly", () => {
   test("MySQL is a MOCO cluster whose every container passes the restricted standard", () => {
-    const form = { ...newDatabase("mysql", 3), storageClass: "fast" }
+    const form = { ...newDatabase("mysql", 3, templates), storageClass: "fast" }
     expect(form.members).toBe(3)
-    const [, cluster] = objects(createDatabase(form, password))
-    expect(cluster?.kind).toBe("MySQLCluster")
-    const pod = cluster?.spec.podTemplate.spec
-    expect(pod.securityContext).toMatchObject({ runAsNonRoot: true, runAsUser: 10000 })
-    expect(pod.containers[0]).toMatchObject({
+    const [, cluster] = objects(createDatabase(form, templates))
+    expect(at(cluster, "kind")).toBe("MySQLCluster")
+    const pod = at(cluster, "spec", "podTemplate", "spec")
+    expect(at(pod, "securityContext")).toMatchObject({ runAsNonRoot: true, runAsUser: 10000 })
+    expect(at(pod, "containers", 0)).toMatchObject({
       name: "mysqld",
       securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } },
     })
     expect(
-      cluster?.spec.podTemplate.overwriteContainers.map((c: { name: string }) => c.name),
+      list(at(cluster, "spec", "podTemplate", "overwriteContainers")).map((c) => at(c, "name")),
     ).toEqual(["agent", "moco-init", "slow-log"])
-    expect(cluster?.spec.volumeClaimTemplates[0].spec.storageClassName).toBe("fast")
+    expect(at(cluster, "spec", "volumeClaimTemplates", 0, "spec", "storageClassName")).toBe("fast")
   })
 
   test("MySQL gets an app database and user from a Job that reads the passwords from Secrets", () => {
-    const changes = objects(createDatabase(newDatabase("mysql", 1), password))
-    expect(changes.map((o) => `${o.kind}/${o.metadata.name}`)).toEqual([
-      "Secret/mysql-app",
-      "MySQLCluster/mysql",
-      "Job/mysql-app-setup",
-    ])
-    expect(changes[1]?.metadata.annotations).toEqual({
+    const changes = objects(createDatabase(newDatabase("mysql", 1, templates), templates))
+    expect(
+      changes.map((o) => `${String(at(o, "kind"))}/${String(at(o, "metadata", "name"))}`),
+    ).toEqual(["Secret/mysql-app", "MySQLCluster/mysql", "Job/mysql-app-setup"])
+    expect(at(changes[1], "metadata", "annotations")).toEqual({
       "zeabur.com/app-database": "app",
       "zeabur.com/app-secret": "mysql-app",
     })
-    const setup = changes[2]?.spec.template.spec.containers[0]
-    expect(setup.env.map((e: { name: string }) => e.name)).toEqual([
+    const setup = at(changes[2], "spec", "template", "spec", "containers", 0)
+    expect(list(at(setup, "env")).map((e) => at(e, "name"))).toEqual([
       "HOST",
       "WRITABLE_PASSWORD",
       "APP_PASSWORD",
     ])
-    expect(setup.securityContext).toMatchObject({ allowPrivilegeEscalation: false })
+    expect(at(setup, "securityContext")).toMatchObject({ allowPrivilegeEscalation: false })
   })
 
   test("MariaDB and Dragonfly get their passwords in Secrets Zeabur makes first", () => {
-    const maria = objects(createDatabase({ ...newDatabase("mariadb", 3), members: 2 }, password))
-    expect(maria.map((o) => `${o.kind}/${o.metadata.name}`)).toEqual([
-      "Secret/mariadb-root",
-      "Secret/mariadb-app",
-      "MariaDB/mariadb",
-    ])
-    expect(maria[2]?.spec).toMatchObject({
+    const maria = objects(
+      createDatabase({ ...newDatabase("mariadb", 3, templates), members: 2 }, templates),
+    )
+    expect(
+      maria.map((o) => `${String(at(o, "kind"))}/${String(at(o, "metadata", "name"))}`),
+    ).toEqual(["Secret/mariadb-root", "Secret/mariadb-app", "MariaDB/mariadb"])
+    expect(at(maria[2], "spec")).toMatchObject({
       replication: { enabled: true },
       passwordSecretKeyRef: { name: "mariadb-app", key: "password", generate: false },
       podSecurityContext: { runAsNonRoot: true },
     })
-    const cache = objects(createDatabase(newDatabase("dragonfly", 1), password))
-    expect(cache[0]?.stringData).toEqual({ password: "pw" })
-    expect(cache[1]?.spec.authentication.passwordFromSecret.name).toBe("dragonfly-auth")
-    expect(cache[1]?.spec.snapshot.persistentVolumeClaimSpec.resources.requests.storage).toBe("2Gi")
+    const cache = objects(createDatabase(newDatabase("dragonfly", 1, templates), templates))
+    expect(at(cache[0], "stringData")).toBeUndefined()
+    expect(at(cache[1], "spec", "authentication", "passwordFromSecret", "name")).toBe(
+      "dragonfly-auth",
+    )
+    expect(
+      at(
+        cache[1],
+        "spec",
+        "snapshot",
+        "persistentVolumeClaimSpec",
+        "resources",
+        "requests",
+        "storage",
+      ),
+    ).toBe("2Gi")
   })
 
-  test("a generated password is 24 letters and digits", () => {
-    expect(newPassword()).toMatch(/^[A-Za-z0-9]{24}$/)
+  test("a password Secret holds no password: Zeabur makes it at apply", () => {
+    expect(passwordSecret("cache-auth")).toMatchObject({
+      generate: { password: { bytes: 18, encoding: "base64url" } },
+    })
+    expect(at(created(passwordSecret("cache-auth")), "stringData")).toBeUndefined()
   })
 
   const as = (engine: Database["engine"], kind: string, resource: string, spec = {}) =>
@@ -575,156 +627,45 @@ describe("MySQL, MariaDB and Dragonfly", () => {
       storage: "5Gi",
       storageClass: "fast",
       object: { kind, metadata: { name: "db" }, spec },
-    }) as unknown as Database
+    }) satisfies Database
 
-  test("MySQL backs up through a BackupPolicy the cluster names, with its keys as AWS variables", () => {
-    const changes = enableBackups(as("mysql", "MySQLCluster", "mysqlclusters"), target)
-    const [, keys, policy, edit] = changes
-    expect(keys?.op === "create" && keys.object?.stringData).toMatchObject({
-      AWS_ACCESS_KEY_ID: "id",
-      AWS_REGION: "us-east-1",
-    })
-    expect(policy?.op === "create" && policy.object?.spec).toMatchObject({
-      schedule: "0 3 * * *",
-      jobConfig: {
-        serviceAccountName: "db-backup",
-        bucketConfig: { bucketName: "backups", endpointURL: "http://s3.test:8333" },
-        envFrom: [{ secretRef: { name: "db-backups-s3" } }],
-        threads: 2,
-        cpu: "500m",
-        memory: "1Gi",
-      },
-    })
-    expect(edit?.op === "edit" && JSON.parse(edit.yaml).spec.backupPolicyName).toBe("db-backups")
-    expect(canBackUpNow("mysql")).toBe(false)
-  })
-
-  test("MOCO's jobs run as a ServiceAccount of their own, whose token MOCO's Role needs", () => {
-    const [account, , policy] = enableBackups(as("mysql", "MySQLCluster", "mysqlclusters"), target)
-    const made = (change: unknown) => (change as { object: Record<string, never> }).object
-    expect(made(account)).toMatchObject({
-      kind: "ServiceAccount",
-      metadata: { name: "db-backup" },
-    })
-    expect(made(account)).not.toHaveProperty("automountServiceAccountToken")
-    expect(made(policy)).toMatchObject({ spec: { jobConfig: { serviceAccountName: "db-backup" } } })
-  })
-
-  test("MariaDB backs up through a scheduled Backup, and on demand to the same bucket", () => {
-    const maria = as("mariadb", "MariaDB", "mariadbs", {
-      podMetadata: { labels: { "templates.zeabur.com/template": "wordpress" } },
-    })
-    const backupPods = {
-      podMetadata: {
-        labels: {
-          "app.kubernetes.io/component": "backup",
-          "templates.zeabur.com/template": "wordpress",
-        },
-      },
-    }
-    const [, backup] = enableBackups(maria, { ...target, keepDays: 3 })
-    expect(backup?.op === "create" && backup.object?.spec).toMatchObject({
-      schedule: { cron: "0 3 * * *" },
-      maxRetention: "72h",
-      storage: {
-        s3: { bucket: "backups", prefix: "db", endpoint: "s3.test:8333", tls: { enabled: false } },
-      },
-      ...backupPods,
-    })
-    const now = backUpNow(
-      {
-        ...maria,
-        backups: {
-          ...maria.backups,
-          store: {
-            name: "db-scheduled",
-            destination: "s3://backups/db",
-            endpoint: "https://s3.test",
-            region: "eu",
-            secret: "db-backups-s3",
-            inUse: true,
-          },
-        },
-      },
-      new Date("2026-10-23T01:02:03Z"),
-    )
-    expect(now[0]?.op === "create" && now[0].object?.spec).toMatchObject({
-      mariaDbRef: { name: "db" },
-      storage: { s3: { bucket: "backups", prefix: "db", region: "eu", tls: { enabled: true } } },
-      ...backupPods,
-    })
-  })
-
-  test("every Dragonfly preset gets threads and maxmemory that fit its limits", () => {
-    for (const size of sizePresets) {
-      const form = { ...newDatabase("dragonfly", 1), size }
-      const spec = objects(createDatabase(form, () => "pw"))[1]?.spec
-      const threads = Number(
-        spec.args.find((a: string) => a.startsWith("--proactor_threads="))?.split("=")[1],
+  test("a new Dragonfly gets threads and maxmemory that fit its limits", () => {
+    {
+      const form = newDatabase("dragonfly", 1, templates)
+      const args = list(at(objects(createDatabase(form, templates))[1], "spec", "args")).filter(
+        (a) => typeof a === "string",
       )
-      const maxmemory = Number(
-        spec.args.find((a: string) => a.startsWith("--maxmemory="))?.match(/\d+/)?.[0],
-      )
+      const threads = Number(args.find((a) => a.startsWith("--proactor_threads="))?.split("=")[1])
+      const maxmemory = Number(args.find((a) => a.startsWith("--maxmemory="))?.match(/\d+/)?.[0])
       expect(maxmemory).toBe(threads * 256)
-      expect(spec.args).toContain("--version_check=false")
-      expect(maxmemory).toBeLessThan(parseInt(presetResources.dragonfly[size].limits.memory))
+      expect(args).toContain("--version_check=false")
+      expect(maxmemory).toBeLessThan(384)
     }
+  })
+
+  test("Dragonfly's memory limit must hold 320 MiB for each thread, and it runs at least one", () => {
+    expect(dragonflyLeastMemory({ cpu: "4" })).toBe("1280Mi")
+    expect(dragonflyLeastMemory({ cpu: "1500m" })).toBe("640Mi")
+    expect(dragonflyLeastMemory({ memory: "1Gi" })).toBe("320Mi")
+  })
+
+  test("amounts read a quantity the object holds as a number", () => {
+    const cache = as("dragonfly", "Dragonfly", "dragonflies", {})
+    const amounts = amountsOf({
+      ...cache,
+      resources: { requests: { cpu: 0.5 }, limits: { cpu: 1, memory: "384Mi" } },
+    } as typeof cache)
+    expect(amounts).toEqual({
+      cpuRequest: "0.5",
+      cpuLimit: "1",
+      memoryRequest: "",
+      memoryLimit: "384Mi",
+    })
   })
 
   test("a Dragonfly without a CPU limit gets threads from its memory", () => {
     expect(dragonflyArgs({ memory: "1Gi" })).toContain("--proactor_threads=3")
     expect(dragonflyArgs({ memory: "300Mi" })).toContain("--proactor_threads=1")
-  })
-
-  test("resizing a Dragonfly recomputes its threads and keeps other flags", () => {
-    const cache = as("dragonfly", "Dragonfly", "dragonflies", {
-      args: ["--proactor_threads=1", "--maxmemory=256mb", "--cluster_mode=emulated"],
-    })
-    const [edit] = reshapeDatabase(cache, { members: 1, size: "large", storage: "2Gi" })
-    const spec = edit?.op === "edit" ? JSON.parse(edit.yaml).spec : {}
-    expect(spec.args).toEqual([
-      "--cluster_mode=emulated",
-      "--proactor_threads=4",
-      "--maxmemory=1024mb",
-      "--version_check=false",
-    ])
-  })
-
-  test("Dragonfly snapshots to the bucket with the endpoint as its flags", () => {
-    const cache = as("dragonfly", "Dragonfly", "dragonflies", {
-      args: ["--s3_endpoint=old", "--maxmemory=1gb"],
-      env: [{ name: "AWS_REGION", value: "x" }],
-      snapshot: { cron: "0 * * * *", persistentVolumeClaimSpec: {} },
-    })
-    const [, edit] = enableBackups(cache, target)
-    const spec = edit?.op === "edit" ? JSON.parse(edit.yaml).spec : {}
-    expect(spec.args).toEqual([
-      "--maxmemory=1gb",
-      "--s3_endpoint=s3.test:8333",
-      "--s3_use_https=false",
-    ])
-    expect(spec.env.map((e: { name: string }) => e.name)).toEqual([
-      "AWS_ACCESS_KEY_ID",
-      "AWS_SECRET_ACCESS_KEY",
-      "AWS_REGION",
-    ])
-    expect(spec.snapshot).toMatchObject({ dir: "s3://backups/db", persistentVolumeClaimSpec: {} })
-  })
-
-  test("reshaping MySQL changes mysqld's resources and the data claim template", () => {
-    const mysql = as("mysql", "MySQLCluster", "mysqlclusters", {
-      replicas: 1,
-      podTemplate: { spec: { containers: [{ name: "mysqld", image: "m" }] } },
-      volumeClaimTemplates: [{ metadata: { name: "mysql-data" }, spec: { resources: {} } }],
-    })
-    const [edit] = reshapeDatabase(mysql, { members: 3, size: "medium", storage: "8Gi" })
-    const spec = edit?.op === "edit" ? JSON.parse(edit.yaml).spec : {}
-    expect(spec.replicas).toBe(3)
-    expect(spec.podTemplate.spec.containers[0]).toMatchObject({
-      image: "m",
-      resources: presetResources.mysql.medium,
-    })
-    expect(spec.volumeClaimTemplates[0].spec.resources.requests.storage).toBe("8Gi")
   })
 
   test("Dragonfly's terminal signs in with the password the operator gives the server", () => {
@@ -736,17 +677,30 @@ describe("MySQL, MariaDB and Dragonfly", () => {
 })
 
 describe("the review of a backup form", () => {
-  const t = ((key: string, ...args: unknown[]) =>
-    args.length > 0 ? `${key}(${args.join(", ")})` : key) as unknown as Translate
+  const t = echoT
   const empty = { objects: [], impact: [], warnings: [] }
+  const zone = process.env.TZ
+  beforeAll(() => {
+    process.env.TZ = "Asia/Taipei"
+  })
+  afterAll(() => {
+    process.env.TZ = zone
+  })
 
-  test("says the schedule, the bucket, the keys and the restart instead of the objects", () => {
+  test("says the schedule in both zones, the bucket, the keys and the restart instead of the objects", () => {
     const ask = {
-      changes: enableBackups(postgres, target),
+      changes: [
+        {
+          op: "edit" as const,
+          resource: { group: "postgresql.cnpg.io", version: "v1", resource: "clusters" },
+          name: "pg",
+          yaml: "{}",
+        },
+      ],
       summary: backupsSummary(t, postgres, target),
     }
     expect(describePlan(t, ask, empty, () => undefined).lines).toEqual([
-      "db.backup.said(pg, false, s3://backups/pg (http://s3.test:8333))",
+      "db.backup.said(pg, backupTime.both(backupTime.daily(11:00), backupTime.utc(, 03:00)), s3://backups/pg (http://s3.test:8333))",
       "db.backup.saidKeep(7)",
       "db.backup.saidKeys(pg-backups-s3)",
       "db.backup.saidRestart(pg)",
@@ -763,5 +717,117 @@ describe("the review of a backup form", () => {
       lines: ["db.backup.saidNow(pg, s3://backups/pg)"],
       action: "db.backup.now",
     })
+  })
+})
+
+describe("a stalled backup", () => {
+  const started = "2026-11-22T02:00:00Z"
+  const run = { name: "pg-1", outcome: "running", startedAt: started } as Schemas.BackupRun
+  const at = (minutes: number) => Date.parse(started) + minutes * 60_000
+
+  test("a PostgreSQL backup is stalled after an hour and one that just started is not", () => {
+    expect(isStalled(postgres, run, at(59))).toBe(false)
+    expect(isStalled(postgres, run, at(61))).toBe(true)
+  })
+
+  test("a finished backup and another engine's are never stalled", () => {
+    expect(isStalled(postgres, { ...run, outcome: "succeeded" }, at(600))).toBe(false)
+    expect(isStalled({ ...postgres, engine: "mongodb" }, run, at(600))).toBe(false)
+  })
+})
+
+describe("changing backups", () => {
+  const store = (name: string, more = {}) => ({
+    name,
+    secretName: "db-backups-s3",
+    destination: "s3://backups/db",
+    endpoint: "http://s3.test:8333",
+    inUse: true,
+    ...more,
+  })
+  const schedule = (name: string, cron: string, paused = false) =>
+    backupSchedule({ name: `shop/${name}`, cron, paused })
+  const on = (
+    engine: Database["engine"],
+    resource: string,
+    spec: Record<string, unknown>,
+    backups: Partial<Database["backups"]>,
+  ) =>
+    ({
+      ...postgres,
+      engine,
+      resource,
+      name: "db",
+      origin: { ...origin("Cluster", "db"), namespace: "shop" },
+      backups: { schedules: [], runs: [], ready: true, ...backups },
+      object: { metadata: { name: "db", namespace: "shop" }, spec },
+    }) satisfies Database
+  const kept = { ...target, accessKey: "", secretKey: "" }
+
+  const pg = on(
+    "postgresql",
+    "clusters",
+    {
+      plugins: [
+        {
+          name: "barman-cloud.cloudnative-pg.io",
+          isWALArchiver: true,
+          parameters: { barmanObjectName: "db-backups" },
+        },
+      ],
+    },
+    {
+      store: store("db-backups", { retention: "7d" }),
+      schedules: [schedule("db-scheduled", "0 0 3 * * *")],
+    },
+  )
+
+  test("the keys Secret exists when it is listed, though its values cannot be read", () => {
+    const listed = (...names: string[]) =>
+      objectList({
+        items: [objectKind({ items: names.map((name) => objectSummary({ id: name, name })) })],
+      })
+    const unread = backupKeys(pg, undefined, listed("db-backups-s3"))
+    expect(unread).toEqual({ keysExist: true, regionSaved: true })
+    expect(targetProblems(kept, unread.keysExist)).toEqual([])
+    expect(backupKeys(pg, undefined, listed("other"))).toEqual({
+      keysExist: false,
+      regionSaved: false,
+    })
+    const noRegion = { ACCESS_KEY_ID: "YQ==", ACCESS_SECRET_KEY: "Yg==" }
+    expect(backupKeys(pg, noRegion)).toEqual({ keysExist: true, regionSaved: false })
+  })
+
+  test("the form goes to the server as typed; empty keys keep the Secret's", () => {
+    expect(backupsForm({ ...target, path: " /nightly/ " }, true)).toMatchObject({
+      endpoint: "http://s3.test:8333",
+      bucket: "backups",
+      path: "/nightly/",
+      keys: { type: "typed", accessKey: "id", secretKey: "secret" },
+      keepDays: target.keepDays,
+    })
+    expect(backupsForm(kept, true).keys).toBeUndefined()
+    expect(backupsForm({ ...kept, destination: "r2" }, true).keys).toEqual({
+      type: "destination",
+      name: "r2",
+    })
+  })
+})
+
+describe("backup fields that do not read", () => {
+  test("a run that does not read does not stop a change to the backups", () => {
+    const odd = {
+      ...postgres,
+      backups: {
+        ...postgres.backups,
+        runs: [
+          {
+            ...postgres.backups.runs[0],
+            error: { code: 422, reason: "Invalid", message: "invalid type" },
+          },
+        ],
+      },
+    } as Database
+    expect(backupFieldsUnknown(odd)).toBe(false)
   })
 })

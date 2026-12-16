@@ -13,9 +13,10 @@ mod tests {
     use zeabur_kube::k8s_openapi::api::networking::v1::Ingress;
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{DynamicObject, NamespaceObjects, SecretSummary, ServedResource};
+    use zeabur_telemetry::Feature;
 
-    use crate::common::send;
-    use crate::support::TestApi;
+    use crate::common::{apply_body, send};
+    use crate::support::{TestApi, recorder, taken};
 
     const TRACE: &str = "/api/v1/projects/shop/services/deployment/web/trace";
 
@@ -177,7 +178,7 @@ mod tests {
             &app,
             "POST",
             "/api/v1/projects/shop/apply",
-            Some(&json!({"token": planned["token"]})),
+            Some(&apply_body(&fix["changes"], &planned)),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
@@ -209,7 +210,7 @@ mod tests {
                 "diagnosis.unreachable.cause.targetPort"
             ]
         );
-        assert_eq!(trace["diagnoses"][0]["fault"]["origin"], "component");
+        assert_eq!(trace["diagnoses"][0]["fault"]["layer"], "component");
     }
 
     #[tokio::test]
@@ -228,7 +229,7 @@ mod tests {
             "trace.address.elsewhere"
         );
         assert_eq!(domain["hops"][2]["status"], "unknown");
-        assert_eq!(trace["unreadable"][0]["resource"], "deployments.apps");
+        assert_eq!(trace["errors"][0]["details"]["kind"], "deployments");
     }
 
     #[tokio::test]
@@ -268,17 +269,43 @@ mod tests {
         let app = app(&cluster, &[("shop.example.test", "198.51.100.7")]);
         let (status, trace) = send(&app, "GET", TRACE, None).await;
         assert_eq!(status, StatusCode::OK, "{trace}");
-        assert_eq!(trace["ingressAddresses"], json!(["203.0.113.10"]));
+        assert_eq!(
+            trace["ingressRecords"],
+            json!([{"type": "A", "value": "203.0.113.10"}])
+        );
         let domain = &trace["routes"][0]["domain"];
-        assert_eq!(domain["target"], json!(["203.0.113.10"]), "{trace}");
+        assert_eq!(
+            domain["records"],
+            json!([{"type": "A", "value": "203.0.113.10"}]),
+            "{trace}"
+        );
         assert_eq!(domain["dns"], "elsewhere");
         assert_eq!(domain["resolved"], json!(["198.51.100.7"]));
-        assert_eq!(domain["certificate"]["state"], "issuing");
+        assert_eq!(domain["certificate"]["health"], "progress");
         assert_eq!(domain["certificate"]["name"], "web-tls");
         assert_eq!(
             domain["certificate"]["message"],
             "Waiting for HTTP-01 challenge propagation: connection refused"
         );
         assert!(trace["routes"][1].get("domain").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_trace_is_sent_once_read_and_a_missing_service_is_not() {
+        let cluster = cluster(1);
+        let (used, seen) = recorder();
+        let app = TestApi::new(&cluster).with_used(used).router();
+        let (status, _) = send(
+            &app,
+            "GET",
+            "/api/v1/projects/shop/services/deployment/gone/trace",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(taken(&seen), Vec::<Feature>::new());
+        let (status, body) = send(&app, "GET", TRACE, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(taken(&seen), [Feature::TraceViewed]);
     }
 }

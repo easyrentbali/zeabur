@@ -90,19 +90,17 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       securityContext:
-        runAsUser: 65532
-        runAsGroup: 65532
-        runAsNonRoot: true
-        fsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: proxy
           {{- if $proxy.image.digest }}
           image: "{{ $proxy.image.repository }}@{{ $proxy.image.digest }}"
           {{- else }}
-          image: "{{ $proxy.image.repository }}:{{ $proxy.image.tag | default .Chart.AppVersion }}"
+          image: "{{ $proxy.image.repository }}:{{ $proxy.image.tag | default .Chart.Version }}"
           {{- end }}
           imagePullPolicy: {{ $proxy.image.pullPolicy }}
           env:
@@ -117,14 +115,10 @@ spec:
               value: {{ $proxy.logs.url | quote }}
             - name: ZEABUR_PROXY_LOGS_MAX_LIMIT
               value: {{ $proxy.logs.maxLimit | int | quote }}
-            - name: ZEABUR_PROXY_LOGS_MAX_HOURS
-              value: {{ $proxy.logs.maxHours | int | quote }}
             {{- end }}
             {{- if $proxy.metrics.enabled }}
             - name: ZEABUR_PROXY_METRICS_URL
               value: {{ printf "http://%s.%s.svc:%s" (first (splitList ":" $storeService)) $storeNamespace $storePort | quote }}
-            - name: ZEABUR_PROXY_METRICS_MAX_HOURS
-              value: {{ $proxy.metrics.maxHours | int | quote }}
             {{- end }}
           ports:
             - name: https
@@ -145,11 +139,7 @@ spec:
           resources:
             {{- toYaml $proxy.resources | nindent 12 }}
           securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            runAsNonRoot: true
-            capabilities:
-              drop: ["ALL"]
+            {{- toYaml .Values.securityContext | nindent 12 }}
           volumeMounts:
             - name: kube-api
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount

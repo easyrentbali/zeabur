@@ -17,7 +17,7 @@ import { useI18n, useT } from "@/i18n"
 import type { Icon } from "@/lib/icon"
 import { formatDate } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import type { Gate } from "@/model/rights"
+import type { Gate } from "@/components/gate"
 import {
   modeSearch,
   podSearch,
@@ -36,11 +36,25 @@ import {
   MenuTrigger,
 } from "@zeabur-oss/design-system/components/menu"
 import { PageColumn } from "@zeabur-oss/design-system/components/page-column"
-import { Tabs, TabsList, TabsTrigger } from "@zeabur-oss/design-system/components/tabs"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@zeabur-oss/design-system/components/tabs"
+
+/** One tab: its trigger, and what its panel shows while it is the tab shown. */
+export type ShellTab<Tab extends string> = {
+  id: Tab
+  icon: Icon
+  label: string
+  /** False hides the tab and its panel. */
+  when?: boolean
+  /** Beside the label, such as a mark for an edit that waits in this tab. */
+  mark?: ReactNode
+  /** Keeps the panel mounted while another tab is shown. */
+  keepMounted?: boolean
+  render: () => ReactNode
+}
 
 export function StoreShell<Tab extends string>({
   project,
-  icon: StoreIcon,
+  icon,
   name,
   state,
   kind,
@@ -48,6 +62,7 @@ export function StoreShell<Tab extends string>({
   updatedAt,
   failed,
   actions,
+  banner,
   tab,
   tabs,
   tabsLabel,
@@ -55,25 +70,26 @@ export function StoreShell<Tab extends string>({
   children,
 }: {
   project: string
-  icon: Icon
+  icon: ReactNode
   name: string
   state: ReactNode
   /** The engine and version, under the name. */
-  kind: string
+  kind?: string
   created?: string | null
   updatedAt: number
   failed: boolean
   actions: ReactNode
+  /** Between the header and the tabs. */
+  banner?: ReactNode
   tab: Tab
-  /** Each tab shown, with its icon and label. */
-  tabs: { value: Tab; icon: Icon; label: string }[]
+  tabs: ShellTab<Tab>[]
   tabsLabel: string
   onTab: (tab: Tab) => void
-  children: ReactNode
+  /** After the panels: what belongs to the page, not to a tab. */
+  children?: ReactNode
 }) {
-  const t = useT()
-  const { locale } = useI18n()
   const wide = tab === "logs"
+  const shown = tabs.filter(({ when }) => when !== false)
   return (
     <Tabs
       value={tab}
@@ -85,7 +101,7 @@ export function StoreShell<Tab extends string>({
         <PageColumn width="content">
           <div className="flex flex-wrap items-start gap-x-3 gap-y-3 py-4 md:py-6">
             <span className="flex size-10 shrink-0 items-center justify-center rounded-xl border border-main bg-card">
-              <StoreIcon aria-hidden="true" className="size-5" />
+              {icon}
             </span>
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
@@ -94,33 +110,24 @@ export function StoreShell<Tab extends string>({
                 </h1>
                 {state}
               </div>
-              <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-secondary">
-                <span className="whitespace-nowrap">{kind}</span>
-                {created ? (
-                  <span className="whitespace-nowrap">
-                    {t("service.created", formatDate(created, locale))}
-                  </span>
-                ) : null}
-                <Freshness project={project} updatedAt={updatedAt} failed={failed} />
-              </div>
+              <ShellMeta
+                project={project}
+                kind={kind}
+                created={created}
+                updatedAt={updatedAt}
+                failed={failed}
+              />
             </div>
             <div className="flex shrink-0 items-center gap-1.5 max-sm:w-full max-sm:pl-13">
               {actions}
             </div>
           </div>
-          <TabRow>
-            <TabsList aria-label={tabsLabel} className="w-full">
-              {tabs.map(({ value, icon: TabIcon, label }) => (
-                <TabsTrigger key={value} value={value} className="flex-1">
-                  <TabIcon aria-hidden="true" className="max-sm:hidden" />
-                  {label}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-          </TabRow>
+          {banner}
+          <ShellTabList tabs={shown} label={tabsLabel} />
         </PageColumn>
       </header>
       <PageColumn width="content" className={cn("mt-3", wide ? "mb-4 min-h-0 flex-1" : "mb-16")}>
+        <ShellPanels tab={tab} tabs={shown} />
         {children}
       </PageColumn>
     </Tabs>
@@ -137,22 +144,29 @@ export function useStorePage<Tab extends DatabaseTab | ObjectStorageTab>(
   const leave = useNavigate()
   const go = useNavigate()
   const logs = useLogsReadable(project)
+  const shown = all.filter((value) => value !== "logs" || logs)
   return {
     setTab: (next: Tab) => void go({ to: ".", search: tabSearch(next), hash: "" }),
     setPod: (pod?: string) => void go({ to: ".", search: podSearch(pod), replace: true }),
+    logsOf: (pod: string) => void go({ to: ".", search: { tab: "logs", pod }, hash: "" }),
     setMode: (mode?: ServiceMode) => void go({ to: ".", search: modeSearch(mode), hash: "" }),
-    tab: asked === undefined || (asked === "logs" && !logs) ? ("overview" as Tab) : asked,
-    shown: all.filter((value) => value !== "logs" || logs),
+    tab: asked !== undefined && shown.includes(asked) ? asked : ("overview" as Tab),
+    shown,
     gates: useGates(project),
-    unreadable: useQuery(projectQuery(project)).data?.unreadable ?? [],
+    unreadable: useQuery(projectQuery(project)).data?.errors ?? [],
     deleter: usePlanner(
       project,
-      () => void leave({ to: "/projects/$project", params: { project }, search: {} }),
+      () =>
+        void leave({
+          to: "/projects/$project",
+          params: { project },
+          search: {},
+        }),
     ),
   }
 }
 
-/** The ⋯ menu: copy the object's name, other items, then delete. */
+/** The ⋯ menu: copy the object's name, other items, then delete when `onDelete` is given. */
 export function StoreMenu({
   copy,
   deleteGate,
@@ -161,9 +175,9 @@ export function StoreMenu({
   children,
 }: {
   copy: string
-  deleteGate: Gate
-  deleteLabel: string
-  onDelete: () => void
+  deleteGate?: Gate
+  deleteLabel?: string
+  onDelete?: () => void
   children?: ReactNode
 }) {
   const t = useT()
@@ -185,12 +199,83 @@ export function StoreMenu({
           {t("service.copyName")}
         </MenuItem>
         {children}
-        <MenuSeparator />
-        <GatedMenuItem gate={deleteGate} onClick={onDelete}>
-          <TrashIcon aria-hidden="true" />
-          {deleteLabel}
-        </GatedMenuItem>
+        {deleteGate && onDelete ? (
+          <>
+            <MenuSeparator />
+            <GatedMenuItem gate={deleteGate} onClick={onDelete}>
+              <TrashIcon aria-hidden="true" />
+              {deleteLabel}
+            </GatedMenuItem>
+          </>
+        ) : null}
       </MenuContent>
     </Menu>
+  )
+}
+
+function ShellTabList<Tab extends string>({
+  tabs,
+  label,
+}: {
+  tabs: ShellTab<Tab>[]
+  label: string
+}) {
+  return (
+    <TabRow>
+      <TabsList aria-label={label} className="w-full">
+        {tabs.map(({ id, icon: TabIcon, label, mark }) => (
+          <TabsTrigger key={id} value={id} className="flex-1">
+            <TabIcon aria-hidden="true" className="max-sm:hidden" />
+            <span className="relative">
+              {label}
+              {mark ? (
+                <span className="absolute top-1/2 left-full ml-1 -translate-y-1/2">{mark}</span>
+              ) : null}
+            </span>
+          </TabsTrigger>
+        ))}
+      </TabsList>
+    </TabRow>
+  )
+}
+
+function ShellPanels<Tab extends string>({ tab, tabs }: { tab: Tab; tabs: ShellTab<Tab>[] }) {
+  return tabs.map(({ id, keepMounted, render }) => (
+    <TabsContent
+      key={id}
+      value={id}
+      keepMounted={keepMounted}
+      className={tab === "logs" && id === "logs" ? "flex min-h-0 flex-col" : undefined}
+    >
+      {tab === id || keepMounted ? render() : null}
+    </TabsContent>
+  ))
+}
+
+function ShellMeta({
+  project,
+  kind,
+  created,
+  updatedAt,
+  failed,
+}: {
+  project: string
+  kind?: string
+  created?: string | null
+  updatedAt: number
+  failed: boolean
+}) {
+  const t = useT()
+  const { locale } = useI18n()
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-secondary">
+      {kind ? <span className="whitespace-nowrap">{kind}</span> : null}
+      {created ? (
+        <span className="whitespace-nowrap">
+          {t("service.created", formatDate(created, locale))}
+        </span>
+      ) : null}
+      <Freshness project={project} updatedAt={updatedAt} failed={failed} />
+    </div>
   )
 }

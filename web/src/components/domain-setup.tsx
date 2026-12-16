@@ -13,13 +13,12 @@ import { useI18n, useT } from "@/i18n"
 import { formatDate } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import {
-  configuration,
   dnsSetup,
   isSslip,
-  rateLimited,
   recordsFor,
   wildcardFor,
   type DnsRecord,
+  type DnsSetup,
 } from "@/model/domains"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { severity } from "@/model/severity"
@@ -44,10 +43,10 @@ export function DomainState({
 }) {
   const t = useT()
   const { locale } = useI18n()
-  const state = configuration(check)
+  const state = check.setup
   const certificate = check.certificate
   const cert =
-    certificate?.state === "ready"
+    certificate?.health === "ok"
       ? certificate.notAfter
         ? t("domain.cert.until", formatDate(certificate.notAfter, locale))
         : t("domain.cert.ready")
@@ -84,62 +83,36 @@ export function DomainSetup({
   const dns = dnsSetup(host, check, suffixes)
   const certificate = check.certificate
   const certTrouble =
-    certificate && (certificate.state === "failed" || certificate.state === "issuing")
+    certificate && (certificate.health === "fail" || certificate.health === "progress")
       ? certificate
       : undefined
   if (dns.as === "valid" && !certTrouble) return null
-  const wildcard = wildcardFor(host, suffixes)
-  const limited = certTrouble?.state === "failed" && rateLimited(certTrouble.message)
+  const limited = certTrouble?.rateLimited ?? false
   return (
     <div className="flex flex-col gap-3 text-sm">
-      {dns.as === "valid" ? null : (
-        <div className="flex flex-col gap-2">
-          <p className="text-secondary">
-            {dns.as === "missing"
-              ? t("domain.dns.missing", host)
-              : dns.as === "elsewhere"
-                ? t("domain.dns.elsewhere", t("common.list", dns.resolved))
-                : t("domain.dns.unknown")}
-          </p>
-          {dns.records.length === 0 ? (
-            <p className="text-secondary">{t("domain.askAdmin")}</p>
-          ) : (
-            <>
-              <p className="font-medium">
-                {wildcard
-                  ? t("domain.wildcardMissing", wildcard)
-                  : dns.as === "missing"
-                    ? t("domain.addRecord")
-                    : t("domain.theRecord")}
-              </p>
-              <Records records={dns.records} />
-            </>
-          )}
-          {onCheck ? <CheckAgain checking={checking} onCheck={onCheck} /> : null}
-        </div>
-      )}
+      <DnsPart host={host} dns={dns} suffixes={suffixes} checking={checking} onCheck={onCheck} />
       {certTrouble ? (
         <div className="flex flex-col gap-1">
           <p className="flex items-center gap-1.5 font-medium">
             <StatusDot
               health={
-                certTrouble.state === "failed"
+                certTrouble.health === "fail"
                   ? severity.certificateFailed
                   : severity.issuingCertificate
               }
             />
-            {certTrouble.state === "failed" ? t("domain.cert.failed") : t("domain.cert.issuing")}
-            {certTrouble.state === "failed" ? (
+            {certTrouble.health === "fail" ? t("domain.cert.failed") : t("domain.cert.issuing")}
+            {certTrouble.health === "fail" ? (
               <span className="font-normal text-secondary">{t("domain.cert.retries")}</span>
             ) : null}
           </p>
           {limited ? (
             <p className="text-secondary">
-              {isSslip(host) ? t("domain.cert.rateLimitedShared") : t("domain.cert.rateLimited")}
+              {check.shared ? t("domain.cert.rateLimitedShared") : t("domain.cert.rateLimited")}
             </p>
           ) : null}
           {certTrouble.message ? (
-            <Collapsible>
+            <Collapsible defaultOpen={certTrouble.health === "fail"}>
               <CollapsibleTrigger variant="disclosure">
                 <CaretRightIcon aria-hidden="true" />
                 {t("domain.cert.says")}
@@ -153,6 +126,52 @@ export function DomainSetup({
           ) : null}
         </div>
       ) : null}
+    </div>
+  )
+}
+
+function DnsPart({
+  host,
+  dns,
+  suffixes,
+  checking,
+  onCheck,
+}: {
+  host: string
+  dns: DnsSetup
+  suffixes?: readonly string[]
+  checking?: boolean
+  onCheck?: () => void
+}) {
+  const t = useT()
+  if (dns.as === "valid") return null
+  if (dns.as === "name")
+    return <p className="text-secondary">{t("domain.sslipName", t("common.list", dns.resolved))}</p>
+  const wildcard = wildcardFor(host, suffixes)
+  return (
+    <div className="flex flex-col gap-2">
+      <p className="text-secondary">
+        {dns.as === "missing"
+          ? t("domain.dns.missing", host)
+          : dns.as === "elsewhere"
+            ? t("domain.dns.elsewhere", t("common.list", dns.resolved))
+            : t("domain.dns.unknown")}
+      </p>
+      {dns.records.length === 0 ? (
+        <p className="text-secondary">{t("domain.askAdmin")}</p>
+      ) : (
+        <>
+          <p className="font-medium">
+            {wildcard
+              ? t("domain.wildcardMissing", wildcard)
+              : dns.as === "missing"
+                ? t("domain.addRecord")
+                : t("domain.theRecord")}
+          </p>
+          <Records records={dns.records} />
+        </>
+      )}
+      {onCheck ? <CheckAgain checking={checking} onCheck={onCheck} /> : null}
     </div>
   )
 }
@@ -173,18 +192,18 @@ export function CheckAgain({ checking, onCheck }: { checking?: boolean; onCheck:
 /** Under the field that adds a domain: what its DNS will need. */
 export function DnsHint({
   host,
-  addresses,
+  records: given,
   suffixes,
 }: {
   host: string
-  addresses: string[]
+  records: Schemas.DnsRecord[]
   suffixes?: readonly string[]
 }) {
   const t = useT()
   if (isSslip(host)) return null
   const wildcard = wildcardFor(host, suffixes)
   if (wildcard) return <p className="type-meta text-secondary">{t("domain.wildcard", wildcard)}</p>
-  const records = recordsFor(host, addresses)
+  const records = recordsFor(host, given)
   if (records.length === 0)
     return <p className="type-meta text-secondary">{t("domain.askAdmin")}</p>
   return (

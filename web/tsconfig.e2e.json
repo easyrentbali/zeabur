@@ -3,8 +3,13 @@
     "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.e2e.tsbuildinfo",
     "target": "es2023",
     "lib": ["ES2023", "DOM"],
-    "module": "nodenext",
-    "types": ["node"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "types": ["node", "vite/client", "unplugin-icons/types/react"],
+    "jsx": "react-jsx",
+    "allowArbitraryExtensions": true,
+    "resolveJsonModule": true,
+    "paths": { "@/*": ["./src/*"] },
     "skipLibCheck": true,
 
     /* Playwright tests: the callbacks they hand to the page run there, hence DOM */
@@ -20,10 +25,5 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": [
-    "playwright.config.ts",
-    "playwright.full.config.ts",
-    "playwright.shots.config.ts",
-    "e2e"
-  ]
+  "include": ["playwright.config.ts", "playwright.full.config.ts", "e2e"]
 }

@@ -18,7 +18,10 @@
 //! # The metrics store
 //!
 //! A Service port that serves the Prometheus HTTP API, as `namespace/name:port`, that usage
-//! history, node disk and volume use (`crate::cluster::disks`) are read from, through
+//! history, node disk and volume use (`crate::cluster::disks`) are read from, as the person, who
+//! needs `get` on its `services/proxy`. Zeabur in the cluster reads the default store at its
+//! Service's address after asking kube-apiserver whether the person has that right
+//! (`store::store_text`); other stores, and every store on a person's computer, are read through
 //! kube-apiserver's service proxy (see `zeabur_kube::Cluster::proxy_get`). The default is where
 //! Zeabur's recommendation installs VictoriaMetrics: the operator names a `VMSingle`'s Service
 //! `vmsingle-<name>`, and the k8s-stack chart names its `VMSingle` after the release
@@ -32,9 +35,15 @@
 //!
 //! What the interface calls the cluster (see [`cluster_name`]). The chart's `clusterName`
 //! (`ZEABUR_CLUSTER_NAME`) is the default; a name chosen in the settings replaces it.
+//!
+//! # Public addresses
+//!
+//! The DNS records a domain should have and kube-apiserver's address, where the cluster's own
+//! objects do not say them (see [`public_addresses`]).
 
 pub mod cluster_name;
 pub mod domains;
+pub mod public_addresses;
 pub mod sign_in;
 
 use zeabur_kube::ServicePort;
@@ -51,12 +60,18 @@ pub const CLUSTER_NAME_KEY: &str = "cluster-name";
 /// The ConfigMap's key for the domains new URLs are suggested under, one per line.
 pub const DOMAIN_SUFFIXES_KEY: &str = "domain-suffixes";
 
+/// The ConfigMap's key for the addresses people reach the cluster on, as JSON (see
+/// [`public_addresses`]).
+pub const PUBLIC_ADDRESSES_KEY: &str = "public-addresses";
+
 /// Zeabur's settings as the server was started: the defaults, and where people's choices are
 /// kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// The metrics store when no one has chosen another.
     pub metrics_store: ServicePort,
+    /// The log store (VictoriaLogs) log history is read from when Zeabur has no Zeabur Proxy.
+    pub logs_store: ServicePort,
     /// The namespace whose `zeabur-settings` ConfigMap keeps people's choices; `None` when
     /// Zeabur runs on a person's computer, where they cannot be changed.
     pub namespace: Option<String>,
@@ -66,6 +81,9 @@ pub struct Settings {
     pub cluster_name: Option<String>,
     /// The host of the URL people open Zeabur at, when the server was started with one.
     pub public_host: Option<String>,
+    /// The URL people open Zeabur at (`--public-url`), without a trailing slash, when the server
+    /// was started with one: the base of the links Zeabur writes into objects.
+    pub public_url: Option<String>,
     /// Where Zeabur Identity keeps its people (see [`crate::members`]).
     pub identity: IdentitySettings,
     /// The issuer's page where people manage how they sign in, as the server was started with it
@@ -76,8 +94,8 @@ pub struct Settings {
     /// Where a service deployed from Git keeps its images.
     pub builds: BuildSettings,
     /// A PEM bundle trusted on top of the platform's roots by every HTTPS connection Zeabur
-    /// makes from the API: to registries, object stores and GitHub (`--extra-ca-file` with
-    /// `--build-registry-ca-file`); `None`: the platform's roots only.
+    /// makes from the API: to registries, object stores and GitHub (`--extra-ca-file`); `None`:
+    /// the platform's roots only.
     pub trusted_ca: Option<Vec<u8>>,
     /// The GitHub the cluster's GitHub App is made on (see [`crate::cluster::github_app`]).
     pub github: GitHubSettings,
@@ -88,9 +106,15 @@ pub struct Settings {
     /// Zeabur's own Deployment in `namespace` (`ZEABUR_DEPLOYMENT`), read to tell how Zeabur was
     /// installed; `None`: not known.
     pub deployment: Option<String>,
-    /// Whether Zeabur checks GitHub for a newer release (see [`crate::cluster::update`]): the
+    /// Whether Zeabur checks GitHub for a newer release (see [`crate::cluster::upgrade`]): the
     /// chart's `updateCheck.enabled`, off under `DO_NOT_TRACK`.
     pub update_check: bool,
+    /// Where Zeabur reads Zeabur Catalog's API (`ZEABUR_CATALOG_URL`), an `https://` URL ending
+    /// in `/`.
+    pub catalog_url: String,
+    /// Whether Zeabur reads the templates of `catalog_url` (see [`crate::cluster::catalog`]):
+    /// the chart's `templateFetch.enabled`. `false`: Zeabur offers no templates.
+    pub template_fetch: bool,
 }
 
 /// The GitHub the cluster's GitHub App is made on: github.com by default.
@@ -100,6 +124,21 @@ pub struct GitHubSettings {
     pub web_url: String,
     /// Its REST API, `https://api.github.com`.
     pub api_url: String,
+}
+
+impl GitHubSettings {
+    /// The origin of [`web_url`](Self::web_url), `https://github.com`: what the page that sends
+    /// the manifest may post to. `None` when `web_url` is not an `https` or `http` URL of a host.
+    #[must_use]
+    pub fn web_origin(&self) -> Option<String> {
+        let (scheme, rest) = self.web_url.split_once("://")?;
+        let authority = rest.split('/').next().unwrap_or_default();
+        let host_chars = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':');
+        (matches!(scheme, "https" | "http")
+            && !authority.is_empty()
+            && authority.chars().all(host_chars))
+        .then(|| format!("{scheme}://{authority}"))
+    }
 }
 
 /// github.com's REST API.
@@ -121,7 +160,8 @@ impl Default for GitHubSettings {
 pub struct DomainSettings {
     /// The domains a new URL is suggested under, as `<service>-<project>.<suffix>`, the first by
     /// default; a wildcard DNS record sends each to the cluster's ingress. Empty: people type the
-    /// whole host. The list chosen on the cluster page, when there is one (see [`domains`]).
+    /// whole host. The list chosen on the cluster page, when there is one (see [`domains`]). A
+    /// sslip.io or nip.io address is written with dashes (`203-0-113-7.sslip.io`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suffixes: Vec<String>,
     /// The cert-manager `ClusterIssuer` a new URL's certificate comes from. `None`: a new URL
@@ -169,10 +209,12 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             metrics_store: default_metrics_store(),
+            logs_store: default_logs_store(),
             namespace: None,
             terminal: TerminalSettings::default(),
             cluster_name: None,
             public_host: None,
+            public_url: None,
             identity: IdentitySettings::default(),
             account_url: None,
             domains: DomainSettings::default(),
@@ -182,6 +224,8 @@ impl Default for Settings {
             upload_address: None,
             deployment: None,
             update_check: false,
+            catalog_url: zeabur_catalog::api::DEFAULT_URL.to_owned(),
+            template_fetch: true,
         }
     }
 }
@@ -242,6 +286,16 @@ pub fn default_metrics_store() -> ServicePort {
     }
 }
 
+/// Where Zeabur's recommendation installs VictoriaLogs.
+#[must_use]
+pub fn default_logs_store() -> ServicePort {
+    ServicePort {
+        namespace: "observability".to_owned(),
+        name: "vlsingle-victoria-logs".to_owned(),
+        port: "9428".to_owned(),
+    }
+}
+
 /// A Service port from `namespace/name:port`.
 ///
 /// The namespace and the name are DNS labels, the port a number (1 to 65535) or a port name (an
@@ -258,7 +312,7 @@ pub fn parse_service_port(text: &str) -> Result<ServicePort, String> {
     let (namespace, rest) = text.trim().split_once('/').ok_or_else(shape)?;
     let (name, port) = rest.split_once(':').ok_or_else(shape)?;
     for (what, value) in [("namespace", namespace), ("Service name", name)] {
-        if !zeabur_plan::checks::is_dns_label(value) {
+        if !zeabur_core::dns::is_dns_label(value) {
             return Err(format!(
                 "The {what} {value:?} is not a Kubernetes name (lower-case letters, digits and -)."
             ));
@@ -286,10 +340,51 @@ pub fn parse_service_port(text: &str) -> Result<ServicePort, String> {
     })
 }
 
+/// A Service port, from its in-cluster address, such as the build registry `zot.zot.svc:5000`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceAddress {
+    /// The Service's namespace.
+    pub namespace: String,
+    /// The Service's name.
+    pub name: String,
+    /// The Service port.
+    pub port: u16,
+}
+
+impl ServiceAddress {
+    /// `<name>.<namespace>.svc[.cluster.local][:port]` (port 443 when left out); `None` for
+    /// another address.
+    #[must_use]
+    pub fn parse(address: &str) -> Option<Self> {
+        let address = address.strip_prefix("https://").unwrap_or(address);
+        let (host, port) = match address.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse().ok()?),
+            None => (address, 443),
+        };
+        let host = host.strip_suffix(".cluster.local").unwrap_or(host);
+        let mut labels = host.strip_suffix(".svc")?.split('.');
+        let (Some(name), Some(namespace), None) = (labels.next(), labels.next(), labels.next())
+        else {
+            return None;
+        };
+        (!name.is_empty() && !namespace.is_empty()).then(|| Self {
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+            port,
+        })
+    }
+}
+
+impl std::fmt::Display for ServiceAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}:{}", self.namespace, self.name, self.port)
+    }
+}
+
 /// The most characters a cluster's name may have.
 pub const CLUSTER_NAME_MAX: usize = 63;
 
-/// A cluster's name as a person or an installer wrote it: trimmed, at most
+/// A cluster's name as a person or the chart's values wrote it: trimmed, at most
 /// [`CLUSTER_NAME_MAX`] characters, no control characters.
 ///
 /// # Errors
@@ -313,27 +408,31 @@ pub fn parse_cluster_name(text: &str) -> Result<String, String> {
 
 pub use store::{MetricsStoreChange, MetricsStoreSetting, SettingSource, StoreState};
 pub(crate) use store::{
-    Proxied, can_change, metrics_store, proxy_get, proxy_refusal, read_stored, write_key,
+    Proxied, ProxyFailure, StoreRead, can_change, metrics_store, proxy_refusal, read_stored,
+    store_get, store_text, write_key,
 };
 
 pub(crate) mod store {
-    use axum::Json;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
     use axum::extract::State;
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use utoipa::ToSchema;
-    use zeabur_core::problem::{Denied, Kind, KubernetesStatus, MEDIA_TYPE as PROBLEM, Problem};
+    use zeabur_core::problem::{Denied, Kind, Problem, Status, StatusDetails};
+    use zeabur_kube::k8s_openapi::api::core::v1::ConfigMap;
+    use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use zeabur_kube::{
-        Cluster, ClusterError, ClusterExt as _, ObjectTarget, ServicePort, Unreadable, WriteBody,
-        WriteRequest,
+        Cluster, ClusterError, ClusterExt as _, ObjectTarget, ServicePort, WriteBody, WriteRequest,
     };
-    use zeabur_model::Origin;
+    use zeabur_model::{AccessReview, ObjectReference};
 
     use super::{CONFIG_MAP, METRICS_STORE_KEY, Settings, parse_service_port};
-    use crate::error::{ApiError, read_problem};
+    use crate::error::{ApiError, Problems, read_problem};
+    use crate::extract::Json;
     use crate::handlers::{AppState, Person};
-    use crate::projects::namespace::Permission;
-    use crate::views::UnreadableView;
+    use crate::services::direct::{Read, ServiceHttp};
 
     /// Where the metrics store in use comes from.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -366,9 +465,9 @@ pub(crate) mod store {
         pub(crate) service: ServicePort,
         pub(crate) source: SettingSource,
         /// The settings ConfigMap, when it could not be read.
-        pub(crate) unreadable: Option<UnreadableView>,
+        pub(crate) errors: Option<Status>,
         /// The settings ConfigMap's `resourceVersion` and data, when it exists.
-        pub(crate) stored: Option<Value>,
+        pub(crate) stored: Option<ConfigMap>,
     }
 
     fn config_map(namespace: &str, name: &str) -> ObjectTarget {
@@ -385,9 +484,9 @@ pub(crate) mod store {
     #[derive(Debug, Clone, Default)]
     pub(crate) struct Stored {
         /// The ConfigMap, when it exists and could be read.
-        pub(crate) object: Option<Value>,
+        pub(crate) object: Option<ConfigMap>,
         /// The refusal, when it could not be read.
-        pub(crate) unreadable: Option<UnreadableView>,
+        pub(crate) errors: Option<Status>,
     }
 
     impl Stored {
@@ -395,8 +494,10 @@ pub(crate) mod store {
         pub(crate) fn get(&self, key: &str) -> Option<&str> {
             self.object
                 .as_ref()?
-                .pointer(&format!("/data/{key}"))
-                .and_then(Value::as_str)
+                .data
+                .as_ref()?
+                .get(key)
+                .map(String::as_str)
         }
     }
 
@@ -416,24 +517,14 @@ pub(crate) mod store {
         namespace: &str,
         name: &str,
     ) -> Stored {
-        let target = config_map(namespace, name);
-        let read = cluster
-            .find_object(&target.resource(), target.namespace(), &target.name)
-            .await
-            .and_then(|found| {
-                found
-                    .map(serde_json::to_value)
-                    .transpose()
-                    .map_err(|e| ClusterError::Decode(e.to_string()))
-            });
-        match read {
+        match cluster.find::<ConfigMap>(Some(namespace), name).await {
             Ok(object) => Stored {
                 object,
-                unreadable: None,
+                errors: None,
             },
             Err(error) => Stored {
                 object: None,
-                unreadable: error.into_unreadable("configmaps").ok().map(Into::into),
+                errors: error.into_unreadable("configmaps").ok().map(Into::into),
             },
         }
     }
@@ -453,7 +544,7 @@ pub(crate) mod store {
                 SettingSource::Default
             },
             service: chosen.unwrap_or_else(|| settings.metrics_store.clone()),
-            unreadable: stored.unreadable,
+            errors: stored.errors,
             stored: stored.object,
         }
     }
@@ -464,29 +555,31 @@ pub(crate) mod store {
         cluster: &dyn Cluster,
         settings: &Settings,
         exists: bool,
-    ) -> Permission {
+    ) -> AccessReview {
         let Some(namespace) = &settings.namespace else {
-            return Permission::Denied;
+            return AccessReview::denied();
         };
         can_change_config_map(cluster, namespace, CONFIG_MAP, exists).await
     }
 
     /// Whether the person may change the ConfigMap `name` in `namespace`, or create it when it
-    /// does not exist, as far as their RBAC rules there tell.
+    /// does not exist, from one `SelfSubjectAccessReview`.
     pub(crate) async fn can_change_config_map(
         cluster: &dyn Cluster,
         namespace: &str,
         name: &str,
         exists: bool,
-    ) -> Permission {
-        let resource = zeabur_kube::ResourceRef::new("", "v1", "configmaps", "ConfigMap");
+    ) -> AccessReview {
         let verb = if exists { "patch" } else { "create" };
-        cluster
-            .access_rules(namespace)
-            .await
-            .map_or(Permission::Unknown, |rules| {
-                rules.allows(verb, &resource, name).into()
-            })
+        // Creating has no name to authorise yet.
+        let request = Denied::new(
+            verb,
+            "",
+            "configmaps",
+            Some(namespace),
+            exists.then_some(name),
+        );
+        cluster.review_access(&request).await.into()
     }
 
     /// Keeps `value` under `key` in the settings ConfigMap of `namespace` (removes the key for
@@ -494,7 +587,7 @@ pub(crate) mod store {
     pub(crate) async fn write_key(
         cluster: &dyn Cluster,
         namespace: &str,
-        stored: Option<&Value>,
+        stored: Option<&ConfigMap>,
         key: &str,
         value: Option<&str>,
     ) -> Result<(), ApiError> {
@@ -506,7 +599,7 @@ pub(crate) mod store {
         cluster: &dyn Cluster,
         namespace: &str,
         name: &str,
-        stored: Option<&Value>,
+        stored: Option<&ConfigMap>,
         key: &str,
         value: Option<&str>,
     ) -> Result<(), ApiError> {
@@ -514,10 +607,13 @@ pub(crate) mod store {
             return Ok(());
         };
         let verb = match &body {
-            WriteBody::Create(_) => "create",
-            WriteBody::JsonPatch(_) | WriteBody::Delete(_) | WriteBody::EphemeralContainers(_) => {
-                "patch"
-            }
+            WriteBody::Create(_) | WriteBody::CreateAs { .. } => "create",
+            WriteBody::JsonPatch(_)
+            | WriteBody::MergePatch(_)
+            | WriteBody::Apply(_)
+            | WriteBody::ApplyAs { .. }
+            | WriteBody::Delete(_)
+            | WriteBody::EphemeralContainers(_) => "patch",
         };
         let request = WriteRequest {
             target: config_map(namespace, name),
@@ -533,37 +629,77 @@ pub(crate) mod store {
                      make your change.",
                 ));
             }
-            let refused = Denied {
-                verb: verb.to_owned(),
-                group: String::new(),
-                resource: "configmaps".to_owned(),
-                name: (verb == "patch").then(|| name.to_owned()),
-                namespace: Some(namespace.to_owned()),
-            };
+            let refused = Denied::new(
+                verb,
+                "",
+                "configmaps",
+                Some(namespace),
+                (verb == "patch").then_some(name),
+            );
             read_problem(error, "the settings ConfigMap", refused)
         })
     }
 
     /// What a `GET` through the proxy gave: the answer, or the state it means and kube-apiserver's
     /// (or the store's) words.
+    ///
+    /// `Answer` is a raw wire format and an edge: the store's JSON as the proxy returned it, which
+    /// `zeabur_modules::prometheus_api` decodes.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the store's JSON as the proxy returned it, which `zeabur_modules::prometheus_api` decodes"
+    )]
     pub(crate) enum Proxied {
         Answer(Value),
         Failed {
             state: StoreState,
-            status: Option<KubernetesStatus>,
+            status: Option<Status>,
             message: String,
         },
     }
 
-    /// `GET path_and_query` of the store, as the person.
-    pub(crate) async fn proxy_get(
-        cluster: &dyn Cluster,
-        service: &ServicePort,
-        path_and_query: &str,
-    ) -> Proxied {
-        match cluster.proxy_get(service, path_and_query).await {
-            Ok(answer) => Proxied::Answer(answer),
-            Err(ClusterError::Status(status)) => Proxied::Failed {
+    /// Why a read through the proxy gave no answer: the state it means, kube-apiserver's status
+    /// when it answered, and the words.
+    pub(crate) struct ProxyFailure {
+        pub(crate) state: StoreState,
+        pub(crate) status: Option<Status>,
+        pub(crate) message: String,
+    }
+
+    /// How a store is read: at its Service's address from inside the cluster, or through
+    /// kube-apiserver's service proxy. Both as the person, who needs `get` on the Service's
+    /// `services/proxy`.
+    #[derive(Clone, Copy)]
+    pub(crate) struct StoreRead<'a> {
+        pub(crate) cluster: &'a dyn Cluster,
+        pub(crate) service: &'a ServicePort,
+        /// The client for the Service's address: Zeabur runs in the cluster and this is the
+        /// default store, the one the cluster suggestion `store-open` fences.
+        pub(crate) direct: Option<&'a dyn ServiceHttp>,
+    }
+
+    impl Store {
+        /// How this store is read: at its address when it is the default and Zeabur runs in the
+        /// cluster (`direct`), else through the service proxy.
+        pub(crate) fn read<'a>(
+            &'a self,
+            cluster: &'a dyn Cluster,
+            direct: Option<&'a Arc<dyn ServiceHttp>>,
+        ) -> StoreRead<'a> {
+            StoreRead {
+                cluster,
+                service: &self.service,
+                direct: direct
+                    .filter(|_| self.source == SettingSource::Default)
+                    .map(AsRef::as_ref),
+            }
+        }
+    }
+
+    /// The failure a kube-apiserver error means.
+    fn failure(error: ClusterError) -> ProxyFailure {
+        match error {
+            ClusterError::Status(status) => ProxyFailure {
                 state: if status.is_refusal() {
                     StoreState::Unreadable
                 } else if status.is_not_found() {
@@ -574,15 +710,13 @@ pub(crate) mod store {
                 message: status.message.clone(),
                 status: Some(status),
             },
-            Err(ClusterError::Transport(message) | ClusterError::Decode(message)) => {
-                Proxied::Failed {
-                    state: StoreState::Unavailable,
-                    status: None,
-                    message,
-                }
-            }
+            ClusterError::Transport(message) | ClusterError::Decode(message) => ProxyFailure {
+                state: StoreState::Unavailable,
+                status: None,
+                message,
+            },
             // A store whose Service name no object can have: there is no such store.
-            Err(ClusterError::InvalidName(message)) => Proxied::Failed {
+            ClusterError::InvalidName(message) => ProxyFailure {
                 state: StoreState::NotConfigured,
                 status: None,
                 message,
@@ -590,16 +724,122 @@ pub(crate) mod store {
         }
     }
 
+    /// `GET path_and_query` of the store, as the person: its body.
+    ///
+    /// At the Service's address, a `SelfSubjectAccessReview` first asks whether the person may
+    /// `get` the Service's `services/proxy`, under the name kube-apiserver's proxy path gives it
+    /// (`name:port`) [k8s-request-info], so the same people read the store either way. A named
+    /// port has no address to connect to, so that store is read through the proxy.
+    ///
+    /// [k8s-request-info]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/endpoints/request/requestinfo.go
+    pub(crate) async fn store_text(
+        read: StoreRead<'_>,
+        path_and_query: &str,
+    ) -> Result<String, ProxyFailure> {
+        let StoreRead {
+            cluster,
+            service,
+            direct,
+        } = read;
+        let (Some(direct), Ok(port)) = (direct, service.port.parse::<u16>()) else {
+            return cluster
+                .proxy_get(service, path_and_query)
+                .await
+                .map_err(failure);
+        };
+        let name = format!("{}:{}", service.name, service.port);
+        let right = Denied::new(
+            "get",
+            "",
+            "services/proxy",
+            Some(&service.namespace),
+            Some(&name),
+        );
+        if !cluster.review_access(&right).await.map_err(failure)? {
+            let message = format!(
+                "services \"{name}\" is forbidden: you may not get services/proxy in the \
+                 namespace \"{}\"",
+                service.namespace
+            );
+            return Err(ProxyFailure {
+                state: StoreState::Unreadable,
+                status: Some(Status::forbidden("", "services", message.clone())),
+                message,
+            });
+        }
+        match direct.get(service, port, path_and_query).await {
+            Read::Answer(200..=299, body) => {
+                String::from_utf8(body).map_err(|error| ProxyFailure {
+                    state: StoreState::Unavailable,
+                    status: None,
+                    message: error.to_string(),
+                })
+            }
+            Read::Answer(status, body) => Err(ProxyFailure {
+                // As through the proxy: a store that has no such path is not the API's.
+                state: if status == 404 {
+                    StoreState::NotConfigured
+                } else {
+                    StoreState::Unavailable
+                },
+                status: None,
+                message: format!(
+                    "The store answered {status}: {}",
+                    String::from_utf8_lossy(&body)
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                ),
+            }),
+            Read::NoService(message) => Err(ProxyFailure {
+                state: StoreState::NotConfigured,
+                status: None,
+                message,
+            }),
+            Read::Failed(message) => Err(ProxyFailure {
+                state: StoreState::Unavailable,
+                status: None,
+                message,
+            }),
+        }
+    }
+
+    /// `GET path_and_query` of the store, as the person: its JSON.
+    pub(crate) async fn store_get(read: StoreRead<'_>, path_and_query: &str) -> Proxied {
+        match store_text(read, path_and_query).await {
+            Ok(text) => serde_json::from_str(&text).map_or_else(
+                |error| Proxied::Failed {
+                    state: StoreState::Unavailable,
+                    status: None,
+                    message: error.to_string(),
+                },
+                Proxied::Answer,
+            ),
+            Err(ProxyFailure {
+                state,
+                status,
+                message,
+            }) => Proxied::Failed {
+                state,
+                status,
+                message,
+            },
+        }
+    }
+
+    /// The part of a Prometheus HTTP API answer the probe reads.
+    #[derive(Deserialize)]
+    struct ProbeAnswer {
+        status: String,
+    }
+
     /// Whether the store answers its probe (`/api/v1/status/buildinfo`), and the refusal or the
     /// words of a failure.
-    pub(crate) async fn probe(
-        cluster: &dyn Cluster,
-        service: &ServicePort,
-    ) -> (StoreState, Option<UnreadableView>, Option<String>) {
+    pub(crate) async fn probe(read: StoreRead<'_>) -> (StoreState, Option<Status>, Option<String>) {
         let path = zeabur_modules::prometheus_api::PROMETHEUS_HTTP.probe;
-        match proxy_get(cluster, service, path).await {
+        match store_get(read, path).await {
             Proxied::Answer(answer)
-                if answer.get("status").and_then(Value::as_str) == Some("success") =>
+                if ProbeAnswer::deserialize(&answer).is_ok_and(|a| a.status == "success") =>
             {
                 (StoreState::Available, None, None)
             }
@@ -616,18 +856,20 @@ pub(crate) mod store {
                 let refusal = (state == StoreState::Unreadable)
                     .then_some(status)
                     .flatten()
-                    .map(|status| proxy_refusal(service, status));
+                    .map(|status| proxy_refusal(read.service, status));
                 (state, refusal, Some(message))
             }
         }
     }
 
     /// A refused proxy read, as an unreadable entry naming the Service.
-    pub(crate) fn proxy_refusal(service: &ServicePort, status: KubernetesStatus) -> UnreadableView {
-        UnreadableView::from(Unreadable {
-            resource: format!("services/proxy ({}/{})", service.namespace, service.name),
-            status,
-        })
+    pub(crate) fn proxy_refusal(service: &ServicePort, status: Status) -> Status {
+        let details = StatusDetails {
+            name: service.name.clone(),
+            kind: "services/proxy".to_owned(),
+            ..status.details.as_deref().cloned().unwrap_or_default()
+        };
+        status.with_details(details)
     }
 
     /// The metrics store setting.
@@ -645,16 +887,16 @@ pub(crate) mod store {
         /// The ConfigMap a change is kept in; absent where Zeabur keeps no settings (on a
         /// person's computer).
         #[serde(skip_serializing_if = "Option::is_none")]
-        pub stored_in: Option<Origin>,
+        pub stored_in: Option<ObjectReference>,
         /// Whether the person may change it, as far as their RBAC rules in that namespace tell.
-        pub can_change: Permission,
+        pub can_change: AccessReview,
         /// Whether the store answers, as the person.
         pub state: StoreState,
         /// kube-apiserver's or the store's words when it does not.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub message: Option<String>,
         /// What could not be read: the settings ConfigMap, or the store through the proxy.
-        pub unreadable: Vec<UnreadableView>,
+        pub errors: Vec<Status>,
     }
 
     /// A change of the metrics store.
@@ -666,22 +908,22 @@ pub(crate) mod store {
     }
 
     /// The setting as `cluster` sees it, `store` already read.
-    async fn view(cluster: &dyn Cluster, settings: &Settings, store: Store) -> MetricsStoreSetting {
-        let (state, refused, message) = probe(cluster, &store.service).await;
+    async fn view(cluster: &dyn Cluster, app: &AppState, store: Store) -> MetricsStoreSetting {
+        let settings = app.settings.as_ref();
+        let (state, refused, message) = probe(store.read(cluster, app.store_http.as_ref())).await;
         let can_change = can_change(cluster, settings, store.stored.is_some()).await;
         MetricsStoreSetting {
             id: "settings/metrics-store".to_owned(),
             service: store.service.to_string(),
             default: settings.metrics_store.to_string(),
             source: store.source,
-            stored_in: settings
-                .namespace
-                .as_deref()
-                .map(|namespace| Origin::complete("v1", "ConfigMap", Some(namespace), CONFIG_MAP)),
+            stored_in: settings.namespace.as_deref().map(|namespace| {
+                ObjectReference::complete("v1", "ConfigMap", Some(namespace), CONFIG_MAP)
+            }),
             can_change,
             state,
             message,
-            unreadable: store.unreadable.into_iter().chain(refused).collect(),
+            errors: store.errors.into_iter().chain(refused).collect(),
         }
     }
 
@@ -691,26 +933,26 @@ pub(crate) mod store {
     #[utoipa::path(get, path = "/api/v1/settings/metrics-store", tag = "settings",
         operation_id = "getMetricsStore",
         responses((status = 200, body = MetricsStoreSetting),
-                  (status = 401, body = Problem, content_type = PROBLEM)))]
+                  Problems<401>))]
     pub(crate) async fn get_setting(
         State(state): State<AppState>,
         Person(cluster): Person,
     ) -> Json<MetricsStoreSetting> {
         let store = metrics_store(cluster.as_ref(), &state.settings).await;
-        Json(view(cluster.as_ref(), &state.settings, store).await)
+        Json(view(cluster.as_ref(), &state, store).await)
     }
 
     /// Changes the metrics store, or goes back to the default with `null`, by writing the
-    /// settings ConfigMap as you (created the first time). Who may: whoever may update (and
-    /// create) the ConfigMap `zeabur-settings` in Zeabur's namespace. Answers the setting as it
-    /// now is, with the new store's probe.
+    /// settings ConfigMap as you (created the first time). Whoever may update (and
+    /// create) the ConfigMap `zeabur-settings` in Zeabur's namespace may do this. Answers with the
+    /// setting after the change, with the new store's probe.
     #[utoipa::path(put, path = "/api/v1/settings/metrics-store", tag = "settings",
         operation_id = "setMetricsStore",
         request_body = MetricsStoreChange,
         responses((status = 200, body = MetricsStoreSetting),
-                  (status = 400, body = Problem, content_type = PROBLEM),
-                  (status = 403, body = Problem, content_type = PROBLEM),
-                  (status = 409, body = Problem, content_type = PROBLEM)))]
+                  Problems<400>,
+                  Problems<403>,
+                  Problems<409>))]
     pub(crate) async fn set(
         State(state): State<AppState>,
         Person(cluster): Person,
@@ -740,38 +982,46 @@ pub(crate) mod store {
         )
         .await?;
         let store = metrics_store(cluster.as_ref(), &state.settings).await;
-        Ok(Json(view(cluster.as_ref(), &state.settings, store).await))
+        Ok(Json(view(cluster.as_ref(), &state, store).await))
     }
 
     /// The write that makes the ConfigMap hold `value` under `key` (or nothing, for the
     /// default); `None` when it already does. A patch tests the `resourceVersion` it was read at,
     /// so a change made in between is refused (`409`) rather than overwritten.
+    ///
+    /// The JSON Patch operations are a raw wire format and an edge: `WriteBody::JsonPatch` sends
+    /// them as written.
     fn write_body(
         name: &str,
-        stored: Option<&Value>,
+        stored: Option<&ConfigMap>,
         key: &str,
         value: Option<&str>,
     ) -> Option<WriteBody> {
         let pointer = format!("/data/{key}");
         let Some(stored) = stored else {
             let value = value?;
-            return Some(WriteBody::Create(json!({
-                "apiVersion": "v1", "kind": "ConfigMap",
-                "metadata": {"name": name},
-                "data": {key: value}
-            })));
+            let config_map = ConfigMap {
+                metadata: ObjectMeta {
+                    name: Some(name.to_owned()),
+                    ..ObjectMeta::default()
+                },
+                data: Some(BTreeMap::from([(key.to_owned(), value.to_owned())])),
+                ..ConfigMap::default()
+            };
+            return serde_json::to_value(config_map).ok().map(WriteBody::Create);
         };
-        let current = stored.pointer(&pointer).and_then(Value::as_str);
+        let current = stored
+            .data
+            .as_ref()
+            .and_then(|data| data.get(key))
+            .map(String::as_str);
         let wanted = value.map(str::to_owned);
         if current == wanted.as_deref() {
             return None;
         }
-        let version = stored
-            .pointer("/metadata/resourceVersion")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let test = json!({"op": "test", "path": "/metadata/resourceVersion", "value": version});
-        let change = match (wanted, stored.get("data").is_some_and(Value::is_object)) {
+        let test = json!({"op": "test", "path": "/metadata/resourceVersion",
+            "value": stored.metadata.resource_version});
+        let change = match (wanted, stored.data.is_some()) {
             (Some(wanted), true) => json!({"op": "add", "path": pointer, "value": wanted}),
             (Some(wanted), false) => {
                 json!({"op": "add", "path": "/data", "value": {key: wanted}})
@@ -787,6 +1037,22 @@ pub(crate) mod store {
 
         fn service() -> ServicePort {
             super::super::default_metrics_store()
+        }
+
+        fn at_version(version: &str, data: Option<&[(&str, &str)]>) -> ConfigMap {
+            ConfigMap {
+                metadata: ObjectMeta {
+                    resource_version: Some(version.to_owned()),
+                    ..ObjectMeta::default()
+                },
+                data: data.map(|pairs| {
+                    pairs
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect()
+                }),
+                ..ConfigMap::default()
+            }
         }
 
         #[test]
@@ -808,7 +1074,7 @@ pub(crate) mod store {
 
         #[test]
         fn a_change_tests_the_version_it_was_read_at() {
-            let stored = json!({"metadata": {"resourceVersion": "7"}, "data": {"other": "x"}});
+            let stored = at_version("7", Some(&[("other", "x")]));
             let Some(WriteBody::JsonPatch(patch)) = write_body(
                 CONFIG_MAP,
                 Some(&stored),
@@ -823,7 +1089,7 @@ pub(crate) mod store {
             );
             assert_eq!(patch[1]["op"], "add");
             assert_eq!(patch[1]["path"], "/data/metrics-store");
-            let empty = json!({"metadata": {"resourceVersion": "7"}});
+            let empty = at_version("7", None);
             let Some(WriteBody::JsonPatch(patch)) = write_body(
                 CONFIG_MAP,
                 Some(&empty),
@@ -837,8 +1103,7 @@ pub(crate) mod store {
 
         #[test]
         fn going_back_to_the_default_removes_the_key_once() {
-            let stored = json!({"metadata": {"resourceVersion": "7"},
-                "data": {METRICS_STORE_KEY: "a/b:80"}});
+            let stored = at_version("7", Some(&[(METRICS_STORE_KEY, "a/b:80")]));
             let Some(WriteBody::JsonPatch(patch)) =
                 write_body(CONFIG_MAP, Some(&stored), METRICS_STORE_KEY, None)
             else {
@@ -848,7 +1113,7 @@ pub(crate) mod store {
                 patch[1],
                 json!({"op": "remove", "path": "/data/metrics-store"})
             );
-            let unchanged = json!({"metadata": {"resourceVersion": "7"}, "data": {}});
+            let unchanged = at_version("7", Some(&[]));
             assert_eq!(
                 write_body(CONFIG_MAP, Some(&unchanged), METRICS_STORE_KEY, None),
                 None
@@ -860,6 +1125,56 @@ pub(crate) mod store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_in_cluster_service_address_is_forwarded() {
+        let zot = ServiceAddress {
+            namespace: "zot".to_owned(),
+            name: "zot".to_owned(),
+            port: 5000,
+        };
+        assert_eq!(ServiceAddress::parse("zot.zot.svc:5000"), Some(zot.clone()));
+        assert_eq!(
+            ServiceAddress::parse("https://zot.zot.svc.cluster.local:5000"),
+            Some(zot)
+        );
+        assert_eq!(
+            ServiceAddress::parse("registry.reg.svc").map(|s| s.port),
+            Some(443)
+        );
+        for other in [
+            "registry.example.com:5000",
+            "ghcr.io",
+            "a.b.c.svc:5000",
+            "zot.svc:5000",
+            "127.0.0.1:5000",
+        ] {
+            assert_eq!(ServiceAddress::parse(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn the_form_may_post_to_github_s_origin_only() {
+        let origin = |web_url: &str| {
+            GitHubSettings {
+                web_url: web_url.to_owned(),
+                api_url: GITHUB_API.to_owned(),
+            }
+            .web_origin()
+        };
+        assert_eq!(
+            origin("https://github.com").as_deref(),
+            Some("https://github.com")
+        );
+        assert_eq!(
+            origin("https://ghe.example.com:8443/").as_deref(),
+            Some("https://ghe.example.com:8443")
+        );
+        assert_eq!(origin("https://github.com; script-src *"), None);
+        assert_eq!(origin("https://*.github.com"), None);
+        assert_eq!(origin("javascript://x"), None);
+        assert_eq!(origin("github.com"), None);
+    }
 
     #[test]
     fn a_service_port_is_namespace_name_and_port() {

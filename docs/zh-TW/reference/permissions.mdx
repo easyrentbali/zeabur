@@ -1,10 +1,9 @@
 ---
 title: 權限
 description: 對照成員角色、管理員帳號與 Kubernetes RBAC，確認每項操作的存取範圍和登入能維持多久。
-source: "4d65535f6503"
 ---
 
-看得到專案卻讀不到日誌時，先確認自己在這個專案的角色：**檢視者**只能看狀態和事件，**開發者**才能讀日誌、讀 Secret 和部署。Zeabur 用你自己的身分呼叫 kube-apiserver，能不能做由 Kubernetes RBAC 決定。
+看得到專案卻讀不到日誌時，先確認自己在這個專案的角色：**檢視者**只能看狀態和事件，**開發者**才能讀日誌、讀 Secret 和部署。Zeabur 開源版用你自己的身分呼叫 kube-apiserver，能不能做由 Kubernetes RBAC 決定。
 
 設定成員角色的步驟見[成員](../cluster/members.mdx)。用本機 [`zeaburctl ui`](./zeaburctl.mdx) 時，權限就是 kubeconfig 的權限。下面的成員角色由 Helm chart 提供，管理員邀請成員時綁定。
 
@@ -24,9 +23,12 @@ source: "4d65535f6503"
 | 建立資料庫、物件儲存與支援的備份設定 | 無 | 可 |
 | 從 Git 部署、重新建置 | 無 | 可 |
 | 開啟容器終端機、加入除錯容器 | 無 | 可 |
+| 用 `kubectl port-forward` 連線到資料庫或服務 | 無 | 可 |
+| 用 `zeaburctl up` 上傳資料夾來建置 | 無 | 可 |
 | 修改專案顯示名稱、描述與圖示 | 無 | 可 |
-| 建立／刪除 Namespace、把 Namespace 加入或移出 Zeabur | 無 | 無 |
+| 建立／刪除 Namespace、把 Namespace 加入或移出 Zeabur 開源版 | 無 | 無 |
 | 修改角色與成員存取權、節點、叢集元件 | 無 | 無 |
+| 建立與管理 [API 權杖](./api-tokens.mdx) | 無 | 無 |
 | 從磁碟區的備份還原（K8up） | 無 | 可 |
 | 設定叢集備份、從叢集備份還原 | 無 | 無 |
 
@@ -48,16 +50,18 @@ Chart 的 `memberRoles.enabled` 預設是 `true`，會建立：
 - `zeabur-member`：讀取節點、Namespace、StorageClass，以及知道名稱的 PersistentVolume。每位成員都看得到所有 Namespace 的名稱和 annotations，所以專案描述裡不要放機密。
 - `zeabur-project-viewer`、`zeabur-project-developer`：專案角色，用 `zeabur.com/aggregate-to-<role>` 標籤聚合規則。
 - `zeabur-project-viewer-rules`、`zeabur-project-developer-rules`、`zeabur-project-builds-read`、`zeabur-project-builds-write`：上面兩個角色實際的 verb 和 resource。檢視者看得到建置，開發者還能從 Git 部署和重新建置。
+- `zeabur-registry-client`：讀取 Kubernetes Service、列出 EndpointSlice，以及轉送連接埠。Zeabur 開源版只在建置用 registry 所在的 Namespace 綁定這個角色，讓 `zeaburctl up` 經由 kube-apiserver 推送映像檔，見[建置用 registry 裡的映像檔](#建置用-registry-裡的映像檔)。
 - `zeabur-project-namespace` ValidatingAdmissionPolicy 和對應的 binding：限制開發者能改 Namespace 的哪些欄位，需要 Kubernetes 1.30 以上。
 
-Chart 本身不綁定任何人。管理員在 Zeabur 邀請或變更成員時，Zeabur 用管理員的權限建立：
+Chart 本身不綁定任何人。管理員在 Zeabur 開源版邀請或變更成員時，Zeabur 開源版用管理員的權限建立：
 
 | 物件 | 範圍與內容 |
 |---|---|
 | `ClusterRoleBinding zeabur-member-<username>` | 綁定 `zeabur-member` 給 `zeabur:<username>` |
 | 各專案中的 `RoleBinding zeabur-member-<username>` | 綁定該專案的 developer 或 viewer 角色給同一位使用者 |
+| 建置用 registry 的 Namespace（預設 `zot`）中的 `RoleBinding zeabur-registry-zeabur-member-<username>` | 這位使用者至少在一個專案是開發者時，綁定 `zeabur-registry-client` 給他 |
 
-這些 binding 帶 `zeabur.com/member: <username>` 和 `app.kubernetes.io/managed-by: zeabur` 標籤。`zeabur-installer uninstall` 會一起刪掉這些 binding。用 `helm uninstall` 移除時要自己刪，見[移除後的權限](../leave/uninstall.mdx#成員權限與准入政策)。
+這些 binding 帶 `zeabur.com/member: <username>` 和 `app.kubernetes.io/managed-by: zeabur` 標籤。用 `helm uninstall` 移除時要自己刪，見[移除後的權限](../leave/uninstall.mdx#成員權限與准入政策)。
 
 關閉 `memberRoles.enabled` 時，chart 不建立這些角色和 Namespace 政策，邀請成員時只能選要不要給**管理員**。
 
@@ -73,7 +77,7 @@ zeabur.com/icon
 
 其他 annotation、所有 label、finalizers、ownerReferences 和 spec，開發者都不能改。決定 Pod Security 等級和 NetworkPolicy 選取範圍的 label 也在其中。
 
-對該 Namespace 有 `zeabur-manage` 權限，或對所有 Namespace 有 `patch`／`update` 權限的人，不受這項限制。所以把既有 Namespace 加入或移出 Zeabur，都要由管理員或有這些額外權限的人來做。
+對該 Namespace 有 `zeabur-manage` 權限，或對所有 Namespace 有 `patch`／`update` 權限的人，不受這項限制。所以把既有 Namespace 加入或移出 Zeabur 開源版，都要由管理員或有這些額外權限的人來做。
 
 ## 開發者能接觸哪些機密
 
@@ -84,6 +88,28 @@ zeabur.com/icon
 開發者角色不能寫入 RBAC 物件和 ServiceAccount，也沒有 `bind`、`escalate`、`impersonate`、`nodes/proxy` 或 service／pod proxy 權限，所以不能自己擴大權限。
 
 檢視者讀不到 Secret 和日誌，但讀得到 ConfigMap 和工作負載的設定。直接寫在這些地方的密碼，檢視者也看得到。
+
+## 建置用 registry 裡的映像檔
+
+建置用 registry 裡的映像檔沒有按專案分開。任何專案的開發者都能轉送連接埠到這個 registry，列出並拉取所有專案的映像檔。節點本來就不用認證資訊就能從 registry 拉取映像檔，開發者也本來就能讓服務使用其他專案的映像檔。推送映像檔則仍然需要權杖，每次建置只會拿到推送自己映像檔路徑的權杖。映像檔裡不要放機密資料。
+
+連得到 registry 的開發者，也能從 registry 的 `/v2/_catalog` 列出每個映像檔儲存庫的名稱，格式是 `<專案>/<服務>`。`zeaburctl up` 和網頁介面上傳的資料夾放在 `<專案>/<服務>/source`，讀不到也列不出來。registry 沒有能單獨關掉這份清單的設定。
+
+管理員儲存成員或 API 權杖的權限時，Zeabur 開源版才會建立 registry 的 binding，而且只在 registry 跑在叢集內時建立。之後才安裝 registry 的話，請重新儲存每位開發者的權限。開發者最後一個擔任開發者的專案被刪除後，這個 binding 會留到下次儲存他的權限為止。
+
+## API 權杖與 RBAC
+
+[API 權杖](./api-tokens.mdx)拿到角色的方式跟成員一樣，只是綁定的對象是 `zeabur-api-tokens` Namespace 裡的 ServiceAccount，不是 `zeabur:<username>`：
+
+| 物件 | 範圍與內容 |
+|---|---|
+| `ClusterRoleBinding zeabur-api-token-<name>` | 綁定 `zeabur-member` 給該 ServiceAccount |
+| 各專案中的 `RoleBinding zeabur-api-token-<name>` | 綁定該專案的 developer 或 viewer 角色給同一個 ServiceAccount |
+| 建置用 registry 的 Namespace 中的 `RoleBinding zeabur-registry-zeabur-api-token-<name>` | 權杖至少在一個專案是開發者時，綁定 `zeabur-registry-client` 給同一個 ServiceAccount |
+
+這些 binding 和 ServiceAccount 都帶有 `zeabur.com/api-token: <name>` 和 `app.kubernetes.io/managed-by: zeabur` 標籤。
+
+Chart 會建立 `zeabur-api-tokens` Namespace，但不在裡面給任何角色，所以只有管理員能在那裡建立 ServiceAccount 或幫它們申請權杖。Pod 只能以同一個 Namespace 的 ServiceAccount 執行，成員又不能在 `zeabur-api-tokens` 建立 Pod，所以其他人沒辦法讓 Pod 以權杖的身分執行。Zeabur 開源版不會把 `zeabur-api-tokens` 當成專案，也不會讓任何人在裡面拿到角色。
 
 ## 管理員帳號和一般帳號
 
@@ -100,14 +126,14 @@ Zeabur Identity 的帳號分成兩種。在**成員**把某人設為**管理員*
 
 把成員設為**管理員**後，他之後只能用通行密鑰登入，原本用 GitHub 或 Google 登入的工作階段會在下次換權杖時結束。
 
-第一位管理員來自安裝時的設定連結（`zeabur-installer setup-link`）。在命令列也能邀請管理員，或改變既有帳號的類型：
+第一位管理員透過 Zeabur Identity 的設定連結註冊。在命令列也能邀請管理員，或改變既有帳號的類型：
 
 ```sh
 zeabur-identityctl invite --username alice --admin
 zeabur-identityctl account-type alice admin     # 改回一般帳號：regular
 ```
 
-`admins` 群組只能從帳號類型取得。細節見 Zeabur Identity 的[管理員帳號](https://oss.zeabur.com/docs/identity/managing-users#admin-accounts)。
+`admins` 群組只能從帳號類型取得。細節見 Zeabur Identity 的[管理員帳號](https://oss.zeabur.com/zh-TW/docs/identity/users/admin-sessions#建立與切換管理員)。
 
 ## 登入能維持多久
 
@@ -119,7 +145,7 @@ zeabur-identityctl account-type alice admin     # 改回一般帳號：regular
 | 管理員帳號，預設 | 5 分鐘 | 1 小時 | 登入後 12 小時 |
 | 管理員帳號，改成 15 分鐘或開啟 AAL3 | 5 分鐘 | 15 分鐘 | 登入後 12 小時 |
 
-權杖到期時 Zeabur 會自己換新的，不用再按通行密鑰。12 小時從用通行密鑰、GitHub 或 Google 登入那一刻算起，換權杖不會延長。Zeabur 網頁的閒置上限是 1 小時，Zeabur Identity 給的時間比較短時，就照 Zeabur Identity 的時間。
+權杖到期時 Zeabur 開源版會自己換新的，不用再按通行密鑰。12 小時從用通行密鑰、GitHub 或 Google 登入那一刻算起，換權杖不會延長。Zeabur 開源版網頁的閒置上限是 1 小時，Zeabur Identity 給的時間比較短時，就照 Zeabur Identity 的時間。
 
 開著頁面不操作不算在用。超過 60 秒沒有操作，頁面自動更新狀態的請求就不算活動，閒置時間照算。
 
@@ -136,7 +162,7 @@ zeabur-identityctl account-type alice admin     # 改回一般帳號：regular
 
 安裝時不知道叢集是一個團隊在用還是多個團隊共用，所以一律從 1 小時開始。只有一個團隊的叢集，管理員通常就是唯一在用的人，閒置時間和一般帳號一樣。多個團隊共用叢集時，記得改成 15 分鐘。
 
-這兩項沒有 Helm value，因為 Zeabur Identity 不在 Zeabur 的 chart 裡。在**設定**頁改，或用 kubectl 改同一個 ConfigMap：
+這兩項沒有 Helm value，因為 Zeabur Identity 不在 Zeabur 開源版的 chart 裡。在**設定**頁改，或用 kubectl 改同一個 ConfigMap：
 
 ```sh
 kubectl -n zeabur-identity create configmap zeabur-identity-settings --from-literal=teams=multiple
@@ -149,7 +175,7 @@ kubectl -n zeabur-identity patch configmap zeabur-identity-settings --type merge
 
 開啟 AAL3 後，管理員帳號只能用不會同步到其他裝置的通行密鑰，例如安全金鑰，或只存在一台裝置上的通行密鑰。存在 iCloud 鑰匙圈、Google 密碼管理工具這類會同步的通行密鑰，登入時 Zeabur Identity 會拒絕，畫面會直接說這把通行密鑰會同步、管理員帳號要用安全金鑰或只存在一台裝置上的通行密鑰。已經用會同步的通行密鑰登入的人，下次換權杖時就會登出。
 
-開啟前，先確認每位管理員都有不會同步的通行密鑰。你自己沒有時，Zeabur 不會讓你開啟，避免把自己鎖在外面。其他沒有的管理員開啟後就登不進來，要用 `sudo zeabur-installer setup-link --username <管理員> --reset` 產生新連結，讓他註冊安全金鑰。檢查每把通行密鑰的方式見 Zeabur Identity 的 [AAL3 for admins](https://oss.zeabur.com/docs/identity/managing-users#aal3-for-admins)。
+開啟前，先確認每位管理員都有不會同步的通行密鑰。你自己沒有時，Zeabur 開源版不會讓你開啟，避免把自己鎖在外面。其他沒有的管理員開啟後就登不進來，要為他們各產生一條新的 Zeabur Identity 設定連結，讓他註冊安全金鑰。檢查每把通行密鑰的方式見 Zeabur Identity 的 [AAL3 for admins](https://oss.zeabur.com/zh-TW/docs/identity/users/admin-sessions#限制管理員使用裝置綁定的通行密鑰aal3)。
 
 ## 用 kubectl 操作
 
@@ -160,7 +186,7 @@ kubelogin 預設把 refresh token 存在 `~/.kube/cache/oidc-login`。不想把 
 - `--token-cache-storage=keyring`：存進作業系統的鑰匙圈。
 - `--token-cache-storage=none`：什麼都不存，每個 kubectl 指令都會開登入頁。
 
-設定 kubeconfig 的步驟見 Zeabur Identity 的[入門](https://oss.zeabur.com/docs/identity/get-started#7-set-up-kubectl-on-your-computer)。
+kubeconfig 的寫法見[用 kubectl 登入](../deploy/from-outside.mdx#用-kubectl-登入)，同一頁也說明怎麼用 kubeconfig 執行 zeaburctl。
 
 ## 用 kubectl 確認權限
 
@@ -174,4 +200,4 @@ kubectl auth can-i create pods/exec --namespace shop
 kubectl auth can-i patch deployments.apps --namespace shop
 ```
 
-Zeabur 用 `SelfSubjectRulesReview` 判斷介面上該顯示哪些操作。請求遭政策或用量上限拒絕時，要修正政策指出的條件。管理員帳號也一樣要通過 admission policy。
+Zeabur 開源版用 `SelfSubjectRulesReview` 判斷介面上該顯示哪些操作。請求遭政策或用量上限拒絕時，要修正政策指出的條件。管理員帳號也一樣要通過 admission policy。

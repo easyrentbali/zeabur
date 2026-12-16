@@ -8,22 +8,25 @@ import {
   failureOf,
   replaced,
   restartRuleApplies,
-  shortfall,
 } from "@/components/plan/describe"
 import { translator, type Translate } from "@/i18n"
 import { en } from "@/i18n/en"
 import { zhTW } from "@/i18n/zh-TW"
-import type { Pods, PodsOf } from "@/model/risk"
+import type { Pods, PodsOf } from "@/model/undo"
+import { plannedObject } from "@/test/fixtures"
 
 // Messages render as key and arguments (`confirm.scale(api, 2, 4)`), so copy edits change no test.
 const show = (value: unknown): string =>
   Array.isArray(value) ? `[${value.map(show).join(", ")}]` : String(value)
-const t = ((key: string, ...args: unknown[]) =>
-  args.length > 0 ? `${key}(${args.map(show).join(", ")})` : key) as unknown as Translate
+const t: Translate = (key, ...args: unknown[]) =>
+  args.length > 0 ? `${key}(${args.map(show).join(", ")})` : key
 
 const english = translator(en)
 
-type Plan = Pick<Schemas.PlanResponse, "objects" | "impact" | "warnings">
+type Plan = Pick<Schemas.PlanResponse, "objects" | "impact" | "warnings"> & {
+  risk?: Schemas.Risk
+  preview?: Schemas.Preview
+}
 const api = { kind: "Deployment", name: "api" } as const
 const web = { kind: "Deployment", name: "web" } as const
 const worker = { kind: "Deployment", name: "worker" } as const
@@ -33,13 +36,12 @@ const pods =
     known[workload.name]
 
 const templated = (name: string) =>
-  ({
+  plannedObject({
     target: { apiVersion: "apps/v1", kind: "Deployment", plural: "deployments", name },
     changes: [{ path: "spec.template.metadata.annotations.restartedAt", after: "now" }],
-    owners: [],
     after: {},
     write: { type: "patch", operations: [] },
-  }) as unknown as Schemas.PlannedObject
+  })
 
 const plan = (over: Partial<Plan> = {}): Plan => ({
   objects: [],
@@ -65,7 +67,7 @@ const configMapEdit = (translate: Translate) =>
     },
     plan({
       impact: [api, web, worker],
-      warnings: [{ code: "restartNeeded", workloads: [api] }],
+      warnings: [{ type: "restartNeeded", workloads: [api] }],
     }),
     pods({}),
   )
@@ -87,9 +89,11 @@ group("describe", () => {
     const d = describe(
       t,
       { changes: [{ op: "restart", workload: api }] },
-      plan({ objects: [templated("api")] }),
+      plan({
+        objects: [templated("api")],
+        risk: { level: "high", reasons: [{ reason: "fewPods", workloads: [api] }] },
+      }),
       pods({ api: { desired: 1, ready: 1 } }),
-      ["fewPods"],
     )
     expect(d.lines).toStrictEqual(["confirm.restartSingle(api)"])
     expect(d.consequence).toBe(undefined)
@@ -129,8 +133,8 @@ group("describe", () => {
       plan({
         impact: [api, web, worker],
         warnings: [
-          { code: "reloaderRestarts", workloads: [web, worker], confirmed: true },
-          { code: "restartNeeded", workloads: [api] },
+          { type: "reloaderRestarts", workloads: [web, worker], confirmed: true },
+          { type: "restartNeeded", workloads: [api] },
         ],
       }),
       pods({}),
@@ -178,16 +182,54 @@ group("describe", () => {
     expect(d.action).toBe("action.saveVariables")
   })
 
+  test("a review that scales up does not warn of the one replica it replaces", () => {
+    const d = describe(
+      t,
+      { changes: [{ op: "scale", workload: api, replicas: 3 }] },
+      plan({ objects: [templated("api")] }),
+      pods({ api: { desired: 1, ready: 1 } }),
+    )
+    expect(d.lines).toStrictEqual(["confirm.scale(api, 1, 3)", "confirm.rolling(api, 3)"])
+  })
+
+  test("a scale-up of a service with no ready replica promises no replica that serves", () => {
+    const d = describe(
+      t,
+      { changes: [{ op: "scale", workload: api, replicas: 3 }] },
+      plan({ objects: [templated("api")] }),
+      pods({ api: { desired: 2, ready: 0 } }),
+    )
+    expect(d.lines).toStrictEqual(["confirm.scale(api, 2, 3)", "confirm.rollingNone(api)"])
+  })
+
+  test("a scale-up that recreates the replicas still warns of the one it stops", () => {
+    const rollout: Schemas.Rollout = {
+      actions: [],
+      downtime: false,
+      workload: api,
+      strategy: "Recreate",
+    }
+    const d = describe(
+      t,
+      { changes: [{ op: "scale", workload: api, replicas: 3 }] },
+      plan({
+        objects: [templated("api")],
+        preview: { rollouts: [rollout] } as Schemas.Preview,
+      }),
+      pods({ api: { desired: 1, ready: 1 } }),
+    )
+    expect(d.lines).toStrictEqual(["confirm.scale(api, 1, 3)", "confirm.rollingSingle(api)"])
+  })
+
   test("a rollback says what is not rolled back, and its button names the revision", () => {
     const d = describe(
       t,
       { changes: [{ op: "rollback", workload: api, revision: 5 }] },
       plan({
         objects: [templated("api")],
-        warnings: [{ code: "configNotRolledBack", workload: api }],
+        warnings: [{ type: "configNotRolledBack", workload: api }],
       }),
       pods({ api: { desired: 1, ready: 1 } }),
-      ["rollback"],
     )
     expect(d.lines).toStrictEqual([
       "confirm.rollback(5)",
@@ -214,7 +256,6 @@ group("describe", () => {
       { changes: [{ op: "expandVolume", claim: "data", size: "20Gi" }] },
       plan(),
       pods({}),
-      ["storage"],
     )
     // Said once, as what happens; the title already says the new size.
     expect(d.lines).toStrictEqual(["confirm.noShrink"])
@@ -301,7 +342,6 @@ group("describe", () => {
       },
       plan(),
       pods({}),
-      ["removesDomain"],
     )
     expect(d.lines).toStrictEqual(["confirm.removeDomain(shop.example.com)"])
     expect(d.consequence).toBe(undefined)
@@ -312,13 +352,12 @@ group("describe", () => {
       kind: "NetworkPolicy",
       metadata: { name: "zeabur-isolate-api" },
       spec: { policyTypes: ["Ingress", "Egress"] },
-    } as unknown as Record<string, never>
+    }
     const d = describe(
       t,
       { changes: [{ op: "create", object: policy }], service: api },
-      plan(),
+      plan({ risk: { level: "high", reasons: [{ reason: "isolates" }] } }),
       pods({}),
-      ["isolates"],
     )
     expect(d.consequence).toBe("common.sentences([confirm.isolates(api)])")
     expect(d.lines).toStrictEqual(["confirm.create(NetworkPolicy, zeabur-isolate-api)"])
@@ -341,31 +380,54 @@ group("deletion", () => {
       },
       plan({ impact: [web] }),
       pods({}),
-      ["deletes"],
     )
     expect(d.lines).toStrictEqual(["confirm.delete(web)"])
     expect(d.consequence).toBe(undefined)
     expect(d.action).toBe("action.delete")
   })
 
-  test("deleting a database says its data goes for good and its backups stay", () => {
-    for (const resource of [
-      { group: "postgresql.cnpg.io", version: "v1", resource: "clusters" },
-      { group: "psmdb.percona.com", version: "v1", resource: "perconaservermongodbs" },
-    ]) {
-      const d = describe(
-        t,
-        { changes: [{ op: "delete", resource, name: "db" }] },
-        plan({}),
-        pods({}),
-        ["deletes"],
-      )
-      expect(d.lines).toStrictEqual(["confirm.deleteDatabase(db)"])
+  test("deleting a database the preview names says its data goes for good", () => {
+    const preview = {
+      rollouts: [],
+      databases: [],
+      deletedDatabases: ["db"],
+      domains: [],
+      dataLoss: [],
+      removals: [],
     }
+    const withPreview = plan({ preview })
+    const resource = { group: "moco.cybozu.com", version: "v1beta2", resource: "mysqlclusters" }
+    const ask = (name: string) => ({ changes: [{ op: "delete" as const, resource, name }] })
+    expect(describe(t, ask("db"), withPreview, pods({})).lines).toStrictEqual([
+      "confirm.deleteDatabase(db)",
+    ])
+    expect(describe(t, ask("other"), withPreview, pods({})).lines).toStrictEqual([
+      "confirm.delete(other)",
+    ])
+  })
+})
+
+group("a group change", () => {
+  test("says where the service moves and saves the group", () => {
+    const set = { changes: [{ op: "group", workload: web, group: "shop" }] } as const
+    const clear = { changes: [{ op: "group", workload: web }] } as const
+    expect(
+      describe(t, set, { objects: [], impact: [], warnings: [] }, pods({})).lines,
+    ).toStrictEqual(["confirm.group(web, shop)"])
+    expect(
+      describe(t, clear, { objects: [], impact: [], warnings: [] }, pods({})).lines,
+    ).toStrictEqual(["confirm.ungroup(web)"])
+    expect(actionOf(t, set)).toBe("action.saveGroup")
   })
 })
 
 group("actionOf", () => {
+  test("a port change has a button", () => {
+    expect(actionOf(t, { changes: [{ op: "port", workload: api, from: 80, to: 8080 }] })).toBe(
+      "action.save",
+    )
+  })
+
   test("several kinds apply, counted, whether a draft or a form asked", () => {
     expect(
       actionOf(t, {
@@ -386,15 +448,11 @@ group("actionOf", () => {
   })
 
   test("creates say how many objects, whether a form or YAML wrote them", () => {
-    const object = (name: string) =>
-      ({ apiVersion: "v1", kind: "ConfigMap", metadata: { name } }) as unknown as Record<
-        string,
-        never
-      >
+    const object = (name: string) => ({ apiVersion: "v1", kind: "ConfigMap", metadata: { name } })
     const form: Schemas.Change[] = [
       { op: "create", object: object("a") },
       { op: "create", object: object("b") },
-      { op: "deployKey", name: "c", key: "k" },
+      { op: "create", object: object("c") },
     ]
     const yaml: Schemas.Change[] = ["a", "b", "c"].map((name) => ({
       op: "create",
@@ -444,20 +502,25 @@ group("failureOf", () => {
     ...extra,
   })
 
-  test("a conflict says what changed and what to do, and asks to review again", () => {
+  test("a failed plan precondition says what changed and asks to review again", () => {
     const f = failureOf(
       english,
       "en",
-      problem("conflict", {
-        summary: { key: "problem.summary.conflict", params: { name: "web" } },
-        fixKey: { key: "problem.conflict.fix.review" },
-      }),
+      problem("changed", { summary: { key: "problem.summary.changed", params: { name: "web" } } }),
     )
     expect(f).toStrictEqual({
       title: "web changed after you reviewed it.",
       description: "Review again to start from its current state.",
       review: true,
     })
+  })
+
+  test("a conflict or a taken name does not say it changed, nor asks to review again", () => {
+    for (const kind of ["conflict", "already-exists", "expired"] as const) {
+      const f = failureOf(english, "en", problem(kind, { detail: "From kube-apiserver." }))
+      expect(f.title).not.toMatch(/changed/)
+      expect(f.review).toBe(false)
+    }
   })
 
   test("an expired plan asks to review again, by its kind; another bad request does not", () => {
@@ -523,9 +586,9 @@ group("failureOf", () => {
     const f = failureOf(
       translator(zhTW),
       "zh-TW",
-      problem("conflict", { detail: "Already written: x" }),
+      problem("changed", { detail: "Already written: x" }),
     )
-    expect(f.title).toBe("這個物件在你檢查之後又有變更。")
+    expect(f.title).toBe("此物件在你檢查之後又有變更。")
   })
 
   test("a refusal for a managing tool says where to change it, whatever the status and wording", () => {
@@ -546,7 +609,7 @@ group("failureOf", () => {
         "en",
         problem("conflict", { detail: "Deployment api is managed by Flux." }),
       ).title,
-    ).toBe("It changed after you reviewed it.")
+    ).toBe("This conflicts with how things are now.")
   })
 })
 
@@ -558,7 +621,7 @@ group("terminals", () => {
       plan({
         warnings: [
           {
-            code: "debugContainerStays",
+            type: "debugContainerStays",
             container: "zeabur-debug-1",
             image: "busybox",
             pod: "api-1",
@@ -580,14 +643,13 @@ group("terminals", () => {
       plan({
         warnings: [
           {
-            code: "toolsPod",
+            type: "toolsPod",
             credentialExpiresAt: expires,
             deadlineSeconds: 1800,
             graceSeconds: 60,
             image: "alpine/k8s",
             namespace: "shop",
             person: "alice",
-            pod: "zeabur-tools-1",
           },
         ],
       }),
@@ -602,72 +664,6 @@ group("terminals", () => {
   })
 })
 
-group("pods that do not fit", () => {
-  type Rollout = Schemas.Rollout
-  const roll = (name: string, over: Partial<Rollout> = {}): Rollout => ({
-    workload: { kind: "Deployment", name },
-    actions: ["roll"],
-    downtime: false,
-    ...over,
-  })
-  const preview = (blockers: Schemas.Blocker[], rollouts: Rollout[]): Schemas.Preview => ({
-    databases: [],
-    domains: [],
-    dataLoss: [],
-    removals: [],
-    unreadable: [],
-    rollouts,
-    fit: {
-      status: blockers.length > 0 ? "blocked" : "fits",
-      pods: 1,
-      cpuMillicores: 500,
-      memoryBytes: 0,
-      blockers,
-    },
-  })
-  const nodes = { kind: "node", resource: "cpu", need: 500, available: 200 } as const
-  const quota = { kind: "quota", name: "q", resource: "pods", need: 2, available: 0 } as const
-
-  test("nothing to say when they fit", () => {
-    expect(shortfall(t, preview([], [roll("api")]))).toBeUndefined()
-  })
-
-  test("a rolling restart keeps the old pods, so the cost is an unfinished change", () => {
-    expect(shortfall(t, preview([nodes], [roll("api")]))).toEqual({
-      cost: "plan.short.nodes(common.list([]), 0)",
-      fix: "plan.short.fix(false, true)",
-    })
-  })
-
-  test("a quota refuses the pods first and its fix raises it", () => {
-    expect(shortfall(t, preview([quota, nodes], [roll("api")]))).toEqual({
-      cost: "plan.short.quota(common.list([]), 0)",
-      fix: "plan.short.fix(true, true)",
-    })
-  })
-
-  test("what stops first or starts from nothing is named as not running until there is room", () => {
-    const said = shortfall(
-      t,
-      preview(
-        [nodes],
-        [
-          roll("api", { downtime: true, strategy: "Recreate" }),
-          roll("web"),
-          roll("worker", { actions: ["scale"], fromReplicas: 0, replicas: 1 }),
-        ],
-      ),
-    )
-    expect(said?.cost).toBe("plan.short.nodes(common.list([api, worker]), 2)")
-  })
-
-  test("English says the old pods keep running and how to make room", () => {
-    const said = shortfall(english, preview([nodes], [roll("api")]))
-    expect(said?.cost).toContain("The old ones keep running")
-    expect(said?.fix).toBe("To finish it, free up room on a node or reserve less per replica.")
-  })
-})
-
 group("restartRuleApplies", () => {
   test("an env change and a ConfigMap its readers wait on say the rule; a plain restart does not", () => {
     const env = {
@@ -678,61 +674,109 @@ group("restartRuleApplies", () => {
     }
     expect(restartRuleApplies(plan({ objects: [env] }))).toBe(true)
     expect(
-      restartRuleApplies(plan({ warnings: [{ code: "restartNeeded", workloads: [api] }] })),
+      restartRuleApplies(plan({ warnings: [{ type: "restartNeeded", workloads: [api] }] })),
     ).toBe(true)
     expect(restartRuleApplies(plan({ objects: [templated("api")] }))).toBe(false)
     expect(restartRuleApplies(plan())).toBe(false)
   })
 
   test("a workload the plan creates starts replicas; it replaces none", () => {
-    const created = {
+    const created = plannedObject({
       target: { apiVersion: "apps/v1", kind: "Deployment", plural: "deployments", name: "web" },
-      changes: [{ path: "spec.template.spec.containers", after: [] }],
-      owners: [],
+      changes: [{ path: "spec.template.spec.containers", after: "[]" }],
       after: {},
-      write: { type: "create", object: {} },
-    } as unknown as Schemas.PlannedObject
+      write: { type: "create", body: {} },
+    })
     expect(replaced(plan({ objects: [created] }))).toStrictEqual([])
     expect(restartRuleApplies(plan({ objects: [created] }))).toBe(false)
+    // A template's objects are created by an apply.
+    const applied = { ...created, write: { type: "apply" as const, body: {} } }
+    expect(replaced(plan({ objects: [applied] }))).toStrictEqual([])
   })
 })
 
-group("deploying from Git", () => {
-  const deployment = {
-    apiVersion: "apps/v1",
-    kind: "Deployment",
-    metadata: { name: "site" },
-  } as unknown as Record<string, never>
-  const changes: Schemas.Change[] = [
-    { op: "create", object: deployment },
-    { op: "deployKey", name: "site-git", key: "k1.sealed" },
+group("deploying from Git or an image", () => {
+  const git: Schemas.Change[] = [
+    {
+      op: "createBuiltService",
+      name: "site",
+      build: {
+        source: { type: "git", url: "git@github.com:acme/site.git", access: { type: "deployKey" } },
+        method: "railpack",
+      },
+    },
+  ]
+  const image: Schemas.Change[] = [
+    {
+      op: "createImageService",
+      name: "web",
+      image: "nginx:1.27",
+      secretVariables: true,
+      replicas: 1,
+      security: "baseline",
+    },
   ]
 
-  test("the deploy key reads as the Secret it creates, and the button still creates", () => {
-    const d = describe(t, { changes }, plan(), pods({}))
-    expect(d.lines).toContain("confirm.deployKey(site-git)")
-    expect(d.lines.join(" ")).not.toContain("k1.sealed")
-    expect(actionOf(t, { changes })).toBe("create.buttonMany(2)")
+  test("one sentence names the service, and the button creates", () => {
+    expect(describe(t, { changes: git }, plan(), pods({})).lines).toContain(
+      "confirm.createBuiltServiceGit(site)",
+    )
+    expect(describe(t, { changes: image }, plan(), pods({})).lines).toContain(
+      "confirm.createImageService(web)",
+    )
+    expect(actionOf(t, { changes: git })).toBe("action.create")
+    expect(actionOf(t, { changes: image })).toBe("action.create")
+  })
+
+  test("the review of an image service says whether it is public", () => {
+    const sentence = (more: Partial<Schemas.ImageServiceChange>) =>
+      describe(t, { changes: [{ ...image[0], ...more } as Schemas.Change] }, plan(), pods({})).lines
+    expect(sentence({ port: 8080, host: "web.example.com" })).toContain(
+      "confirm.createImageServicePublic(web, web.example.com)",
+    )
+    expect(sentence({ port: 8080 })).toContain("confirm.createImageServiceInside(web)")
   })
 })
 
 group("deploying an uploaded folder", () => {
   const changes: Schemas.Change[] = [
-    { op: "createUploadService", name: "site", request: "u1", method: "railpack" },
+    {
+      op: "createBuiltService",
+      name: "site",
+      build: { source: { type: "upload", request: "u1" }, method: "railpack" },
+    },
   ]
 
   test("one sentence names the service, and the button creates", () => {
     const d = describe(t, { changes }, plan(), pods({}))
-    expect(d.lines).toContain("confirm.createUploadService(site)")
+    expect(d.lines).toContain("confirm.createBuiltServiceUpload(site)")
     expect(actionOf(t, { changes })).toBe("action.create")
+  })
+})
+
+group("changing or stopping a service's build", () => {
+  const workload = { kind: "Deployment", name: "site" } as const
+  const set = (source: Schemas.BuildSource): Schemas.Change[] => [
+    { op: "setBuild", workload, build: { source, method: "railpack" } },
+  ]
+  const stop: Schemas.Change[] = [{ op: "removeBuild", workload }]
+
+  test("the sentence names the source, and stopping says the Build goes", () => {
+    const lines = (changes: Schemas.Change[]) => describe(t, { changes }, plan(), pods({})).lines
+    expect(
+      lines(set({ type: "git", url: "https://github.com/acme/site", access: { type: "public" } })),
+    ).toContain("confirm.setBuild(site)")
+    expect(lines(set({ type: "upload", request: "u2" }))).toContain("confirm.setBuildUpload(site)")
+    expect(lines(stop)).toContain("confirm.removeBuild(site)")
+    expect(actionOf(t, { changes: stop })).toBe("action.stopBuilding")
   })
 })
 
 group("a deleted claim's data", () => {
   const warning = (
     reclaimPolicy?: string,
-  ): Extract<Schemas.PlanWarning, { code: "claimDataMayBeLost" }> => ({
-    code: "claimDataMayBeLost",
+  ): Extract<Schemas.PlanWarning, { type: "claimDataMayBeLost" }> => ({
+    type: "claimDataMayBeLost",
     claim: "web-data",
     volume: reclaimPolicy ? "pvc-1" : undefined,
     reclaimPolicy,

@@ -1,4 +1,4 @@
-//! Field ownership from `managedFields` [k8s-ssa-fields].
+//! Field paths in `managedFields` [k8s-ssa-fields].
 //!
 //! Each entry names a manager and, in `fieldsV1`, a trie of the fields it owns: `f:<name>` is a
 //! field, `k:<json>` the entry of a keyed list whose key fields equal that JSON object,
@@ -7,7 +7,17 @@
 //!
 //! [k8s-ssa-fields]: https://kubernetes.io/docs/reference/using-api/server-side-apply/#field-management
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "the graph reads objects of any kind as on the wire"
+)]
 use serde_json::Value;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the JSON object the free-form `fieldsV1` key holds"
+)]
+type KeyJson = Value;
 
 /// One step of a field path, in `managedFields` terms.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,7 +25,9 @@ pub enum Step {
     /// A field (`f:<name>`).
     Field(String),
     /// The entry of a keyed list whose fields equal these (`k:{…}`).
-    Key(Value),
+    ///
+    /// Edge: the JSON object the free-form `fieldsV1` key holds.
+    Key(KeyJson),
 }
 
 impl Step {
@@ -31,6 +43,8 @@ impl Step {
         Self::Key(serde_json::json!({ "name": name }))
     }
 
+    /// Edge: a `k:` token holds free-form JSON.
+    #[expect(clippy::disallowed_types, reason = "a `k:` token holds free-form JSON")]
     fn matches(&self, token: &str) -> bool {
         match self {
             Self::Field(name) => token.strip_prefix("f:") == Some(name.as_str()),
@@ -42,29 +56,14 @@ impl Step {
     }
 }
 
-/// The managers that own `path` or anything under it, sorted and without duplicates.
-#[must_use]
-pub fn owners(object: &Value, path: &[Step]) -> Vec<String> {
-    let mut managers: Vec<String> = object
-        .pointer("/metadata/managedFields")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|entry| {
-            entry
-                .get("fieldsV1")
-                .is_some_and(|fields| reaches(fields, path))
-        })
-        .filter_map(|entry| entry.get("manager").and_then(Value::as_str))
-        .map(str::to_owned)
-        .collect();
-    managers.sort();
-    managers.dedup();
-    managers
-}
-
 /// Whether the trie `fields` contains `path`.
+///
+/// Edge: `fields` is a `fieldsV1` value, which Kubernetes defines as free-form JSON.
 #[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "`fields` is a `fieldsV1` value, which Kubernetes defines as free-form JSON"
+)]
 pub fn reaches(fields: &Value, path: &[Step]) -> bool {
     let Some((step, rest)) = path.split_first() else {
         return true;
@@ -80,33 +79,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    #[test]
-    fn owners_are_found_by_field_and_key() {
-        let object = json!({"metadata": {"managedFields": [
-            {"manager": "helm", "fieldsV1": {"f:spec": {"f:template": {"f:spec": {"f:containers": {
-                "k:{\"name\":\"app\"}": {".": {}, "f:image": {}, "f:env": {"k:{\"name\":\"A\"}": {".": {}}}}}}}}}},
-            {"manager": "kubectl", "fieldsV1": {"f:spec": {"f:replicas": {}}}}
-        ]}});
-        let env_a = [
-            Step::field("spec"),
-            Step::field("template"),
-            Step::field("spec"),
-            Step::field("containers"),
-            Step::named("app"),
-            Step::field("env"),
-            Step::named("A"),
-        ];
-        assert_eq!(owners(&object, &env_a), ["helm"]);
-        let mut env_b = env_a.to_vec();
-        env_b.pop();
-        env_b.push(Step::named("B"));
-        assert_eq!(owners(&object, &env_b), Vec::<String>::new());
-        assert_eq!(
-            owners(&object, &[Step::field("spec"), Step::field("replicas")]),
-            ["kubectl"]
-        );
-    }
 
     #[test]
     fn a_key_of_several_fields_matches_whatever_their_order() {

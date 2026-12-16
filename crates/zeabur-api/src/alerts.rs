@@ -9,56 +9,64 @@
 //! namespace is the permission. A refusal is `state: refused` with the rule in `unreadable`, an
 //! API that is not served is `state: not-installed`; neither is an error.
 
-use axum::Json;
-use axum::extract::Path;
 use serde::Serialize;
 use utoipa::ToSchema;
-use zeabur_core::problem::{MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::Status;
 use zeabur_kube::Cluster;
 use zeabur_modules::Reading;
 use zeabur_modules::falco::{self, Alert};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path};
 use crate::handlers::Person;
-use crate::projects::backups::ProviderState;
-use crate::views::UnreadableView;
 
 /// Falco's recent alerts in one place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeAlerts {
-    /// Whether the reports could be read.
-    pub state: ProviderState,
+    /// Why the reports could not be read: `404 NotFound` when Falco's reports are not served, the
+    /// refusal when the person may not read them. Absent when they were read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Status>,
     /// Newest first. A report keeps its newest alerts only (100 when Zeabur Catalog installs
     /// Falco), so older ones may be gone.
     pub items: Vec<Alert>,
-    /// What could not be read.
-    pub unreadable: Vec<UnreadableView>,
+    /// What could not be read: a refusal, or a report that does not read as its kind, so its
+    /// alerts are not known.
+    pub errors: Vec<Status>,
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a module reads any kind through the generic list path"
+)]
 async fn read(
     cluster: &dyn Cluster,
     what: &zeabur_modules::Read,
     namespace: Option<&str>,
+    alerts: fn(&[zeabur_kube::DynamicObject]) -> falco::Alerts,
 ) -> Result<RuntimeAlerts, ApiError> {
     let reading = crate::cluster::modules::read_in(cluster, what, namespace)
         .await
         .map_err(|e| ApiError::from(e.into_problem("runtime alerts")))?;
     Ok(match reading {
-        Reading::Objects(objects) => RuntimeAlerts {
-            state: ProviderState::Installed,
-            items: falco::alerts(&objects),
-            unreadable: Vec::new(),
-        },
-        Reading::NotInstalled => RuntimeAlerts {
-            state: ProviderState::NotInstalled,
+        Reading::Objects(objects) => {
+            let found = alerts(&objects);
+            RuntimeAlerts {
+                error: None,
+                items: found.items,
+                errors: found.errors,
+            }
+        }
+        Reading::NotInstalled(absent) => RuntimeAlerts {
+            error: Some(absent),
             items: Vec::new(),
-            unreadable: Vec::new(),
+            errors: Vec::new(),
         },
         Reading::Refused(refusal) => RuntimeAlerts {
-            state: ProviderState::Refused,
+            error: Some(refusal.clone()),
             items: Vec::new(),
-            unreadable: vec![refusal],
+            errors: vec![refusal],
         },
     })
 }
@@ -66,24 +74,34 @@ async fn read(
 /// Falco's recent alerts about a project's pods, newest first, read as the person.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/alerts", tag = "projects",
     operation_id = "getProjectAlerts",
-    params(("project" = String, Path, description = "The project's namespace")),
-    responses((status = 200, body = RuntimeAlerts), (status = 401, body = Problem, content_type = PROBLEM)))]
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
+    responses((status = 200, body = RuntimeAlerts), Problems<401>))]
 pub(crate) async fn project(
     Person(cluster): Person,
     Path(project): Path<String>,
 ) -> Result<Json<RuntimeAlerts>, ApiError> {
-    read(cluster.as_ref(), &falco::POLICY_REPORTS, Some(&project))
-        .await
-        .map(Json)
+    read(
+        cluster.as_ref(),
+        &falco::POLICY_REPORTS,
+        Some(&project),
+        falco::alerts,
+    )
+    .await
+    .map(Json)
 }
 
 /// Falco's recent alerts that concern no namespace (a node's own processes), newest first, read
 /// as the person.
 #[utoipa::path(get, path = "/api/v1/cluster/alerts", tag = "cluster",
     operation_id = "getClusterAlerts",
-    responses((status = 200, body = RuntimeAlerts), (status = 401, body = Problem, content_type = PROBLEM)))]
+    responses((status = 200, body = RuntimeAlerts), Problems<401>))]
 pub(crate) async fn cluster(Person(cluster): Person) -> Result<Json<RuntimeAlerts>, ApiError> {
-    read(cluster.as_ref(), &falco::CLUSTER_POLICY_REPORTS, None)
-        .await
-        .map(Json)
+    read(
+        cluster.as_ref(),
+        &falco::CLUSTER_POLICY_REPORTS,
+        None,
+        falco::cluster_alerts,
+    )
+    .await
+    .map(Json)
 }

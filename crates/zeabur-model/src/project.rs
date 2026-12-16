@@ -2,18 +2,20 @@
 
 use std::collections::BTreeMap;
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde::{Deserialize, Serialize};
 
-use crate::attribution::{Attribution, WorkloadRef};
+use crate::attribution::{Attribution, LocalObjectRef, WorkloadRef};
 use crate::container::Container;
+use crate::health::Health;
 pub use crate::kernel::data_store::DataStore;
 use crate::network::{Endpoint, Route};
 use crate::provenance::Provenance;
-use crate::source::{ObjectRef, Origin};
+use crate::source::{ObjectRef, ObjectReference};
 use crate::workload::WorkloadSummary;
 
 /// One namespace projected into services, the resources around them and how they relate.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
@@ -35,6 +37,42 @@ pub struct Project {
     /// or has more than one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_server: Option<PageServer>,
+    /// The objects that the project's objects name as their controller, up to the roots, sorted by
+    /// API group, kind and name. `ReplicaSet`, `Pod`, `ControllerRevision` and `EndpointSlice`
+    /// objects are left out.
+    #[serde(default)]
+    pub owners: Vec<Owner>,
+}
+
+/// An object that controls other objects of the project, of any kind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct Owner {
+    /// `projects/<p>/objects/<group>/<version>/<resource>/<name>`; see [`crate::id::object`].
+    pub id: String,
+    /// Its `apiVersion` (`k8up.io/v1`).
+    pub api_version: String,
+    /// Its kind (`Prune`).
+    pub kind: String,
+    /// Its metadata as kube-apiserver returns it, without `managedFields`. For an owner the person
+    /// cannot read, only what its dependents' owner reference says: name and UID.
+    #[cfg_attr(feature = "openapi", schema(value_type = Object))]
+    pub metadata: ObjectMeta,
+    /// Its kstatus readiness ([`crate::readiness::generic`]); absent when it was not read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<crate::readiness::Readiness>,
+    /// The worst health of the owner and the objects below it. Of the children that run to
+    /// completion (Jobs, and owners with only such children), only the newest of each kind counts.
+    pub rollup: Health,
+    /// Its database engine (`PostgreSQL`), when its kind is a database's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// The tab of the object it serves that it belongs on, when that is not a root of its own:
+    /// `backups` for a backup tool's schedule or run, such as a K8up `Schedule` and the `Backup`
+    /// and `Prune` it makes. Absent for a root such as a database or a workload's owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<crate::placement::Capability>,
 }
 
 /// The page server Zeabur Catalog's `error-pages` template deploys: the Service and the ConfigMap
@@ -73,7 +111,7 @@ pub struct Connection {
 /// Why a [`Connection`] is drawn.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(tag = "basis", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase")]
 pub enum ConnectionEvidence {
     /// The caller and a data store read the same Secret or ConfigMap, which usually holds the
     /// store's address or credentials.
@@ -98,12 +136,8 @@ pub enum ConnectionEvidence {
 /// A service's endpoints and routes, looked up by name.
 ///
 /// A project lists each Kubernetes Service and Ingress once, and a service names its own
-/// ([`Service::endpoint_names`], [`Service::route_names`]). Copied under every workload they
-/// reach, they would grow with the square of the workloads when every Service selects every
-/// workload. Nothing is lost by sharing them: an [`Endpoint`] and a [`Route`] are read from their
-/// object alone. A named `targetPort` stays a name, resolved against a workload's container
-/// ports only by the reader that needs it, and a route lists every rule of its Ingress, also
-/// those for other workloads' Services.
+/// ([`Service::endpoint_names`], [`Service::route_names`]), so they do not grow with the square of
+/// the workloads.
 impl Project {
     /// The endpoint named `name`.
     #[must_use]
@@ -142,7 +176,7 @@ fn by_name<'a, T>(list: &'a [T], name: &str, key: impl Fn(&T) -> &String) -> Opt
 }
 
 /// A workload and what it uses: what people think of as "a service".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Service {
@@ -155,7 +189,7 @@ pub struct Service {
     pub status: crate::ServiceStatus,
     /// Its pods, sorted by name.
     pub pods: Vec<crate::PodSummary>,
-    /// Its init and regular containers, in that order.
+    /// Its regular containers, then its init containers.
     pub containers: Vec<Container>,
     /// The names of the Kubernetes Services selecting its pods, sorted by name; each is in
     /// the document's `endpoints`.
@@ -172,10 +206,10 @@ pub struct Service {
     /// annotations; absent when they ask for none. Whether Reloader runs is the cluster's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_reload: Option<crate::ConfigReload>,
-    /// The strictest Pod Security Standards level its pod template meets; absent when it has
-    /// none. Whether the namespace enforces a level is the namespace's.
+    /// Whether Keel moves it to new images, and which policies its images allow; absent for a
+    /// Job or CronJob. Whether Keel runs is the cluster's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pod_security: Option<crate::PodSecurityLevel>,
+    pub image_updates: Option<crate::ImageUpdates>,
     /// The user and groups its pods run as; absent when its template sets none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as: Option<crate::RunAs>,
@@ -188,6 +222,50 @@ pub struct Service {
     /// read, so the API fills it in when it serves the project document.
     #[serde(default)]
     pub diagnoses: Vec<crate::Diagnosis>,
+    /// What it does for the project; see [`Service::role_now`].
+    pub role: ServiceRole,
+    /// What its overview says first. The projection leaves this empty, as it does `diagnoses`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::ServiceVerdict>,
+}
+
+/// What a service does for its project, for how a client groups and draws it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum ServiceRole {
+    /// An Ingress or `HTTPRoute` sends public traffic to it.
+    Web,
+    /// Only a Kubernetes Service selects it.
+    Internal,
+    /// Nothing sends traffic to it.
+    #[default]
+    Worker,
+    /// A Job or a CronJob.
+    Job,
+    /// A data store (see [`Service::data_store`]).
+    Data,
+}
+
+impl Service {
+    /// Its role from its routes, data store, kind and endpoints, in that order.
+    #[must_use]
+    pub const fn role_now(&self) -> ServiceRole {
+        if !self.route_names.is_empty() {
+            ServiceRole::Web
+        } else if self.data_store.is_some() {
+            ServiceRole::Data
+        } else if matches!(
+            self.workload.kind,
+            crate::WorkloadKind::CronJob | crate::WorkloadKind::Job
+        ) {
+            ServiceRole::Job
+        } else if !self.endpoint_names.is_empty() {
+            ServiceRole::Internal
+        } else {
+            ServiceRole::Worker
+        }
+    }
 }
 
 /// A workload's pod selector, as a Kubernetes Service can repeat it.
@@ -202,7 +280,7 @@ pub struct WorkloadSelector {
     pub expressions: bool,
 }
 
-/// The kinds of resource attributed to workloads.
+/// The kinds the project's resource list shows. Attribution covers every kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub enum ResourceKind {
@@ -236,11 +314,8 @@ pub struct Resource {
     /// For a ConfigMap or Secret, how many keys it holds, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_count: Option<usize>,
-    /// A ConfigMap or Secret of shared variables, labelled `zeabur.com/shared-variables: "true"`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub shared_variables: bool,
     /// The resource object.
-    pub origin: Origin,
+    pub origin: ObjectReference,
 }
 
 /// How a workload uses a resource.
@@ -258,10 +333,19 @@ pub enum RelationKind {
     ClaimTemplate,
     /// `imagePullSecrets`.
     ImagePullSecret,
-    /// A Service's selector matches the workload's pod labels.
+    /// A Service's or `PodDisruptionBudget`'s selector matches the workload's pod labels.
     Selector,
-    /// An Ingress routes to a Service that selects the workload.
+    /// An Ingress routes to a Service that selects the workload, or names a TLS Secret
+    /// (`spec.tls[].secretName`) for the hostnames it serves.
     Route,
+    /// A `HorizontalPodAutoscaler`'s `scaleTargetRef` names the workload.
+    ScaleTarget,
+    /// The workload is the object's controller, or its controller's, up the owner references:
+    /// the garbage collector deletes the object with the workload.
+    Owner,
+    /// Owner references tie the object to one the workload uses: it is the top owner of one, or
+    /// its nearest owner belongs to the workload. It is not deleted with the workload.
+    ThroughOwner,
 }
 
 /// One reference between a workload and a resource.
@@ -272,12 +356,12 @@ pub struct Relation {
     /// The workload.
     pub workload: WorkloadRef,
     /// The resource.
-    pub object: ObjectRef,
+    pub object: LocalObjectRef,
     /// How the workload uses it.
     pub kind: RelationKind,
-    /// Where the reference is written: in the workload, or for `Selector` and `Route` in the
-    /// Service or Ingress.
-    pub origin: Origin,
+    /// Where the reference is written: in the workload, or for `Selector`, `Route`,
+    /// `ScaleTarget` and `Owner` in the resource.
+    pub origin: ObjectReference,
 }
 
 /// The resource kinds' Kubernetes names.

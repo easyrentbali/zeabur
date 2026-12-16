@@ -1,7 +1,7 @@
-//! S3 destinations: an administrator registers one through a plan and no answer shows its keys,
-//! a project plan copies the keys into a Secret of the project that names its source, a person
-//! who may not read the keys is refused, a Velero location takes them too, and new keys reach
-//! every copy the person may change.
+//! S3 destinations: an administrator registers one through a plan and no answer shows its keys, a
+//! project plan copies the keys into a Secret of the project that names its source, or into one
+//! that exists, keeping its other keys, a person who may not read the keys is refused, a Velero
+//! location takes them too, and new keys reach every copy the person may change.
 
 #[cfg(test)]
 mod tests {
@@ -9,12 +9,13 @@ mod tests {
 
     use axum::Router;
     use axum::http::StatusCode;
+    use base64::Engine as _;
     use serde_json::{Value, json};
     use zeabur_kube::k8s_openapi::api::core::v1::Namespace;
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{NamespaceObjects, ServedResource, WriteBody};
 
-    use crate::common::{app, send};
+    use crate::common::{app, apply_body, send};
 
     const SECRET_KEY: &str = "very-secret-access-key";
     const BASE: &str = "/api/v1/cluster/s3-destinations";
@@ -24,8 +25,10 @@ mod tests {
         let namespace: Namespace = serde_json::from_value(json!({"metadata": {"name": "shop",
             "labels": {"zeabur.com/project": "true"}}}))
         .unwrap();
-        MemoryCluster::new(State {
-            namespaces: vec![namespace],
+        let velero: Namespace =
+            serde_json::from_value(json!({"metadata": {"name": "velero"}})).unwrap();
+        let cluster = MemoryCluster::new(State {
+            namespaces: vec![namespace, velero],
             objects: BTreeMap::from([(
                 "shop".to_owned(),
                 NamespaceObjects {
@@ -42,8 +45,11 @@ mod tests {
             .into_iter()
             .map(|(r, k)| ServedResource::readable("velero.io", "v1", r, k, true))
             .collect(),
+            namespace_lifecycle: true,
             ..State::default()
-        })
+        });
+        cluster.update(|s| crate::velero::run_velero(s, "velero"));
+        cluster
     }
 
     async fn applied(app: &Router, base: &str, request: &Value) -> (Value, Value) {
@@ -53,11 +59,26 @@ mod tests {
             app,
             "POST",
             &format!("{base}/apply"),
-            Some(&json!({"token": planned["token"]})),
+            Some(&if base.starts_with("/api/v1/projects/") {
+                apply_body(&request["changes"], &planned)
+            } else {
+                json!({"request": request, "writes": planned["writes"]})
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{done}");
         (planned, done)
+    }
+
+    /// The YAML a plan shows, which never holds a key.
+    fn shown(planned: &Value) -> String {
+        planned["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|w| [&w["beforeYaml"], &w["afterYaml"]])
+            .filter_map(Value::as_str)
+            .collect()
     }
 
     async fn register(app: &Router) {
@@ -65,7 +86,7 @@ mod tests {
             "bucket": "backups", "region": "auto", "prefix": "/prod/",
             "accessKeyId": "AKIA1", "secretAccessKey": SECRET_KEY});
         let (planned, done) = applied(app, BASE, &request).await;
-        assert!(!planned.to_string().contains(SECRET_KEY), "{planned}");
+        assert!(!shown(&planned).contains(SECRET_KEY), "{planned}");
         assert_eq!(
             done["written"],
             json!([
@@ -100,7 +121,7 @@ mod tests {
                 &json!("prod")
             )
         );
-        assert_eq!(found["canUseKeys"], "allowed");
+        assert_eq!(found["canUseKeys"], json!({"allowed": true}));
 
         let request = json!({"op": "save", "name": "r2", "endpoint": "https://r2.example.com",
             "bucket": "backups-2"});
@@ -108,6 +129,35 @@ mod tests {
         assert_eq!(planned["writes"].as_array().unwrap().len(), 1, "{planned}");
         let (_, done) = applied(&app, BASE, &json!({"op": "remove", "name": "r2"})).await;
         assert_eq!(done["written"], json!(["ConfigMap/r2", "Secret/r2"]));
+    }
+
+    #[tokio::test]
+    async fn the_first_destination_creates_its_namespace_before_the_objects_in_it() {
+        let cluster = cluster();
+        let has_namespace = |s: &State| {
+            s.namespaces
+                .iter()
+                .any(|n| n.metadata.name.as_deref() == Some(NAMESPACE))
+        };
+        assert_eq!(cluster.inspect(has_namespace), Some(false));
+        let app = app(&cluster);
+        register(&app).await;
+        let written: Vec<(String, String)> = cluster
+            .inspect(|s| {
+                s.writes
+                    .iter()
+                    .map(|w| (w.target.kind.clone(), w.target.namespace.clone()))
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(
+            written,
+            [
+                ("Namespace".to_owned(), String::new()),
+                ("ConfigMap".to_owned(), NAMESPACE.to_owned()),
+                ("Secret".to_owned(), NAMESPACE.to_owned()),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -132,6 +182,33 @@ mod tests {
         let (status, backups) = send(&app, "GET", "/api/v1/projects/shop/backups", None).await;
         assert_eq!(status, StatusCode::OK, "{backups}");
         assert_eq!(backups["keysFrom"], json!({"db-backups-s3": "r2"}));
+    }
+
+    #[tokio::test]
+    async fn copying_into_a_secret_that_exists_replaces_its_keys_and_keeps_the_rest() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        register(&app).await;
+        let typed = json!({"changes": [{"op": "create", "object": {"apiVersion": "v1",
+            "kind": "Secret", "metadata": {"name": "db-backups-s3"}, "type": "Opaque",
+            "stringData": {"ACCESS_KEY_ID": "old", "ACCESS_SECRET_KEY": "old-secret",
+                           "REGION": "eu-west-1"}}}]});
+        applied(&app, "/api/v1/projects/shop", &typed).await;
+        let (planned, _) = applied(&app, "/api/v1/projects/shop", &copy("db-backups-s3")).await;
+        assert!(!planned.to_string().contains(SECRET_KEY), "{planned}");
+        let patch = last_merge_patch(&cluster);
+        assert_eq!(
+            patch,
+            json!({"stringData": {"ACCESS_KEY_ID": "AKIA1", "ACCESS_SECRET_KEY": SECRET_KEY,
+                                  "RESTIC_PASSWORD": "pw"},
+                   "metadata": {"labels": {"zeabur.com/s3-destination": "r2"},
+                                "annotations": {"zeabur.com/s3-destination-keys":
+                                                "ACCESS_KEY_ID,ACCESS_SECRET_KEY"}}})
+        );
+        let region = cluster
+            .inspect(|s| s.secret_values["shop/db-backups-s3"]["REGION"].clone())
+            .unwrap();
+        assert_eq!(region, b"eu-west-1");
     }
 
     #[tokio::test]
@@ -171,6 +248,118 @@ mod tests {
         assert_eq!(found["keysFrom"], "r2", "{found}");
     }
 
+    #[tokio::test]
+    async fn a_velero_location_writes_the_keys_the_destination_has_at_apply() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        register(&app).await;
+        let request = json!({"op": "location", "bucket": "backups", "prefix": "velero",
+            "endpoint": "https://r2.example.com", "destination": "r2"});
+        let base = "/api/v1/cluster/backups";
+        let (status, planned) = send(&app, "POST", &format!("{base}/plan"), Some(&request)).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        applied(&app, BASE, &rotate()).await;
+        let body = json!({"request": request, "writes": planned["writes"]});
+        let (status, done) = send(&app, "POST", &format!("{base}/apply"), Some(&body)).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        let keys = cluster
+            .inspect(|s| s.secret_values["velero/zeabur-backup-credentials"]["cloud"].clone())
+            .unwrap();
+        assert!(String::from_utf8(keys).unwrap().contains("rotated-secret"));
+    }
+
+    #[tokio::test]
+    async fn a_velero_location_trusts_the_ca_of_its_destination_until_it_has_none() {
+        const CA: &str =
+            "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ\n-----END CERTIFICATE-----";
+        let cluster = cluster();
+        let app = app(&cluster);
+        register(&app).await;
+        let save = |ca: &str| {
+            json!({"op": "save", "name": "r2", "endpoint": "https://minio.lan",
+                "bucket": "backups", "caCert": ca})
+        };
+        let (status, problem) =
+            send(&app, "POST", &format!("{BASE}/plan"), Some(&save("pem"))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        applied(&app, BASE, &save(CA)).await;
+        let (_, found) = send(&app, "GET", BASE, None).await;
+        assert_eq!(found["items"][0]["caCert"], CA);
+
+        let location = json!({"op": "location", "bucket": "backups",
+            "endpoint": "https://minio.lan", "destination": "r2"});
+        let backups = "/api/v1/cluster/backups";
+        let (_, done) = applied(&app, backups, &location).await;
+        assert!(
+            done["written"]
+                .to_string()
+                .contains("Secret/zeabur-backup-ca"),
+            "{done}"
+        );
+        let ca = cluster
+            .inspect(|s| s.secret_values["velero/zeabur-backup-ca"]["ca.crt"].clone())
+            .unwrap();
+        assert_eq!(String::from_utf8(ca).unwrap(), CA);
+        let (_, found) = send(&app, "GET", backups, None).await;
+        assert_eq!(
+            found["locations"][0]["caCertRef"], "zeabur-backup-ca",
+            "{found}"
+        );
+
+        applied(&app, BASE, &save("")).await;
+        applied(&app, backups, &location).await;
+        let (_, found) = send(&app, "GET", backups, None).await;
+        assert!(found["locations"][0].get("caCertRef").is_none(), "{found}");
+    }
+
+    #[tokio::test]
+    async fn a_velero_location_writes_the_destination_ca_its_plan_showed() {
+        const CA: &str =
+            "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUQ\n-----END CERTIFICATE-----";
+        const OTHER: &str =
+            "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUR\n-----END CERTIFICATE-----";
+        let cluster = cluster();
+        let app = app(&cluster);
+        register(&app).await;
+        let save = |ca: &str| {
+            json!({"op": "save", "name": "r2", "endpoint": "https://minio.lan",
+                "bucket": "backups", "caCert": ca})
+        };
+        applied(&app, BASE, &save(CA)).await;
+        let location = json!({"op": "location", "bucket": "backups",
+            "endpoint": "https://minio.lan", "destination": "r2"});
+        let backups = "/api/v1/cluster/backups";
+        let (status, planned) =
+            send(&app, "POST", &format!("{backups}/plan"), Some(&location)).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        applied(&app, BASE, &save(OTHER)).await;
+
+        let (status, done) = send(
+            &app,
+            "POST",
+            &format!("{backups}/apply"),
+            Some(&json!({"request": location, "writes": planned["writes"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        let ca = cluster
+            .inspect(|s| s.secret_values["velero/zeabur-backup-ca"]["ca.crt"].clone())
+            .unwrap();
+        assert_eq!(String::from_utf8(ca).unwrap(), CA);
+    }
+
+    #[tokio::test]
+    async fn a_velero_location_from_keys_refuses_what_is_not_a_certificate() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        let request = json!({"op": "location", "bucket": "backups",
+            "endpoint": "https://minio.lan", "accessKeyId": "AKIA1",
+            "secretAccessKey": SECRET_KEY, "caCert": "-----BEGIN PRIVATE KEY-----"});
+        let (status, problem) =
+            send(&app, "POST", "/api/v1/cluster/backups/plan", Some(&request)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    }
+
     async fn copied_twice(app: &Router) {
         register(app).await;
         applied(app, "/api/v1/projects/shop", &copy("db-backups-s3")).await;
@@ -190,8 +379,25 @@ mod tests {
         let app = app(&cluster);
         copied_twice(&app).await;
         let (planned, _) = applied(&app, BASE, &rotate()).await;
-        assert!(!planned.to_string().contains("rotated-secret"), "{planned}");
+        assert!(!shown(&planned).contains("rotated-secret"), "{planned}");
         assert_eq!(planned["keptCopies"], json!([]), "{planned}");
+        let copies: Vec<(&str, &str, bool)> = planned["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| {
+                let namespace = w["target"]["namespace"].as_str().unwrap();
+                (
+                    w["target"]["kind"].as_str().unwrap(),
+                    namespace,
+                    namespace != NAMESPACE,
+                )
+            })
+            .filter(|(kind, ..)| *kind == "Secret")
+            .collect();
+        assert!(copies.contains(&("Secret", NAMESPACE, false)), "{planned}");
+        assert!(copies.contains(&("Secret", "shop", true)), "{planned}");
+        assert!(copies.contains(&("Secret", "velero", true)), "{planned}");
         let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
         let written = |namespace: &str, name: &str| {
             writes
@@ -222,6 +428,162 @@ mod tests {
                 .unwrap()
                 .contains("aws_access_key_id=AKIA2")
         );
+    }
+
+    #[tokio::test]
+    async fn a_copy_made_after_the_rotation_plan_stops_the_rotation() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        copied_twice(&app).await;
+        let (status, planned) = send(&app, "POST", &format!("{BASE}/plan"), Some(&rotate())).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        applied(&app, "/api/v1/projects/shop", &copy("more-s3")).await;
+        let body = json!({"request": rotate(), "writes": planned["writes"]});
+        let (status, problem) = send(&app, "POST", &format!("{BASE}/apply"), Some(&body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert!(
+            problem["detail"].as_str().unwrap().contains("more-s3"),
+            "{problem}"
+        );
+    }
+
+    #[tokio::test]
+    async fn typing_other_keys_into_a_copy_keeps_a_rotation_from_replacing_them() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        copied_twice(&app).await;
+        let typed = json!({"changes": [{"op": "data", "kind": "Secret",
+            "name": "db-backups-s3", "changes": [
+                {"op": "set", "key": "ACCESS_KEY_ID", "value": "mine"},
+                {"op": "set", "key": "ACCESS_SECRET_KEY", "value": "my-secret"}]}]});
+        applied(&app, "/api/v1/projects/shop", &typed).await;
+        let operations = last_patch(&cluster);
+        assert_eq!(
+            operations.get(1..),
+            Some(
+                &[
+                    json!({"op": "add", "path": "/stringData",
+                           "value": {"ACCESS_KEY_ID": "mine", "ACCESS_SECRET_KEY": "my-secret"}}),
+                    json!({"op": "remove",
+                           "path": "/metadata/annotations/zeabur.com~1s3-destination-keys"}),
+                    json!({"op": "remove", "path": "/metadata/labels/zeabur.com~1s3-destination"}),
+                ][..]
+            ),
+            "{operations:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn typing_into_a_copy_plans_without_the_values_of_its_other_keys() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        copied_twice(&app).await;
+        let typed = json!({"changes": [{"op": "data", "kind": "Secret",
+            "name": "db-backups-s3", "changes": [
+                {"op": "set", "key": "ACCESS_KEY_ID", "value": "mine"}]}]});
+        let (status, planned) =
+            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&typed)).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        let text = planned.to_string();
+        let encoded = |value: &str| base64::engine::general_purpose::STANDARD.encode(value);
+        for value in [SECRET_KEY, "pw"] {
+            assert!(!text.contains(&encoded(value)), "{value} leaked: {planned}");
+        }
+        assert!(!text.contains(SECRET_KEY), "{planned}");
+        let after = &planned["objects"][0]["after"];
+        assert_eq!(after["metadata"]["labels"], json!({}), "{planned}");
+        assert_eq!(
+            after["data"],
+            json!({"ACCESS_KEY_ID": "(hidden)", "ACCESS_SECRET_KEY": "(hidden)",
+                   "RESTIC_PASSWORD": "(hidden)"}),
+            "{planned}"
+        );
+        assert!(after.get("stringData").is_none(), "{planned}");
+        let data_changes: Vec<&str> = planned["objects"][0]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["path"].as_str())
+            .filter(|p| p.starts_with("data."))
+            .collect();
+        assert_eq!(data_changes, ["data.ACCESS_KEY_ID"], "{planned}");
+    }
+
+    #[tokio::test]
+    async fn typing_into_a_secret_that_cannot_be_read_is_refused_with_the_read_named() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        copied_twice(&app).await;
+        cluster.update(|s| {
+            s.forbidden_in_namespaces.insert("secrets".to_owned());
+        });
+        let typed = json!({"changes": [{"op": "data", "kind": "Secret",
+            "name": "db-backups-s3", "changes": [
+                {"op": "set", "key": "ACCESS_KEY_ID", "value": "mine"}]}]});
+        let (status, problem) =
+            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&typed)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(problem["denied"]["verb"], "list", "{problem}");
+        assert_eq!(problem["denied"]["resource"], "secrets", "{problem}");
+        assert_eq!(problem["denied"]["namespace"], "shop", "{problem}");
+    }
+
+    fn last_merge_patch(cluster: &MemoryCluster) -> Value {
+        let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
+        let Some(WriteBody::MergePatch(patch)) = writes.last().map(|w| &w.body) else {
+            panic!("no merge patch of the Secret: {writes:?}");
+        };
+        patch.clone()
+    }
+
+    fn last_patch(cluster: &MemoryCluster) -> Vec<Value> {
+        let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
+        let Some(WriteBody::JsonPatch(Value::Array(operations))) = writes.last().map(|w| &w.body)
+        else {
+            panic!("no patch of the Secret: {writes:?}");
+        };
+        operations.clone()
+    }
+
+    /// A copy is the only change of its Secret in a plan, in either order: a key typed beside
+    /// it, the same key or another, and a second copy are refused.
+    #[tokio::test]
+    async fn a_copy_beside_another_change_of_its_secret_is_refused() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        register(&app).await;
+        applied(&app, "/api/v1/projects/shop", &copy("db-backups-s3")).await;
+        let typed = |key: &str| {
+            json!({"op": "data", "kind": "Secret", "name": "db-backups-s3",
+                "changes": [{"op": "set", "key": key, "value": "mine"}]})
+        };
+        let copied = copy("db-backups-s3")["changes"][0].clone();
+        let mut other = copied.clone();
+        other["accessKeyId"] = json!("OTHER_KEY_ID");
+        other["secretAccessKey"] = json!("OTHER_SECRET_KEY");
+        for changes in [
+            json!([copied.clone(), typed("ACCESS_KEY_ID")]),
+            json!([typed("ACCESS_KEY_ID"), copied.clone()]),
+            json!([copied.clone(), typed("REGION")]),
+            json!([typed("REGION"), copied.clone()]),
+            json!([copied, other]),
+        ] {
+            let (status, problem) = send(
+                &app,
+                "POST",
+                "/api/v1/projects/shop/plan",
+                Some(&json!({"changes": changes})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+            assert!(
+                problem["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("the only change of Secret db-backups-s3"),
+                "{problem}"
+            );
+        }
     }
 
     #[tokio::test]

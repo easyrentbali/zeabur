@@ -3,10 +3,16 @@
 // created with a token request, which Zeabur Builder answers; the folder goes up after that
 // (upload.ts).
 import type { Schemas } from "@/api/client"
+import type { Build } from "@/model/builds"
 import {
+  buildPaths,
+  derivedMethod,
+  dockerfileAt,
+  methodOf,
   builtProblems,
-  cleanPath,
+  builtServiceChange,
   DEFAULT_BUILT_PORT,
+  type BuildMethod,
   type BuiltService,
 } from "@/model/git-service"
 
@@ -25,7 +31,6 @@ export const newUploadService = (): UploadService => ({
   publicUrl: true,
   host: "",
   variables: [],
-  size: "small",
   security: "restricted",
 })
 
@@ -43,24 +48,46 @@ export function uploadProblems(
 }
 
 /** The change that makes the service; the server builds the Build and the objects that run it. */
-export function createUploadService(form: UploadService, request: string): Change {
-  const port = form.port.trim()
-  const directory = cleanPath(form.directory)
-  const dockerfile = form.method === "dockerfile" ? cleanPath(form.dockerfile) : ""
-  return {
-    op: "createUploadService",
-    name: form.name,
+export const createUploadService = (form: UploadService, request: string): Change => ({
+  op: "createBuiltService",
+  ...builtServiceChange(form, { source: { type: "upload", request }, ...buildPaths(form) }),
+})
+
+/** The method a folder builds with until the person picks one: the Build's, else Dockerfile when
+ * the folder has one where the Build looks. */
+export function folderMethod(
+  build: Build | undefined,
+  hasDockerfile: (path: string) => boolean,
+): BuildMethod {
+  if (build) return methodOf(build)
+  return derivedMethod(false, "railpack", hasDockerfile(dockerfileAt("", "")))
+}
+
+/** The change that builds `container` of `workload` from a folder uploaded after the apply, with
+ * `method`: its Build reads the folder instead, with the same paths, or a new Build builds it. */
+export function uploadSourceChange(
+  build: Build | undefined,
+  {
+    workload,
+    container,
     request,
-    method: form.method,
-    ...(directory ? { directory } : {}),
-    ...(dockerfile ? { dockerfile } : {}),
-    ...(port ? { port: Number(port) } : {}),
-    ...(port && form.publicUrl ? { host: form.host.trim() } : {}),
-    variables: form.variables.flatMap((v) =>
-      "value" in v ? [{ name: v.name, value: v.value }] : [],
-    ),
-    buildVariables: form.buildVariables,
-    size: form.size,
-    security: form.security,
+    method,
+  }: {
+    workload: Schemas.WorkloadRef
+    container?: string
+    request: string
+    method: BuildMethod
+  },
+): Change {
+  const directory = build?.contextDir ?? ""
+  const dockerfile = build?.dockerfile ?? ""
+  return {
+    op: "setBuild",
+    workload,
+    ...(container ? { container } : {}),
+    build: {
+      source: { type: "upload", request },
+      ...buildPaths({ method, directory, dockerfile }),
+    },
   }
 }

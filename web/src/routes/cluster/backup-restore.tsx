@@ -14,7 +14,9 @@ import {
   projectsQuery,
   revealSecret,
 } from "@/api/queries"
+import { rules } from "@/api/rules"
 import { Ago } from "@/components/bits"
+import { ObjectName } from "@/components/backups"
 import { useTargets } from "@/components/connect"
 import { FormField, NameField } from "@/components/form-field"
 import { GateTip, useGate } from "@/components/gate"
@@ -22,7 +24,6 @@ import { usePlanner } from "@/components/plan/planner"
 import { Problem } from "@/components/problem"
 import { StatusPill } from "@/components/status"
 import { type Translate, useT } from "@/i18n"
-import { useQuantityFormat } from "@/lib/quantity"
 import { outcomeHealth } from "@/model/cluster-backups"
 import { restoredName } from "@/model/database-restore"
 import {
@@ -32,17 +33,18 @@ import {
   restoreProblem,
   rewriteChanges,
 } from "@/model/restore-copy"
-import type { Gate } from "@/model/rights"
+import type { Gate } from "@/components/gate"
 import { FormButtons, Section } from "@/routes/cluster/section"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Select } from "@zeabur-oss/design-system/components/select"
+import { reasonOf } from "@/lib/status"
 
 type Request = Schemas.BackupsPlanRequest
 type OnPlan = (request: Request, title: string, action?: string) => void
 type Copy = Schemas.RestoreCopy
 
-const NAMESPACE_MAX = 63
+const NAMESPACE_MAX = rules["BackupsPlanRequest.restore.into"].maxLength
 
 /** The projects a backup can restore, with the deleted ones it holds marked as such. */
 function useChoices(backup: Schemas.VeleroBackup) {
@@ -170,27 +172,6 @@ function IntoField({
   )
 }
 
-function Room({ room }: { room: Schemas.RestoreRoom }) {
-  const t = useT()
-  const { memory, cpuRequest } = useQuantityFormat()
-  const need = t("clusterBackups.copy.amount", cpuRequest(room.needCpu), memory(room.needMemory))
-  const free = t("clusterBackups.copy.amount", cpuRequest(room.freeCpu), memory(room.freeMemory))
-  if (room.fit === "short")
-    return (
-      <Alert variant="warn" role="note">
-        <WarningIcon aria-hidden="true" />
-        <AlertDescription>{t("clusterBackups.copy.short", need, free)}</AlertDescription>
-      </Alert>
-    )
-  return (
-    <p className="type-meta text-muted-foreground">
-      {room.fit === "fits"
-        ? t("clusterBackups.copy.fits", need, free)
-        : t("clusterBackups.copy.roomUnknown", need)}
-    </p>
-  )
-}
-
 /** Names in a bounded, wrapping list. */
 function Names({ names }: { names: string[] }) {
   return (
@@ -251,12 +232,11 @@ export function CopyFacts({ copy }: { copy: Copy }) {
           <Listed text={t("clusterBackups.copy.secrets", copy.source)} names={inventory.secrets} />
         </>
       )}
-      {copy.unread ? (
+      {copy.error ? (
         <p className="type-meta text-muted-foreground">
-          {t("clusterBackups.copy.unread", copy.unread)}
+          {t("clusterBackups.copy.unread", reasonOf(copy.error))}
         </p>
       ) : null}
-      {copy.room ? <Room room={copy.room} /> : null}
       {copy.sameName ? null : (
         <p className="type-meta text-muted-foreground">
           {t("clusterBackups.copy.webhooks", copy.source)}
@@ -479,27 +459,35 @@ export function RestoreList({
           <li key={r.name} className="flex flex-col gap-0.5 border-t border-rule py-2.5">
             <div className="flex min-w-0 items-center gap-2.5">
               <span className="min-w-0 flex-1 truncate type-mono" translate="no">
-                {r.name}
+                <ObjectName link={r.object}>{r.name}</ObjectName>
               </span>
               <StatusPill health={outcomeHealth[r.outcome]} size="sm">
                 {t(`backups.${r.outcome}`)}
               </StatusPill>
-              {r.started ? (
+              {r.startedAt ? (
                 <Ago
-                  iso={r.started}
+                  iso={r.startedAt}
                   className="shrink-0 text-right type-meta text-muted-foreground sm:w-24"
                 />
               ) : (
                 <span className="shrink-0 sm:w-24" />
               )}
             </div>
+            {r.error ? (
+              <p className="type-meta text-fail-strong" translate="no">
+                {reasonOf(r.error)}
+              </p>
+            ) : null}
             <span className="type-meta text-muted-foreground">
-              {[
-                t("clusterBackups.restoredFrom", r.backup),
-                restoredWhat(t, r),
-                r.errors > 0 ? t("clusterBackups.errors", r.errors) : "",
-                r.warnings > 0 ? t("clusterBackups.warnings", r.warnings) : "",
-              ]
+              {(r.error
+                ? []
+                : [
+                    t("clusterBackups.restoredFrom", r.backup),
+                    restoredWhat(t, r),
+                    r.errors > 0 ? t("clusterBackups.errors", r.errors) : "",
+                    r.warnings > 0 ? t("clusterBackups.warnings", r.warnings) : "",
+                  ]
+              )
                 .filter(Boolean)
                 .join(t("common.sep"))}
             </span>

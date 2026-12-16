@@ -1,15 +1,14 @@
 ---
 name: zeabur-cluster-tests
 description: Run Zeabur's Kubernetes integration and end-to-end tests on a disposable k3s cluster. Use when changing zeabur-kube, anything that reads or writes cluster objects, the server, its manifests or the container image.
+metadata:
+  internal: true
 ---
 
 # Cluster tests
 
-Follow `zeabur-oss-cluster-tests` (install: `npx skills add zeabur-oss/skills --skill
-zeabur-oss-cluster-tests`; `skills-lock.json` pins it): a disposable cluster on a Linux machine
-or VM, a snapshot restored after every run, assertions through a person, and the common failures.
-Sync with `rsync -a --delete --exclude target --exclude node_modules --exclude web/dist ./
-host:zeabur/`.
+Run cluster tests on a disposable Linux machine or VM, never on the cluster you use. Sync with `rsync -a --delete --exclude target --exclude
+node_modules --exclude web/dist ./ host:zeabur/`.
 
 ## Cluster
 ```sh
@@ -20,12 +19,12 @@ nix run .#dev-cluster -- down
 `scripts/dev-cluster.sh` (`cargo xtask dev-cluster`, `xtask/src/dev_cluster.rs`) is the one
 cluster setup: the `cluster` and `e2e` jobs,
 `e2e.sh` and `release-smoke.sh` all use it. It installs Zeabur Identity (the signed
-release `ZEABUR_IDENTITY_PINNED` names, or built from `--identity-src`) and Zeabur
-from `zeabur-installer manifests` (the installer's own HelmChart and values; a `HelmChartConfig`
-adds Zeabur Proxy), and imports busybox for the exec test. `--profile full` adds cert-manager,
+release of the chart's `identity` dependency, or built from `--identity-src`) and Zeabur
+from its chart with `helm upgrade --install` (values in `xtask/src/dev_cluster/zeabur.rs`;
+`proxy.enabled` when Zeabur Proxy's image is built), and imports busybox for the exec test. `--profile full` adds cert-manager,
 CloudNativePG with Barman Cloud, Percona MongoDB, Keel and zot (each with the Helm commands Zeabur
-Catalog gives), the test S3, and Zeabur Builder's chart from `ZEABUR_BUILDER_PINNED`, pushing
-anonymously to zot. The node pulls `zot.zot.svc:5000` as zeabur-installer sets it up: a mirror to
+Catalog gives), the test S3, and Zeabur Builder's chart from `xtask/pins/zeabur-builder`, pushing
+anonymously to zot. The node pulls `zot.zot.svc:5000` through a mirror to
 zot's fixed ClusterIP 10.43.0.50, checked against zot's CA.
 `--profile bare` is the cluster alone: run `binary(kubernetes)` and `e2e-ui.sh` there (the
 `cluster` job does), since Zeabur's ValidatingAdmissionPolicy `zeabur-project-namespace` stops

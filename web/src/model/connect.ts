@@ -60,7 +60,7 @@ const prefixOf = (database: Pick<Database, "name">) =>
 const envOf = (target: Target): Env[] => target.containers[0]?.env ?? []
 
 /** The Secret holding the app user's password, which every connection reads. */
-const secretOf = (database: Connectable) => database.app?.secret
+const secretOf = (database: Connectable) => database.app?.secretName
 
 /** Whether a service already reads this database. */
 export const connected = (target: Target, database: Connectable) =>
@@ -181,7 +181,7 @@ export function variablesFor(
   const secret = (variable: string, key: string): EnvEdit => ({
     op: "set",
     name: variable,
-    valueFrom: { secretName: app.secret, key },
+    valueFrom: { secretName: app.secretName, key },
   })
   if (database.engine === "postgresql")
     return [
@@ -221,13 +221,8 @@ export function connectChanges(
 }
 
 /** Workloads whose variables can be set; the database's own and other tools' are left out. */
-export function candidates(services: Service[], rights: Schemas.WorkloadPatch[]): Service[] {
-  return services.filter((s) => {
-    if (s.dataStore || s.provenance.tool) return false
-    const right = rights.find((r) => r.kind === s.kind)
-    return !!right && (right.all !== "denied" || right.names.includes(s.name))
-  })
-}
+export const candidates = (services: Service[]): Service[] =>
+  services.filter((s) => !s.dataStore && !s.provenance.tool)
 
 const references = (env: Env) =>
   env.source.kind === "Literal"
@@ -239,7 +234,7 @@ const references = (env: Env) =>
 const bySecret = (env: Env, databases: Database[]) =>
   env.source.kind === "Secret"
     ? databases.find(
-        (d) => d.app?.secret === env.source.name || d.connection.secret === env.source.name,
+        (d) => d.app?.secretName === env.source.name || d.connection.secretName === env.source.name,
       )
     : undefined
 
@@ -309,10 +304,15 @@ export function pendingDatabase(form: NewDatabase, project: string): Connectable
         connection: {
           host: at(`${name}-rw`),
           port: 5432,
-          secret: `${name}-app`,
+          secretName: `${name}-app`,
           passwordKey: "password",
         },
-        app: { username: "app", database: "app", secret: `${name}-app`, passwordKey: "password" },
+        app: {
+          username: "app",
+          database: "app",
+          secretName: `${name}-app`,
+          passwordKey: "password",
+        },
       }
     case "mongodb":
       return {
@@ -321,19 +321,19 @@ export function pendingDatabase(form: NewDatabase, project: string): Connectable
         connection: {
           host: at(`${name}-rs0`),
           port: 27017,
-          secret: `${name}-secrets`,
+          secretName: `${name}-secrets`,
           passwordKey: "MONGODB_DATABASE_ADMIN_PASSWORD",
           options: "replicaSet=rs0",
         },
         app: {
           username: "app",
           database: "app",
-          secret: `${name}-custom-user-secret`,
+          secretName: `${name}-custom-user-secret`,
           passwordKey: "app",
         },
       }
     case "mysql": {
-      const user = { secret: `${name}-app`, passwordKey: "password" }
+      const user = { secretName: `${name}-app`, passwordKey: "password" }
       return {
         engine,
         name,
@@ -348,7 +348,7 @@ export function pendingDatabase(form: NewDatabase, project: string): Connectable
       }
     }
     case "mariadb": {
-      const user = { secret: `${name}-app`, passwordKey: "password" }
+      const user = { secretName: `${name}-app`, passwordKey: "password" }
       return {
         engine,
         name,
@@ -363,7 +363,7 @@ export function pendingDatabase(form: NewDatabase, project: string): Connectable
       }
     }
     case "dragonfly": {
-      const user = { secret: `${name}-auth`, passwordKey: "password" }
+      const user = { secretName: `${name}-auth`, passwordKey: "password" }
       return {
         engine,
         name,

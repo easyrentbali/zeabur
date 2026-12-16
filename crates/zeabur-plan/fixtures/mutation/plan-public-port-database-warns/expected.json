@@ -14,6 +14,7 @@
           },
           "spec": {
             "type": "LoadBalancer",
+            "allocateLoadBalancerNodePorts": true,
             "selector": {"app": "db"},
             "ports": [{"name": "postgres", "port": 5432, "targetPort": "postgres", "protocol": "TCP"}]
           }
@@ -23,6 +24,6 @@
   ],
   "impact": [{"kind": "StatefulSet", "name": "db"}],
   "warnings": [
-    {"code": "publicPort", "workload": {"kind": "StatefulSet", "name": "db"}, "port": 5432, "dataStore": "postgres"}
+    {"type": "publicPort", "workload": {"kind": "StatefulSet", "name": "db"}, "port": 5432, "dataStore": "postgres", "health": "fail"}
   ]
 }

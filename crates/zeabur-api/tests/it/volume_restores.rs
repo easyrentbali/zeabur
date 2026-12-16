@@ -1,12 +1,15 @@
 //! Restoring a volume from its K8up backups: only the snapshots of the claim are offered, a
-//! restore carries the backup's backend and Pod security.
+//! restore carries the backup's backend and Pod security, into a new claim like the claim or into
+//! the claim itself, and is owned by the claim.
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use zeabur_kube::memory::{MemoryCluster, State};
-    use zeabur_kube::{DynamicObject, ServedResource};
+    use zeabur_kube::{DynamicObject, NamespaceObjects, ServedResource};
 
     use crate::common::{app, send};
 
@@ -49,7 +52,7 @@ mod tests {
                          "labels": {"zeabur.com/backup-volume": "data"},
                          "creationTimestamp": "2026-10-25T04:00:00Z"},
             "spec": {"snapshot": "aaaaaaaa1111", "restoreMethod": method},
-            "status": {"conditions": [{"type": "Completed", "status": "True", "reason": reason,
+            "status": {"conditions": [{"type": "Completed", "status": "True", "reason": reason, "message": "done",
                                        "lastTransitionTime": "2026-10-25T04:01:00Z"}]}
         }))
     }
@@ -67,6 +70,26 @@ mod tests {
         let cluster = MemoryCluster::new(State {
             served,
             dynamic,
+            objects: BTreeMap::from([(
+                "shop".to_owned(),
+                NamespaceObjects {
+                    namespace: "shop".to_owned(),
+                    deployments: vec![serde_json::from_value(json!({
+                        "metadata": {"name": "web", "namespace": "shop"},
+                        "spec": {"replicas": 3, "selector": {"matchLabels": {"app": "web"}},
+                                 "template": {"metadata": {"labels": {"app": "web"}},
+                                              "spec": {"containers": [{"name": "app", "image": "web"}]}}}
+                    }))
+                    .unwrap()],
+                    persistent_volume_claims: vec![serde_json::from_value(json!({
+                        "metadata": {"name": "data", "namespace": "shop", "uid": "uid-data"},
+                        "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": "fast",
+                                 "resources": {"requests": {"storage": "5Gi"}}}
+                    }))
+                    .unwrap()],
+                    ..NamespaceObjects::default()
+                },
+            )]),
             ..State::default()
         });
         cluster.update(|s| {
@@ -139,20 +162,160 @@ mod tests {
             .collect();
         assert_eq!(ids, ["bbbbbbbb2222", "aaaaaaaa1111"]);
         assert_eq!(body["schedule"], "data-backup");
-        assert_eq!(
-            body["template"]["spec"]["backend"]["s3"]["bucket"],
-            "backups/shop/data"
-        );
-        assert_eq!(
-            body["template"]["spec"]["podSecurityContext"]["runAsUser"],
-            1000
-        );
-        assert_eq!(
-            body["template"]["metadata"]["labels"]["zeabur.com/backup-volume"],
-            "data"
-        );
         assert_eq!(body["restores"][0]["into"], "data-restored");
         assert_eq!(body["restores"][0]["outcome"], "failed");
         assert!(!body.to_string().contains(SECRET_KEY));
+    }
+
+    #[tokio::test]
+    async fn an_object_that_does_not_read_is_named_and_the_others_are_still_offered() {
+        let endpoint = "http://seaweedfs:8333";
+        let repository = format!("s3:{endpoint}/backups/shop/data");
+        let mut odd = snapshot(
+            "bbbbbbbb2222",
+            "2026-10-25T03:00:00Z",
+            &repository,
+            "/data/data",
+        );
+        odd.data["spec"]["date"] = json!("yesterday");
+        let cluster = k8up(vec![
+            schedule(endpoint),
+            snapshot(
+                "aaaaaaaa1111",
+                "2026-10-24T03:00:00Z",
+                &repository,
+                "/data/data",
+            ),
+            odd,
+        ]);
+        let app = app(&cluster);
+        let (status, body) = send(
+            &app,
+            "GET",
+            "/api/v1/projects/shop/volumes/data/restores",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["snapshots"][0]["id"], "aaaaaaaa1111");
+        assert_eq!(body["snapshots"].as_array().unwrap().len(), 1);
+        let odd = &body["errors"][0];
+        assert_eq!(odd["reason"], "Invalid");
+        assert_eq!(odd["details"]["kind"], "Snapshot");
+        assert_eq!(odd["details"]["name"], "bbbbbbbb");
+        assert_eq!(odd["details"]["causes"][0]["reason"], "FieldValueInvalid");
+        assert_eq!(body["schedule"], "data-backup");
+    }
+
+    fn with_snapshot() -> MemoryCluster {
+        let endpoint = "http://seaweedfs:8333";
+        k8up(vec![
+            schedule(endpoint),
+            snapshot(
+                "aaaaaaaa1111",
+                "2026-10-24T03:00:00Z",
+                &format!("s3:{endpoint}/backups/shop/data"),
+                "/data/data",
+            ),
+        ])
+    }
+
+    async fn draft(cluster: &MemoryCluster, form: &Value) -> (StatusCode, Value) {
+        send(
+            &app(cluster),
+            "POST",
+            "/api/v1/projects/shop/volumes/data/restores/plan",
+            Some(form),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_restore_into_a_new_claim_copies_the_claim_and_runs_like_its_backups() {
+        let cluster = with_snapshot();
+        let (status, body) = draft(
+            &cluster,
+            &json!({"snapshot": "aaaaaaaa1111", "into": {"type": "newClaim", "name": "data-copy"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let claim = &body["changes"][0]["object"];
+        assert_eq!(body["changes"][0]["op"], "create");
+        assert_eq!(claim["kind"], "PersistentVolumeClaim");
+        assert_eq!(claim["metadata"]["name"], "data-copy");
+        assert_eq!(
+            claim["metadata"]["annotations"],
+            json!({"zeabur.com/restored-from": "data", "zeabur.com/restored-snapshot": "aaaaaaaa1111"})
+        );
+        assert_eq!(
+            claim["spec"],
+            json!({"accessModes": ["ReadWriteOnce"], "storageClassName": "fast",
+                   "resources": {"requests": {"storage": "5Gi"}}})
+        );
+        let restore = &body["changes"][1]["object"];
+        assert_eq!(restore["kind"], "Restore");
+        assert!(
+            restore["metadata"]["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("data-restore-")
+        );
+        assert_eq!(
+            restore["metadata"]["labels"]["zeabur.com/backup-volume"],
+            "data"
+        );
+        assert_eq!(restore["spec"]["snapshot"], "aaaaaaaa1111");
+        assert_eq!(
+            restore["spec"]["restoreMethod"],
+            json!({"folder": {"claimName": "data-copy"}})
+        );
+        assert_eq!(
+            restore["spec"]["backend"]["s3"]["bucket"],
+            "backups/shop/data"
+        );
+        assert_eq!(restore["spec"]["podSecurityContext"]["runAsUser"], 1000);
+        assert_eq!(restore["spec"].get("delete"), None);
+    }
+
+    #[tokio::test]
+    async fn a_restore_into_the_claim_stops_the_workload_and_notes_its_replicas() {
+        let cluster = with_snapshot();
+        let (status, body) = draft(
+            &cluster,
+            &json!({"snapshot": "aaaaaaaa1111",
+                    "into": {"type": "claim", "workload": {"kind": "Deployment", "name": "web"}}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["changes"][0],
+            json!({"op": "scale", "workload": {"kind": "Deployment", "name": "web"}, "replicas": 0})
+        );
+        let restore = &body["changes"][1]["object"];
+        assert_eq!(
+            restore["metadata"]["annotations"]["zeabur.com/replicas"],
+            "3"
+        );
+        assert_eq!(
+            restore["spec"]["restoreMethod"],
+            json!({"folder": {"claimName": "data"}})
+        );
+        assert_eq!(restore["spec"]["delete"], true);
+        assert_eq!(
+            restore["metadata"]["ownerReferences"],
+            json!([{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "name": "data",
+                    "uid": "uid-data", "controller": true}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_of_another_claim_is_not_restored() {
+        let cluster = with_snapshot();
+        let (status, body) = draft(
+            &cluster,
+            &json!({"snapshot": "cccccccc3333", "into": {"type": "newClaim", "name": "data-copy"}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 }

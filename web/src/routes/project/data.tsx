@@ -7,7 +7,7 @@ import { eventsQuery, projectQuery, projectsQuery, whoamiQuery } from "@/api/que
 import { LoadingRows } from "@/components/page"
 import { Problem } from "@/components/problem"
 import { useT } from "@/i18n"
-import { foldDatabases } from "@/model/database-parts"
+import { withoutDatabases } from "@/model/database-parts"
 import { lacksProjectRole } from "@/model/members"
 import { projectTitle } from "@/model/project"
 import type { Event, Project } from "@/model/service"
@@ -32,11 +32,11 @@ export function ProjectData({
   children,
 }: {
   project: string
-  children: (data: Project, unreadable: Schemas.UnreadableView[]) => ReactNode
+  children: (data: Project, unreadable: Schemas.Status[]) => ReactNode
 }) {
   const t = useT()
   const view = useQuery(projectQuery(project))
-  const folded = useMemo(() => view.data && foldDatabases(view.data), [view.data])
+  const folded = useMemo(() => view.data && withoutDatabases(view.data), [view.data])
   if (view.isPending)
     return (
       <PageColumn className="my-6">
@@ -51,7 +51,7 @@ export function ProjectData({
       </PageColumn>
     )
   // A database's own workloads show as the database (model/database-parts).
-  return children(folded, view.data.unreadable)
+  return children(folded, view.data.errors)
 }
 
 function Unread({ project, error }: { project: string; error: unknown }) {
@@ -86,8 +86,10 @@ export const refusedPlaces = {
   events: ["events.events.k8s.io"],
   /** Domains: the objects that route to a service. */
   routes: ["ingresses.networking.k8s.io", "httproutes.gateway.networking.k8s.io"],
-  /** Kubernetes Services: a service's private names. */
+  /** Kubernetes Services. */
   endpoints: ["services"],
+  /** The nodes a node port opens on; without them a node port has no node address. */
+  nodes: ["nodes"],
   policies: ["networkpolicies.networking.k8s.io"],
   /** Where variables come from. */
   config: ["secrets", "configmaps"],
@@ -100,6 +102,7 @@ export const inServiceTabs: readonly string[] = [
   ...refusedPlaces.config,
   ...refusedPlaces.routes,
   ...refusedPlaces.endpoints,
+  ...refusedPlaces.nodes,
   ...refusedPlaces.policies,
   ...refusedPlaces.claims,
   ...refusedPlaces.events,

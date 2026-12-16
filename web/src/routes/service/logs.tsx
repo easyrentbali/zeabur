@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import { useVirtualizer } from "@tanstack/react-virtual"
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import ArrowClockwiseIcon from "~icons/ph/arrow-clockwise"
@@ -16,7 +16,7 @@ import TerminalWindowIcon from "~icons/ph/terminal-window"
 import TextAlignLeftIcon from "~icons/ph/text-align-left"
 
 import { toProblem, type Schemas } from "@/api/client"
-import { followUrl, logHistoryQuery, logsQuery, projectQuery, type LogOptions } from "@/api/queries"
+import { followUrl, logHistoryQuery, logsQuery, type LogOptions } from "@/api/queries"
 import { Ago, Histogram } from "@/components/bits"
 import { Problem } from "@/components/problem"
 import { Refused } from "@/components/refused"
@@ -46,6 +46,7 @@ import {
 } from "@zeabur-oss/design-system/components/empty"
 import { Illustration } from "@zeabur-oss/design-system/components/illustration"
 import { Select } from "@zeabur-oss/design-system/components/select"
+import { resourceOf } from "@/lib/status"
 
 type Severity = "error" | "warn" | "info" | "debug"
 
@@ -53,16 +54,15 @@ interface Line {
   raw: string
   text: string
   time?: number
-  stamp?: string
   source?: string
   severity: Severity
 }
 
 // oxlint-disable-next-line no-control-regex -- stripping escape sequences for matching
 const ansi = /\u001b\[[0-?]*[ -/]*[@-~]/g
-const stampRe = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s/
+const stampRe = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s/
 
-function parseLine(raw: string, source?: string): Line {
+export function parseLine(raw: string, source?: string): Line {
   const match = raw.match(stampRe)
   const body = match ? raw.slice(match[0].length) : raw
   const plain = body.replace(ansi, "")
@@ -77,7 +77,6 @@ function parseLine(raw: string, source?: string): Line {
     raw: body,
     text: plain,
     time: match?.[1] ? Date.parse(match[1]) : undefined,
-    stamp: match?.[1],
     source,
     severity,
   }
@@ -314,7 +313,6 @@ export function LogsTab({
         <Followed
           key={followUrl(project, pod.name, options)}
           url={followUrl(project, pod.name, options)}
-          project={project}
           pod={pod.name}
           {...viewProps}
         />
@@ -352,10 +350,12 @@ function Snapshot({
   if (logs.isPending) return <Skeleton variant="card" className="min-h-80 w-full flex-1" />
   if (logs.isError) {
     const problem = toProblem(logs.error)
-    if (problem.status === 404) return <Gone project={project} pod={pod} />
-    if (!problem.unavailableLog) return <Problem problem={problem} />
-    // The kubelet had no log: a container state, not an error.
+    // The kubelet had no log: a container state, not an error. Its 404 is not a pod that went away.
     const reason = problem.unavailableLog
+    if (!reason) {
+      if (problem.status === 404) return <Gone pod={pod} />
+      return <Problem problem={problem} />
+    }
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed p-8 text-center text-sm">
         <p className="font-medium">{t(`logs.unavailable.${reason}`)}</p>
@@ -398,6 +398,26 @@ function Snapshot({
   )
 }
 
+function HistoryRefused({ history }: { history: Schemas.LogHistory }) {
+  const t = useT()
+  return (
+    <div data-log-history="unreadable">
+      <Refused
+        refusal="unreadable"
+        what={t("logs.whatHistory")}
+        missing={history.errors.map((e) => `get ${resourceOf(e)}`)}
+      >
+        <p className="type-meta text-muted-foreground">{t(HISTORY_HINTS[history.source.via])}</p>
+      </Refused>
+    </div>
+  )
+}
+
+const HISTORY_HINTS = {
+  "zeabur-proxy": "logs.historyRoles",
+  "service-proxy": "logs.historyProxyHint",
+} as const
+
 function History({
   project,
   service,
@@ -437,17 +457,7 @@ function History({
         </Empty>
       )
     case "unreadable":
-      return (
-        <div data-log-history="unreadable">
-          <Refused
-            refusal="unreadable"
-            what={t("logs.whatHistory")}
-            missing={["get logs.proxy.zeabur.com"]}
-          >
-            <p className="type-meta text-muted-foreground">{t("logs.historyRoles")}</p>
-          </Refused>
-        </div>
-      )
+      return <HistoryRefused history={data} />
     case "unavailable":
       return (
         <Empty variant="outline" data-log-history="unavailable">
@@ -470,7 +480,7 @@ function History({
   const prefix = `${service.name}-`
   return (
     <LogView
-      lines={data.lines.map((line) => `${line.time} ${line.message}`)}
+      lines={data.lines.map((line) => `${line.writtenAt} ${line.message}`)}
       sources={data.lines.map((line) =>
         line.pod.startsWith(prefix) ? line.pod.slice(prefix.length) : line.pod,
       )}
@@ -485,13 +495,9 @@ function History({
   )
 }
 
-/** The replica went away between the list and its log; the list is read again, which picks another. */
-function Gone({ project, pod }: { project: string; pod: string }) {
+/** The replica went away between the list and its log; the list's next poll picks another. */
+function Gone({ pod }: { pod: string }) {
   const t = useT()
-  const client = useQueryClient()
-  useEffect(() => {
-    void client.invalidateQueries({ queryKey: projectQuery(project).queryKey })
-  }, [client, project, pod])
   return (
     <p
       role="status"
@@ -502,21 +508,20 @@ function Gone({ project, pod }: { project: string; pod: string }) {
   )
 }
 
-function Followed(props: { url: string; project: string; pod: string } & ViewProps) {
+function Followed(props: { url: string; pod: string } & ViewProps) {
   const [attempt, setAttempt] = useState(0)
   return <Stream key={attempt} {...props} onResume={() => setAttempt((n) => n + 1)} />
 }
 
 function Stream({
   url,
-  project,
   pod,
   onResume,
   ...props
-}: { url: string; project: string; pod: string; onResume: () => void } & ViewProps) {
+}: { url: string; pod: string; onResume: () => void } & ViewProps) {
   const t = useT()
   const stream = useLogStream(url)
-  if (stream.problem?.status === 404) return <Gone project={project} pod={pod} />
+  if (stream.problem?.status === 404 && !stream.problem.unavailableLog) return <Gone pod={pod} />
   return (
     <>
       {stream.problem ? <Problem problem={stream.problem} /> : null}
@@ -569,7 +574,7 @@ function LogView({
 }: { lines: string[]; sources?: string[]; status: ReactNode } & ViewProps) {
   "use no memo" // TanStack Virtual's instance is mutable; the React Compiler must not memoise it.
   const t = useT()
-  const { locale } = useI18n()
+  const { locale, timeZone } = useI18n()
   const scroller = useRef<HTMLDivElement>(null)
   const [stick, setStick] = useState(true)
   const lines = rawLines.map((raw, i) => parseLine(raw, sources?.[i]))
@@ -604,7 +609,14 @@ function LogView({
     else bucket.normal++
   })
   const fmt = (ms: number) =>
-    new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }).format(ms)
+    new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", timeZone }).format(ms)
+  const clock = new Intl.DateTimeFormat(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+    timeZone,
+  })
 
   // oxlint-disable-next-line react/incompatible-library -- this component opts out of the compiler
   const virtualizer = useVirtualizer({
@@ -643,7 +655,7 @@ function LogView({
       aria-pressed={severity === value}
       onClick={() => onSeverity(value)}
       className={cn(
-        "inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-xs outline-none",
+        "inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-xs",
         severity === value
           ? "border-foreground/30 bg-muted font-medium"
           : "text-muted-foreground hover:text-foreground",
@@ -738,9 +750,9 @@ function LogView({
                     className={cn("w-0.75 shrink-0 self-stretch", severityBar(line.severity))}
                     aria-hidden="true"
                   />
-                  {timestamps && line.stamp ? (
+                  {timestamps && line.time !== undefined ? (
                     <span className="shrink-0 text-muted-foreground select-none">
-                      {line.stamp.slice(11, 19)}
+                      {clock.format(line.time)}
                     </span>
                   ) : null}
                   {line.source ? (

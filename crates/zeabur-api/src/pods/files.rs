@@ -32,24 +32,24 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, RawQuery};
+use axum::extract::RawQuery;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
 use futures_util::StreamExt as _;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
 use zeabur_core::message::Message;
-use zeabur_core::problem::{Denied, Kind, MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::{Denied, Kind, Problem};
 use zeabur_kube::Cluster;
 use zeabur_kube::files::{self, EntryKind, Failure, FileError, FilePath, Target};
+use zeabur_kube::k8s_openapi::api::core::v1::{Pod, Volume};
 use zeabur_plan::terminal::{self, ContainerState};
 
-use crate::error::{ApiError, read_problem};
+use crate::error::{ApiError, Problems, read_problem};
+use crate::extract::{Json, Path};
 use crate::handlers::Person;
-use crate::pods::exec::pick_container;
+use crate::pods::exec::{not_running, pick_container};
 use crate::projects::writes::terminal::read_pod;
 
 /// The most entries a listing returns; a larger folder says how many it has.
@@ -106,8 +106,13 @@ pub struct FileMount {
     pub object: Option<String>,
     /// Writes are refused.
     pub read_only: bool,
-    /// Only part of the volume is mounted (`subPath`).
-    pub part: bool,
+    /// The part of the volume mounted, from the mount's `subPath` or `subPathExpr`: a ConfigMap's
+    /// or Secret's key, or a folder of a claim. Absent when the whole volume is mounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_path: Option<String>,
+    /// What is mounted is one file, not a folder: a ConfigMap's key mounted with `subPath`, say.
+    /// The container says so; `false` while its files are not reached (`reader`).
+    pub file: bool,
     /// When its files go away; absent when they stay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost: Option<FileLost>,
@@ -124,6 +129,8 @@ pub enum FileReaderKind {
     DebugContainer,
     /// Not at all: the image has no `tar`, and no debug container mounts its volumes yet.
     None,
+    /// Not until the container runs (`reason`); its mounts still come from the pod's spec.
+    NotRunning,
 }
 
 /// How the files are reached, and what is missing when they are not.
@@ -139,6 +146,9 @@ pub struct FileReader {
     /// `pods/ephemeralcontainers`); absent when the cluster would not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_add_debug_container: Option<bool>,
+    /// For `notRunning`: why, from the container's status (`CrashLoopBackOff`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The limits of this server.
@@ -320,111 +330,82 @@ fn refuse(kind: Kind, detail: &str, key: &str, params: &[(&str, &str)]) -> ApiEr
     ApiError::from(problem)
 }
 
-fn object_name(volume: &Value, kind: &str, field: &str) -> Option<String> {
-    volume.get(kind)?.get(field)?.as_str().map(str::to_owned)
-}
-
 /// What a volume of the pod's `spec.volumes` is, and the object behind it.
-fn classify(volume: Option<&Value>) -> (FileMountKind, Option<String>, bool) {
+fn classify(volume: Option<&Volume>) -> (FileMountKind, Option<String>, bool) {
     let Some(volume) = volume else {
         return (FileMountKind::Other, None, false);
     };
-    if volume.get("persistentVolumeClaim").is_some() {
-        let read_only = volume
-            .pointer("/persistentVolumeClaim/readOnly")
-            .and_then(Value::as_bool)
-            == Some(true);
-        (
+    let named = |name: &String| Some(name.clone()).filter(|n| !n.is_empty());
+    if let Some(claim) = &volume.persistent_volume_claim {
+        return (
             FileMountKind::Claim,
-            object_name(volume, "persistentVolumeClaim", "claimName"),
-            read_only,
-        )
-    } else if volume.get("secret").is_some() {
-        (
-            FileMountKind::Secret,
-            object_name(volume, "secret", "secretName"),
-            true,
-        )
-    } else if let Some(projected) = volume.get("projected") {
-        let sources = projected
-            .get("sources")
-            .and_then(Value::as_array)
-            .map_or(&[][..], Vec::as_slice);
-        let secret = sources.iter().find_map(|s| s.pointer("/secret/name"));
+            named(&claim.claim_name),
+            claim.read_only == Some(true),
+        );
+    }
+    if let Some(secret) = &volume.secret {
+        return (FileMountKind::Secret, secret.secret_name.clone(), true);
+    }
+    if let Some(config) = &volume.config_map {
+        return (FileMountKind::ConfigMap, named(&config.name), true);
+    }
+    if let Some(projected) = &volume.projected {
+        let sources = projected.sources.as_deref().unwrap_or_default();
+        let secret = sources
+            .iter()
+            .find_map(|s| s.secret.as_ref().and_then(|s| named(&s.name)));
         let credentials = secret.is_some()
-            || sources.iter().any(|s| {
-                s.get("serviceAccountToken").is_some() || s.get("clusterTrustBundle").is_some()
-            });
-        if credentials {
-            (
-                FileMountKind::Secret,
-                secret.and_then(Value::as_str).map(str::to_owned),
-                true,
-            )
-        } else {
-            let config = sources
+            || sources
                 .iter()
-                .find_map(|s| s.pointer("/configMap/name"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            (FileMountKind::ConfigMap, config, true)
+                .any(|s| s.service_account_token.is_some() || s.cluster_trust_bundle.is_some());
+        if credentials {
+            return (FileMountKind::Secret, secret, true);
         }
-    } else if volume.get("configMap").is_some() {
-        (
-            FileMountKind::ConfigMap,
-            object_name(volume, "configMap", "name"),
-            true,
-        )
-    } else if volume
-        .pointer("/csi/driver")
-        .and_then(Value::as_str)
-        .is_some_and(|d| d == "secrets-store.csi.k8s.io")
+        let config = sources
+            .iter()
+            .find_map(|s| s.config_map.as_ref().and_then(|c| named(&c.name)));
+        return (FileMountKind::ConfigMap, config, true);
+    }
+    if volume
+        .csi
+        .as_ref()
+        .is_some_and(|c| c.driver == "secrets-store.csi.k8s.io")
     {
         (FileMountKind::Secret, None, true)
-    } else if volume.get("emptyDir").is_some() || volume.get("ephemeral").is_some() {
+    } else if volume.empty_dir.is_some() || volume.ephemeral.is_some() {
         (FileMountKind::EmptyDir, None, false)
     } else {
-        (
-            FileMountKind::Other,
-            None,
-            volume.get("downwardAPI").is_some(),
-        )
+        (FileMountKind::Other, None, volume.downward_api.is_some())
     }
 }
 
 /// The mounts of `container` in `pod`, by path, then the image at `/`.
-fn mounts_of(pod: &Value, container: &str) -> Vec<FileMount> {
-    let volumes: Vec<&Value> = pod
-        .pointer("/spec/volumes")
-        .and_then(Value::as_array)
-        .map_or_else(Vec::new, |v| v.iter().collect());
-    let spec = pod
-        .pointer("/spec/containers")
-        .and_then(Value::as_array)
-        .and_then(|c| {
-            c.iter()
-                .find(|c| c.get("name").and_then(Value::as_str) == Some(container))
-        });
-    let mut mounts: Vec<FileMount> = spec
-        .and_then(|c| c.get("volumeMounts"))
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice)
+fn mounts_of(pod: &Pod, container: &str) -> Vec<FileMount> {
+    let volumes: Vec<&Volume> = pod
+        .spec
         .iter()
+        .flat_map(|s| s.volumes.iter().flatten())
+        .collect();
+    let spec = pod
+        .spec
+        .iter()
+        .flat_map(|s| &s.containers)
+        .find(|c| c.name == container);
+    let mut mounts: Vec<FileMount> = spec
+        .iter()
+        .flat_map(|c| c.volume_mounts.iter().flatten())
         .filter_map(|m| {
-            let path = FilePath::parse(m.get("mountPath")?.as_str()?)?;
-            let name = m.get("name")?.as_str()?;
-            let volume = volumes
-                .iter()
-                .find(|v| v.get("name").and_then(Value::as_str) == Some(name))
-                .copied();
+            let path = FilePath::parse(&m.mount_path)?;
+            let volume = volumes.iter().find(|v| v.name == m.name).copied();
             let (kind, object, read_only) = classify(volume);
             Some(FileMount {
                 path: path.as_str().to_owned(),
                 kind,
-                volume: Some(name.to_owned()),
+                volume: Some(m.name.clone()),
                 object,
-                read_only: read_only || m.get("readOnly").and_then(Value::as_bool) == Some(true),
-                part: m.get("subPath").is_some() || m.get("subPathExpr").is_some(),
+                read_only: read_only || m.read_only == Some(true),
+                sub_path: m.sub_path.clone().or_else(|| m.sub_path_expr.clone()),
+                file: false,
                 lost: (kind == FileMountKind::EmptyDir).then_some(FileLost::Replaced),
             })
         })
@@ -437,10 +418,11 @@ fn mounts_of(pod: &Value, container: &str) -> Vec<FileMount> {
         volume: None,
         object: None,
         read_only: spec
-            .and_then(|c| c.pointer("/securityContext/readOnlyRootFilesystem"))
-            .and_then(Value::as_bool)
+            .and_then(|c| c.security_context.as_ref())
+            .and_then(|s| s.read_only_root_filesystem)
             == Some(true),
-        part: false,
+        sub_path: None,
+        file: false,
         lost: Some(FileLost::Restart),
     });
     mounts
@@ -669,13 +651,7 @@ fn file_problem(
                 e,
                 &format!("files in pod {pod}"),
                 // As a terminal: the upgrade is a WebSocket handshake, a GET.
-                Denied {
-                    verb: "get".to_owned(),
-                    group: String::new(),
-                    resource: "pods/exec".to_owned(),
-                    name: Some(pod.to_owned()),
-                    namespace: Some(project.to_owned()),
-                },
+                Denied::new("get", "", "pods/exec", Some(project), Some(pod)),
             );
             if refusal.0.kind == Kind::Forbidden {
                 refusal.0.fix_for_occasion(
@@ -740,7 +716,7 @@ fn file_problem(
 /// Zeabur's that mounts its volumes.
 async fn reader(
     cluster: &dyn Cluster,
-    pod: &Value,
+    pod: &Pod,
     project: &str,
     name: &str,
     container: &str,
@@ -757,6 +733,7 @@ async fn reader(
                 kind: FileReaderKind::Container,
                 via: None,
                 can_add_debug_container: None,
+                reason: None,
             });
         }
         Err(FileError::CommandNotFound(_)) => {}
@@ -772,7 +749,7 @@ async fn reader(
     }
     let shared: Vec<String> = mounts_of(pod, container)
         .into_iter()
-        .filter(|m| m.kind != FileMountKind::Image && !m.part)
+        .filter(|m| m.kind != FileMountKind::Image && m.sub_path.is_none())
         .map(|m| m.path)
         .collect();
     let via = terminal::debug_containers(pod)
@@ -789,34 +766,59 @@ async fn reader(
             kind: FileReaderKind::DebugContainer,
             via,
             can_add_debug_container: None,
+            reason: None,
         });
     }
-    let right = Denied {
-        verb: "patch".to_owned(),
-        group: String::new(),
-        resource: "pods/ephemeralcontainers".to_owned(),
-        name: Some(name.to_owned()),
-        namespace: Some(project.to_owned()),
-    };
+    let right = Denied::new(
+        "patch",
+        "",
+        "pods/ephemeralcontainers",
+        Some(project),
+        Some(name),
+    );
     Ok(FileReader {
         kind: FileReaderKind::None,
         via: None,
         can_add_debug_container: cluster.review_access(&right).await.ok(),
+        reason: None,
     })
 }
 
+/// Marks the mounts whose mount point is a file, as the container `target` sees it.
+async fn mark_files(target: Target<'_>, mounts: &mut [FileMount]) -> Result<(), FileError> {
+    let (at, paths): (Vec<usize>, Vec<FilePath>) = mounts
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.kind != FileMountKind::Image)
+        .filter_map(|(i, m)| Some((i, FilePath::parse(&m.path)?)))
+        .unzip();
+    let stats = match files::stat_all(target, &paths, true).await {
+        Err(FileError::CommandNotFound(_)) => return Ok(()),
+        stats => stats?,
+    };
+    for (i, stat) in at.into_iter().zip(stats) {
+        if let Some(mount) = mounts.get_mut(i) {
+            mount.file = stat.is_some_and(|s| s.kind == EntryKind::File);
+        }
+    }
+    Ok(())
+}
+
 /// A container's mounts and how its files are reached.
+///
+/// A container that is not running is no error: its mounts come from the pod's spec, so the
+/// ConfigMap or Secret that keeps it from starting can still be found and edited.
 ///
 /// Probes the container for `tar`. Without it, `reader` names a running debug container of
 /// Zeabur's that mounts the container's volumes, or says none does yet (`none`), and whether the
 /// person may add one with the `debugContainer` change.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/pods/{pod}/files", tag = "pods",
     operation_id = "getFiles",
-    params(("project" = String, Path), ("pod" = String, Path), FileParams),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), FileParams),
     responses((status = 200, body = Files),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn get(
     Person(cluster): Person,
     Path((project, pod)): Path<(String, String)>,
@@ -826,10 +828,34 @@ pub(crate) async fn get(
     let object = read_pod(cluster.as_ref(), &project, &pod).await?;
     let container = terminal::target_container(&object, query.container.as_deref())
         .map_err(crate::projects::writes::plan_problem)?;
-    pick_container(&object, &pod, Some(container.clone()))?;
-    let reader = reader(cluster.as_ref(), &object, &project, &pod, &container).await?;
+    let reader = match not_running(&object, &container) {
+        None => reader(cluster.as_ref(), &object, &project, &pod, &container).await?,
+        Some(stopped) => FileReader {
+            kind: FileReaderKind::NotRunning,
+            via: None,
+            can_add_debug_container: None,
+            reason: stopped.reason,
+        },
+    };
+    let mut mounts = mounts_of(&object, &container);
+    let runs_in = match reader.kind {
+        FileReaderKind::Container => Some(container.as_str()),
+        FileReaderKind::DebugContainer => reader.via.as_deref(),
+        FileReaderKind::None | FileReaderKind::NotRunning => None,
+    };
+    if let Some(runs_in) = runs_in {
+        let target = Target {
+            cluster: cluster.as_ref(),
+            namespace: &project,
+            pod: &pod,
+            container: runs_in,
+        };
+        mark_files(target, &mut mounts)
+            .await
+            .map_err(|e| file_problem(e, &pod, &project, runs_in, &FilePath::root()))?;
+    }
     Ok(Json(Files {
-        mounts: mounts_of(&object, &container),
+        mounts,
         pod,
         container,
         reader,
@@ -850,11 +876,11 @@ const KUBELET_ENTRY: &str = "..";
 /// keys are what the volume holds.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/pods/{pod}/files/entries", tag = "pods",
     operation_id = "listFiles",
-    params(("project" = String, Path), ("pod" = String, Path), FileParams),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), FileParams),
     responses((status = 200, body = FileList),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn list(
     Person(cluster): Person,
     Path((project, pod)): Path<(String, String)>,
@@ -957,11 +983,11 @@ pub(crate) fn disposition(name: &str) -> HeaderValue {
 /// A file in a Secret's volume, also through a link, is refused; a folder is not downloaded.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/pods/{pod}/files/content", tag = "pods",
     operation_id = "downloadFile",
-    params(("project" = String, Path), ("pod" = String, Path), FileParams),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), FileParams),
     responses((status = 200, description = "The file's bytes", content_type = "application/octet-stream"),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn download(
     Person(cluster): Person,
     Path((project, pod)): Path<(String, String)>,
@@ -998,11 +1024,11 @@ fn is_text(bytes: &[u8]) -> Option<String> {
 /// A file as text, up to [`MAX_PREVIEW`] bytes; `text` is absent when it is not UTF-8 text.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/pods/{pod}/files/preview", tag = "pods",
     operation_id = "previewFile",
-    params(("project" = String, Path), ("pod" = String, Path), FileParams),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), FileParams),
     responses((status = 200, body = FilePreview),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn preview(
     Person(cluster): Person,
     Path((project, pod)): Path<(String, String)>,
@@ -1035,13 +1061,13 @@ pub(crate) async fn preview(
 /// only with `replace=true`; otherwise it is a `409` (`files.exists`).
 #[utoipa::path(put, path = "/api/v1/projects/{project}/pods/{pod}/files/content", tag = "pods",
     operation_id = "uploadFile",
-    params(("project" = String, Path), ("pod" = String, Path), FileParams),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), FileParams),
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
     responses((status = 204, description = "Written"),
-              (status = 400, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<400>,
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn upload(
     Person(cluster): Person,
     Path((project, pod)): Path<(String, String)>,
@@ -1109,12 +1135,12 @@ pub(crate) async fn upload(
 /// Makes a folder.
 #[utoipa::path(post, path = "/api/v1/projects/{project}/pods/{pod}/files/folders", tag = "pods",
     operation_id = "makeFolder",
-    params(("project" = String, Path), ("pod" = String, Path)),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path)),
     request_body = FileNewFolder,
     responses((status = 204, description = "Made"),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn make_folder(
     Person(cluster): Person,
     Path((project, pod)): Path<(String, String)>,
@@ -1135,13 +1161,13 @@ pub(crate) async fn make_folder(
 /// Renames a file or folder within its folder; refused when the new name is taken.
 #[utoipa::path(post, path = "/api/v1/projects/{project}/pods/{pod}/files/moves", tag = "pods",
     operation_id = "renameFile",
-    params(("project" = String, Path), ("pod" = String, Path)),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path)),
     request_body = FileRename,
     responses((status = 204, description = "Renamed"),
-              (status = 400, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<400>,
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn rename(
     Person(cluster): Person,
     Path((project, pod)): Path<(String, String)>,
@@ -1170,11 +1196,11 @@ pub(crate) async fn rename(
 /// Deletes a file, or a folder with everything in it.
 #[utoipa::path(delete, path = "/api/v1/projects/{project}/pods/{pod}/files/entries", tag = "pods",
     operation_id = "deleteFile",
-    params(("project" = String, Path), ("pod" = String, Path), FileParams),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), FileParams),
     responses((status = 204, description = "Deleted"),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn delete(
     Person(cluster): Person,
     Path((project, pod)): Path<(String, String)>,
@@ -1209,8 +1235,8 @@ mod tests {
 
     use super::*;
 
-    fn pod() -> Value {
-        json!({
+    fn pod() -> Pod {
+        serde_json::from_value(json!({
             "metadata": {"name": "web-1"},
             "spec": {
                 "containers": [{"name": "web", "volumeMounts": [
@@ -1231,7 +1257,8 @@ mod tests {
                     {"name": "store", "csi": {"driver": "secrets-store.csi.k8s.io"}}
                 ]
             }
-        })
+        }))
+        .unwrap()
     }
 
     fn path(p: &str) -> FilePath {
@@ -1275,6 +1302,8 @@ mod tests {
             kind("/logs"),
             (FileMountKind::Claim, true, Some("uploads".to_owned()))
         );
+        let logs = mounts.iter().find(|m| m.path == "/logs").unwrap();
+        assert_eq!(logs.sub_path.as_deref(), Some("logs"));
         assert_eq!(mounts.last().map(|m| m.kind), Some(FileMountKind::Image));
         assert!(is_secret(&mounts, &path("/run/secrets/db/..data/password")));
         assert!(is_secret(&mounts, &path("/run/secrets/db")));

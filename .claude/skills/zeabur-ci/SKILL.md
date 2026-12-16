@@ -1,32 +1,45 @@
 ---
 name: zeabur-ci
 description: Investigate a failed or flaky CI or release run of Zeabur (GitHub Actions or scripts/ci-local.sh) — read the job's log, find the cause, reproduce it on a machine sized like the runner, and fix the test or the code rather than retrying. Use when a check on a pull request or on main fails, or a test passes and fails without a change.
+metadata:
+  internal: true
 ---
 
 # When CI fails
 
-Follow `zeabur-oss-ci` (install: `npx skills add zeabur-oss/skills --skill zeabur-oss-ci`;
-`skills-lock.json` pins it): how CI runs `scripts/ci/<job>.sh`, reading the log,
-finding the cause, reproducing, fixing, and its release recovery notes. This skill adds Zeabur's
-jobs and tools.
+Read the job's log, find the cause, reproduce it on a machine sized like the runner, and fix the
+test or the code rather than retrying.
 
 ## Jobs
 
 The jobs of `.github/workflows/ci.yml`, each `nix develop -c scripts/ci/<job>.sh`: `lint`
 (format, clippy, docs, cargo-deny, unsafe-report, levels, chart in a row), `test` and `ui` on every
-pull request; `fuzz`, `no-ui`, `wording`, `cluster` (cluster tests, `zeaburctl doctor`,
+pull request; `no-ui`, `wording`, `cluster` (cluster tests, `zeaburctl doctor`,
 browser tests in local mode) and `e2e` (Zeabur and Zeabur Identity in a cluster,
-`scripts/e2e.sh`) only in the merge queue, on a tag, nightly and by hand; the cluster jobs run on
-`scripts/dev-cluster.sh`. What each cluster job runs is in
+`scripts/e2e.sh`) only in the merge queue, nightly and by hand; `fuzz`, `canary` (Zeabur Proxy
+against VictoriaLogs, `scripts/e2e-proxy.sh`) and `e2e-full` (`scripts/e2e.sh` on the full profile) only
+nightly and by hand, where a failure opens or updates the issue "Nightly <job> failing"
+(`scripts/nightly-issues.sh`); the cluster jobs run on `scripts/dev-cluster.sh`. What each cluster job runs is in
 `zeabur-cluster-tests`.
 
-`.github/workflows/release.yml` runs on a `vX.Y.Z` or `vX.Y.Z-<pre-release>` tag: zeabur-oss/.github's
-shared release workflow, each stage `bun scripts/release.ts <stage>`: `build`
-(Linux amd64/arm64, macOS arm64: `scripts/release-build.sh`, then `scripts/release-smoke.sh` on
-Linux), `sign` (macOS), `publish`, `attest`, `finish` (the installers),
-`release` (`assets`, the draft release) and `verify` (on the draft's assets);
-`@zeabur-oss/release` (`package.json`) pushes, signs and verifies. A failed release run:
-`zeabur-oss-ci`'s RELEASE-RECOVERY.md, then [RELEASE-RECOVERY.md](RELEASE-RECOVERY.md) here.
+`.github/workflows/release.yml` runs on a `vX.Y.Z` or `vX.Y.Z-<pre-release>` tag, and rehearses
+without publishing when run by hand. Its jobs are `prepare` (SemVer, changelog, on `main`, the catalog pin,
+`web/dist`), one build job per product: `zeabur-build` (Linux amd64/arm64,
+`scripts/release-build-zeabur.sh`), `zeaburctl-build` (Linux amd64/arm64, macOS arm64, Windows
+amd64: `scripts/release-build-zeaburctl.sh`, which runs `scripts/release-sign.sh` on macOS) and
+`desktop-build`, then `smoke` (`scripts/release-smoke.sh` on Linux), `publish`, `attest`, `release` (the draft release,
+created with the files `scripts/release-assets.sh` lists) and `verify` (`scripts/release-verify.sh` on the
+draft's assets). The steps call
+`bun x zeabur-oss-release` (`@zeabur-oss/release`, `package.json`) to push, sign and verify. A failed release run:
+[RELEASE-RECOVERY.md](RELEASE-RECOVERY.md).
+
+## Checks on source code
+
+A rule about source code is a linter rule: oxlint (`web/.oxlintrc.json`, local rules in `web/lint/`)
+for TypeScript, clippy or `[workspace.lints]` for Rust. It runs in the editor and ignores comments
+and strings that are not code, and an exception is a disable comment that gives the reason. Do not
+write a `grep` script for it. `grep` is for the output of a tool, such as a rendered chart,
+`readelf` output or a release archive.
 
 ## Reading a failure
 
@@ -48,7 +61,7 @@ ssh host 'cd zeabur && scripts/ci-local.sh'                # every job, a result
   `target/ci-local/<job>.result`, logs next to them, a failed job's copy kept under `work/`. Its
   header documents the settings.
 - It refuses to start with less than 25 GB free (`CI_LOCAL_MIN_FREE_GB`).
-- The cluster jobs download the Zeabur Identity release `ZEABUR_IDENTITY_PINNED` names from
+- The cluster jobs download the Zeabur Identity release of the chart's `identity` dependency from
   GitHub, and the node pulls its image from ghcr.io. Set `ZEABUR_IDENTITY_SRC` to a checkout synced
   along to build it instead.
 

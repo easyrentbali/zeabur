@@ -1,7 +1,6 @@
 // Cluster → Backups: Velero's backups of every object and the files in volumes, and restoring
 // one into the namespaces it holds.
 import { useMutation, useQuery, type UseQueryResult } from "@tanstack/react-query"
-import { Link } from "@tanstack/react-router"
 import { useId, useState, type ReactNode } from "react"
 import DownloadSimpleIcon from "~icons/ph/download-simple"
 import WarningIcon from "~icons/ph/warning"
@@ -10,25 +9,27 @@ import { isStatus, type Schemas } from "@/api/client"
 import {
   applyClusterBackups,
   clusterBackupsQuery,
-  planClusterBackups,
+  clusterBackupsPlanQuery,
   projectsQuery,
-  queryClient,
+  refresh as refreshQuery,
 } from "@/api/queries"
 import { Ago } from "@/components/bits"
-import { FormField } from "@/components/form-field"
-import { PlanDiffs, PlanFrame } from "@/components/cluster-plan"
-import { GateTip, useHintGate } from "@/components/gate"
+import { ObjectName } from "@/components/backups"
+import { OpenComponentButton } from "@/components/component-installs"
+import { FormField, NumberInput } from "@/components/form-field"
+import { ClusterWriteLines, PlanDiffs, PlanFrame, writeAction } from "@/components/cluster-plan"
+import { GateTip, gateOf } from "@/components/gate"
 import { LoadingRows } from "@/components/page"
 import { Problem } from "@/components/problem"
-import { DestinationPicker } from "@/components/s3-fields"
+import { BackupTimeField, DestinationPicker } from "@/components/s3-fields"
 import { Schedule } from "@/components/schedule"
 import { StatusDot, StatusPill } from "@/components/status"
 import { useI18n, useT } from "@/i18n"
+import { type BackupTime, backupTimeOf, DEFAULT_TIME } from "@/lib/backup-time"
 import { formatDate } from "@/lib/format"
 import { useQuantityFormat } from "@/lib/quantity"
 import { cn } from "@/lib/utils"
 import {
-  hourOf,
   insideCluster,
   lastGood,
   locationForm,
@@ -38,21 +39,22 @@ import {
   mainLocation,
   mainSchedule,
   backupDownloadUrl,
+  locationBadge,
   outcomeHealth,
   scheduleForm,
   scheduleProblems,
   scheduleRequest,
   takenAt,
-  VELERO_COMPONENT,
-  verdict,
-  verdictHealth,
+  unreadableObjects,
+  providerOf,
   type LocationForm,
   type LocationProblem,
   type ScheduleForm,
   type ScheduleProblem,
+  writeThing,
 } from "@/model/cluster-backups"
 import { restoreEntry } from "@/model/restore-copy"
-import type { Gate } from "@/model/rights"
+import type { Gate } from "@/components/gate"
 import {
   AttachFacts,
   CopyFacts,
@@ -61,9 +63,10 @@ import {
   RestoreList,
 } from "@/routes/cluster/backup-restore"
 import { BackupCoverage } from "@/routes/cluster/backup-coverage"
+import { BackupTargets } from "@/routes/cluster/backup-targets"
 import { ClusterFrame } from "@/routes/cluster/frame"
-import { Forbidden, type Role } from "@/routes/cluster/forbidden"
-import { S3DestinationsSection } from "@/routes/cluster/s3-destinations"
+import { Forbidden } from "@/routes/cluster/forbidden"
+import { CaField, S3DestinationsSection } from "@/routes/cluster/s3-destinations"
 import { FormButtons, Section } from "@/routes/cluster/section"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 import { Button, buttonVariants } from "@zeabur-oss/design-system/components/button"
@@ -81,23 +84,14 @@ import { Input } from "@zeabur-oss/design-system/components/input"
 import { Label } from "@zeabur-oss/design-system/components/label"
 import { RadioGroup, RadioOption } from "@zeabur-oss/design-system/components/radio"
 import { Select } from "@zeabur-oss/design-system/components/select"
+import { isNotInstalled, isRefused, reasonOf } from "@/lib/status"
 
 type Data = Schemas.ClusterBackups
 type Request = Schemas.BackupsPlanRequest
 type OnPlan = (request: Request, title: string, action?: string) => void
 
-export const backupsRole: Role = {
-  name: "zeabur-cluster-backups",
-  rules: [
-    {
-      group: "velero.io",
-      resources: ["backupstoragelocations", "schedules", "backups", "podvolumebackups", "restores"],
-    },
-  ],
-}
-
 const refresh = () => {
-  void queryClient.invalidateQueries({ queryKey: clusterBackupsQuery.queryKey })
+  void refreshQuery(clusterBackupsQuery)
 }
 
 export function BackupsPage() {
@@ -105,13 +99,13 @@ export function BackupsPage() {
   return (
     <ClusterFrame tab="backups">
       <BackupsBody backups={backups} />
-      {backups.data?.state === "installed" ? null : <S3DestinationsSection />}
+      {backups.data && !backups.data.error ? null : <S3DestinationsSection />}
     </ClusterFrame>
   )
 }
 
 const refusedRead = (backups: UseQueryResult<Data>) =>
-  backups.data?.state === "refused" || (backups.isError && isStatus(backups.error, 403))
+  isRefused(backups.data?.error) || (backups.isError && isStatus(backups.error, 403))
 
 function BackupsBody({ backups }: { backups: UseQueryResult<Data> }) {
   const t = useT()
@@ -121,18 +115,18 @@ function BackupsBody({ backups }: { backups: UseQueryResult<Data> }) {
       <Forbidden
         error={backups.error ?? undefined}
         what={t("clusterBackups.what")}
-        missing={backupsRole.rules}
-        role={backupsRole}
+        role="backups"
       />
     )
   if (backups.isPending) return <LoadingRows label={t("cluster.backups")} rows={4} />
   if (backups.isError) return <Problem error={backups.error} />
-  if (data?.state === "not-installed") return <NotInstalled />
+  if (data && isNotInstalled(data.error)) return <NotInstalled data={data} />
   return data ? <Installed data={data} /> : null
 }
 
-function NotInstalled() {
+function NotInstalled({ data }: { data: Schemas.ClusterBackups }) {
   const t = useT()
+  const velero = providerOf(data.providers, "velero")?.component
   return (
     <>
       <Empty variant="outline">
@@ -143,30 +137,30 @@ function NotInstalled() {
           <EmptyTitle>{t("clusterBackups.notInstalled")}</EmptyTitle>
           <EmptyDescription>{t("clusterBackups.notInstalledBody")}</EmptyDescription>
         </EmptyHeader>
-        <EmptyContent>
-          <Link
-            to="/cluster/components"
-            search={{ component: VELERO_COMPONENT }}
-            className={buttonVariants({ size: "sm" })}
-          >
-            {t("clusterBackups.install")}
-          </Link>
-        </EmptyContent>
+        {velero ? (
+          <EmptyContent>
+            <OpenComponentButton id={velero.id} className={buttonVariants({ size: "sm" })}>
+              {t("clusterBackups.install")}
+            </OpenComponentButton>
+          </EmptyContent>
+        ) : null}
       </Empty>
-      <BackupCoverage />
+      <BackupTargets />
+      <BackupCoverage data={data} />
     </>
   )
 }
 
 function Installed({ data }: { data: Data }) {
-  const gate = useHintGate("changeBackups", data.canChange)
-  const restoreGate = useHintGate("restoreBackups", data.canRestore)
+  const gate = gateOf("changeBackups", data.canChange, "cluster")
+  const restoreGate = gateOf("restoreBackups", data.canRestore, "cluster")
   const [plan, setPlan] = useState<{ request: Request; title: string; action?: string }>()
   const open = (request: Request, title: string, action?: string) =>
     setPlan({ request, title, action })
   return (
     <>
       <Verdict data={data} gate={gate} onPlan={open} />
+      <BackupTargets />
       <BackupCoverage data={data} />
       <S3DestinationsSection />
       <LocationSection data={data} gate={gate} onPlan={open} />
@@ -188,20 +182,25 @@ function Installed({ data }: { data: Data }) {
 
 function Verdict({ data, gate, onPlan }: { data: Data; gate: Gate; onPlan: OnPlan }) {
   const t = useT()
-  const v = verdict(data)
   const good = lastGood(data.backups)
+  const unreadable = unreadableObjects(data)
   const ready = mainLocation(data) !== undefined && mainSchedule(data) !== undefined
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <div className="flex min-w-0 flex-1 flex-col gap-0.5">
           <p className="flex items-center gap-2 type-body font-medium text-main" role="status">
-            <StatusDot health={verdictHealth[v.as]} />
-            {t(`clusterBackups.verdict.${v.as as "ok"}`)}
+            <StatusDot health={data.verdict.health} />
+            {t(`clusterBackups.verdict.${data.verdict.state as "ok"}`)}
           </p>
           {good ? (
             <p className="pl-4 type-meta text-muted-foreground">
               {t("clusterBackups.lastGood")} <Ago iso={takenAt(good)} />
+            </p>
+          ) : null}
+          {unreadable.length > 0 ? (
+            <p className="pl-4 type-meta text-muted-foreground" translate="no">
+              {t("clusterBackups.unreadable", unreadable.map((o) => o.name).join(", "))}
             </p>
           ) : null}
         </div>
@@ -240,8 +239,6 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-const phaseHealth = { available: "ok", unavailable: "fail", unknown: "idle" } as const
-
 function LocationSection({ data, gate, onPlan }: { data: Data; gate: Gate; onPlan: OnPlan }) {
   const t = useT()
   const location = mainLocation(data)
@@ -261,42 +258,15 @@ function LocationSection({ data, gate, onPlan }: { data: Data; gate: Gate; onPla
         ) : null
       }
     >
-      {location && !editing ? (
-        <>
-          <Rows>
-            <Row label={t("clusterBackups.bucket")}>
-              <span className="min-w-0 truncate type-mono" translate="no">
-                {location.prefix ? `${location.bucket}/${location.prefix}` : location.bucket}
-              </span>
-            </Row>
-            <Row label={t("clusterBackups.endpoint")}>
-              <span className="min-w-0 truncate type-mono" translate="no">
-                {location.endpoint ?? t("clusterBackups.awsS3")}
-              </span>
-              {location.region ? (
-                <span className="type-meta text-muted-foreground" translate="no">
-                  {location.region}
-                </span>
-              ) : null}
-            </Row>
-            <Row label={t("clusterBackups.status")}>
-              <StatusPill health={phaseHealth[location.phase]} size="sm">
-                {t(`clusterBackups.phase.${location.phase}`)}
-              </StatusPill>
-              {location.lastValidated ? (
-                <span className="type-meta text-muted-foreground">
-                  {t("clusterBackups.checked")} <Ago iso={location.lastValidated} />
-                </span>
-              ) : null}
-            </Row>
-            <KeysFrom name={data.keysFrom} />
-          </Rows>
-          {location.phase === "unavailable" && location.message ? (
-            <p className="type-meta break-words text-muted-foreground">{location.message}</p>
-          ) : null}
-          {location.endpoint && insideCluster(location.endpoint) ? <InsideWarning /> : null}
-        </>
-      ) : null}
+      {data.locations
+        .filter((l) => l.error)
+        .map((l) => (
+          <p key={l.name} className="type-meta" translate="no">
+            <span className="type-mono text-foreground">{l.name}</span>{" "}
+            <span className="text-fail-strong">{l.error && reasonOf(l.error)}</span>
+          </p>
+        ))}
+      {location && !editing ? <LocationView location={location} keysFrom={data.keysFrom} /> : null}
       {form ? (
         <LocationEditor
           editing={location !== undefined}
@@ -310,6 +280,82 @@ function LocationSection({ data, gate, onPlan }: { data: Data; gate: Gate; onPla
         />
       ) : null}
     </Section>
+  )
+}
+
+function LocationView({
+  location,
+  keysFrom,
+}: {
+  location: Schemas.VeleroLocation
+  keysFrom?: string | null
+}) {
+  const t = useT()
+  return (
+    <>
+      <Rows>
+        <Row label={t("clusterBackups.bucket")}>
+          <span className="min-w-0 truncate type-mono" translate="no">
+            {location.prefix ? `${location.bucket}/${location.prefix}` : location.bucket}
+          </span>
+        </Row>
+        <Row label={t("clusterBackups.endpoint")}>
+          <span className="min-w-0 truncate type-mono" translate="no">
+            {location.endpoint ?? t("clusterBackups.awsS3")}
+          </span>
+          {location.region ? (
+            <span className="type-meta text-muted-foreground" translate="no">
+              {location.region}
+            </span>
+          ) : null}
+        </Row>
+        <Row label={t("clusterBackups.status")}>
+          <LocationState location={location} />
+          {location.lastValidatedAt ? (
+            <span className="type-meta text-muted-foreground">
+              {t("clusterBackups.checked")} <Ago iso={location.lastValidatedAt} />
+            </span>
+          ) : null}
+        </Row>
+        <CaFrom name={location.caCertRef} />
+        <KeysFrom name={keysFrom} />
+      </Rows>
+      <LocationNotes location={location} />
+    </>
+  )
+}
+
+function LocationState({ location }: { location: Schemas.VeleroLocation }) {
+  const t = useT()
+  const badge = locationBadge(t, location)
+  return (
+    <StatusPill health={badge.health} size="sm">
+      {badge.label}
+    </StatusPill>
+  )
+}
+
+function CaFrom({ name }: { name?: string | null }) {
+  const t = useT()
+  if (!name) return null
+  return (
+    <Row label={t("s3d.caCert")}>
+      <span className="min-w-0 truncate type-mono" translate="no">
+        {name}
+      </span>
+    </Row>
+  )
+}
+
+/** Why Velero cannot reach the location, and a store inside the cluster. */
+function LocationNotes({ location }: { location: Schemas.VeleroLocation }) {
+  return (
+    <>
+      {location.phase === "Unavailable" && location.message ? (
+        <p className="type-meta break-words text-muted-foreground">{location.message}</p>
+      ) : null}
+      {location.endpoint && insideCluster(location.endpoint) ? <InsideWarning /> : null}
+    </>
   )
 }
 
@@ -437,6 +483,13 @@ function LocationEditor({
           <Input {...text("region", "us-east-1")} />
         </FormField>
       </div>
+      {form.destination === undefined ? (
+        <CaField
+          value={form.caCert}
+          hint={editing ? t("clusterBackups.keepCa") : undefined}
+          onChange={(caCert) => set({ caCert })}
+        />
+      ) : null}
       <FormButtons gate={gate} onCancel={onCancel} />
     </form>
   )
@@ -454,7 +507,7 @@ function ScheduleSection({ data, gate, onPlan }: { data: Data; gate: Gate; onPla
   const t = useT()
   const scope = useScope()
   const schedule = mainSchedule(data)
-  const others = data.schedules.filter((s) => !s.zeabur)
+  const others = data.schedules.filter((s) => !s.zeabur || s.error)
   const [editing, setEditing] = useState(false)
   const hasLocation = mainLocation(data) !== undefined
   return (
@@ -496,6 +549,11 @@ function ScheduleSection({ data, gate, onPlan }: { data: Data; gate: Gate; onPla
                 {t("backups.paused")}
               </StatusPill>
             ) : null}
+          </Row>
+          <Row label={t("clusterBackups.object")}>
+            <span className="min-w-0 truncate type-mono" translate="no">
+              <ObjectName link={schedule.object}>{schedule.name}</ObjectName>
+            </span>
           </Row>
           <Row label={t("clusterBackups.keeps")}>
             {schedule.keepDays ? t("clusterBackups.keepDays", schedule.keepDays) : "—"}
@@ -539,10 +597,20 @@ function ScheduleSection({ data, gate, onPlan }: { data: Data; gate: Gate; onPla
               className="flex flex-wrap items-center gap-x-2.5 gap-y-1 border-t border-rule py-2.5 type-meta text-muted-foreground"
             >
               <span className="type-mono text-foreground" translate="no">
-                {t("clusterBackups.other", s.name)}
+                <ObjectName link={s.object}>
+                  {s.zeabur ? s.name : t("clusterBackups.other", s.name)}
+                </ObjectName>
               </span>
-              <Schedule cron={s.cron} />
-              <span>{scope(s.namespaces)}</span>
+              {s.error ? (
+                <span className="text-fail-strong" translate="no">
+                  {reasonOf(s.error)}
+                </span>
+              ) : (
+                <>
+                  <Schedule cron={s.cron} />
+                  <span>{scope(s.namespaces)}</span>
+                </>
+              )}
               {s.paused ? (
                 <StatusPill health="idle" size="sm" dot={false}>
                   {t("backups.paused")}
@@ -555,8 +623,6 @@ function ScheduleSection({ data, gate, onPlan }: { data: Data; gate: Gate; onPla
     </Section>
   )
 }
-
-const pad = (n: number) => String(n).padStart(2, "0")
 
 function ScheduleEditor({
   initial,
@@ -575,14 +641,7 @@ function ScheduleEditor({
   const id = useId()
   const { form, set, setTried, problems, error } = useCheckedForm(initial, scheduleProblems)
   const projects = useQuery(projectsQuery)
-  const custom = current && hourOf(current.cron) === undefined ? current.cron : undefined
-  const hours = [
-    ...(custom ? [{ value: "custom", label: <CustomLabel cron={custom} /> }] : []),
-    ...Array.from({ length: 24 }, (_, h) => ({
-      value: String(h),
-      label: t("clusterBackups.daily", `${pad(h)}:00`),
-    })),
-  ]
+  const custom = current && backupTimeOf(current.cron) === undefined ? current.cron : undefined
   const choices = [
     ...new Set([
       ...(projects.data?.items ?? []).filter((p) => p.adopted && !p.system).map((p) => p.name),
@@ -603,24 +662,9 @@ function ScheduleEditor({
       }}
     >
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <FormField label={t("clusterBackups.time")}>
-          <Select
-            size="sm"
-            className="w-full"
-            value={form.hour === undefined ? "custom" : String(form.hour)}
-            onValueChange={(value) => set({ hour: value === "custom" ? undefined : Number(value) })}
-            items={hours}
-          />
-        </FormField>
+        <ScheduleTime custom={custom} time={form.time} onChange={(time) => set({ time })} />
         <FormField label={t("clusterBackups.keep")} errors={error("keep")}>
-          <Input
-            size="sm"
-            type="number"
-            min={1}
-            max={365}
-            value={String(form.keepDays)}
-            onChange={(event) => set({ keepDays: Number(event.target.value) })}
-          />
+          <NumberInput size="sm" value={form.keepDays} onValue={(keepDays) => set({ keepDays })} />
         </FormField>
       </div>
       <fieldset className="flex flex-col gap-2">
@@ -670,6 +714,38 @@ function ScheduleEditor({
       </fieldset>
       <FormButtons gate={gate} onCancel={onCancel} />
     </form>
+  )
+}
+
+/** The time a schedule runs; a cron of another shape stays until a time is picked. */
+function ScheduleTime({
+  custom,
+  time,
+  onChange,
+}: {
+  custom: string | undefined
+  time: BackupTime | undefined
+  onChange: (time: BackupTime | undefined) => void
+}) {
+  const t = useT()
+  return (
+    <>
+      {custom ? (
+        <FormField label={t("clusterBackups.time")}>
+          <Select
+            size="sm"
+            className="w-full"
+            value={time ? "pick" : "custom"}
+            onValueChange={(value) => onChange(value === "pick" ? DEFAULT_TIME : undefined)}
+            items={[
+              { value: "custom", label: <CustomLabel cron={custom} /> },
+              { value: "pick", label: t("clusterBackups.pickTime") },
+            ]}
+          />
+        </FormField>
+      ) : null}
+      {time ? <BackupTimeField value={time} onChange={onChange} /> : null}
+    </>
   )
 }
 
@@ -729,7 +805,7 @@ function BackupRow({
     <li className="flex flex-col gap-0.5 border-t border-rule py-2.5">
       <div className="flex min-w-0 items-center gap-2.5">
         <span className="min-w-0 flex-1 truncate type-mono" translate="no">
-          {backup.name}
+          <ObjectName link={backup.object}>{backup.name}</ObjectName>
         </span>
         <StatusPill health={outcomeHealth[backup.outcome]} size="sm">
           {t(`backups.${backup.outcome}`)}
@@ -739,7 +815,13 @@ function BackupRow({
           className="shrink-0 text-right type-meta text-muted-foreground sm:w-24"
         />
       </div>
-      <span className="type-meta text-muted-foreground">{facts.join(t("common.sep"))}</span>
+      {backup.error ? (
+        <p className="type-meta text-fail-strong" translate="no">
+          {reasonOf(backup.error)}
+        </p>
+      ) : (
+        <span className="type-meta text-muted-foreground">{facts.join(t("common.sep"))}</span>
+      )}
       <BackupFailure backup={backup} />
       {restorable ? (
         <div className="mt-1 flex flex-wrap items-center gap-2">
@@ -803,10 +885,14 @@ function useBackupFacts(backup: Schemas.VeleroBackup) {
   return [
     scope(backup.namespaces),
     backup.items != null ? t("clusterBackups.items", backup.items, backup.totalItems) : "",
-    backup.bytes ? memory(backup.bytes) : "",
+    (backup.bytesErrors?.length ?? 0) > 0
+      ? t("clusterBackups.sizeUnknown")
+      : backup.bytes
+        ? memory(backup.bytes)
+        : "",
     backup.errors > 0 ? t("clusterBackups.errors", backup.errors) : "",
     backup.warnings > 0 ? t("clusterBackups.warnings", backup.warnings) : "",
-    backup.expires ? t("clusterBackups.keptUntil", formatDate(backup.expires, locale)) : "",
+    backup.expiresAt ? t("clusterBackups.keptUntil", formatDate(backup.expiresAt, locale)) : "",
   ].filter(Boolean)
 }
 
@@ -846,15 +932,10 @@ function PlanDialog({
   onClose: () => void
 }) {
   const t = useT()
-  const plan = useQuery({
-    queryKey: ["cluster-backups-plan", request],
-    queryFn: ({ signal }) => planClusterBackups(request, signal),
-    retry: false,
-    staleTime: Infinity,
-    gcTime: 0,
-  })
+  const plan = useQuery(clusterBackupsPlanQuery(request))
   const apply = useMutation({
-    mutationFn: (token: string) => applyClusterBackups(token),
+    mutationFn: (planned: Schemas.BackupsPlan) =>
+      applyClusterBackups({ request, writes: planned.writes }),
     onSuccess: () => {
       refresh()
       onClose()
@@ -896,36 +977,18 @@ function PlanDialog({
   )
 }
 
-function Planned({ writes }: { writes: Schemas.BackupWrite[] }) {
+function Planned({ writes }: { writes: Schemas.ClusterWrite[] }) {
   const t = useT()
-  if (writes.length === 0) return <p>{t("clusterBackups.plan.nothing")}</p>
-  const thing = (write: Schemas.BackupWrite) => {
-    switch (write.kind) {
-      case "Backup":
-      case "Restore":
-      case "Namespace":
-      case "ConfigMap":
-        return t(`clusterBackups.thing.${write.kind}`, write.name)
-      case "Ingress":
-      case "HTTPRoute":
-        return t("clusterBackups.thing.route", write.namespace ?? "", write.name)
-      default:
-        return t(`clusterBackups.thing.${write.kind as "Secret"}`)
-    }
-  }
   return (
     <>
-      <ul className="flex flex-col gap-1">
-        {writes.map((w) => (
-          <li key={`${w.action}/${w.kind}/${w.namespace ?? ""}/${w.name}`}>
-            {t(`clusterBackups.plan.${w.action}`, thing(w))}
-          </li>
-        ))}
-      </ul>
-      {writes.some((w) => w.kind === "Secret") ? (
+      <ClusterWriteLines
+        writes={writes}
+        line={(w) => t(`clusterBackups.plan.${writeAction(w)}`, writeThing(t, w))}
+      />
+      {writes.some((w) => w.target.kind === "Secret") ? (
         <p className="type-meta text-muted-foreground">{t("clusterBackups.plan.keysHidden")}</p>
       ) : null}
-      <PlanDiffs writes={writes} />
+      {writes.length > 0 ? <PlanDiffs writes={writes} /> : null}
     </>
   )
 }

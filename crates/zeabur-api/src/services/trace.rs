@@ -7,20 +7,22 @@
 //! diagnosis, with a plan where Zeabur can write the fix: a Service whose `targetPort` names no
 //! port of the containers, when the containers declare exactly one, is pointed at it.
 
-use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use serde::Serialize;
 use utoipa::ToSchema;
-use zeabur_core::problem::{MEDIA_TYPE as PROBLEM, Problem};
-use zeabur_gaps::{Certificates, TraceInput};
+use zeabur_core::problem::Status;
+use zeabur_gaps::{Certificate, Certificates, Challenge, TraceInput};
 use zeabur_kube::ResourceRef;
-use zeabur_model::{Diagnosis, HopStatus, HopStep, RouteTrace, Service, WorkloadKind, id};
+use zeabur_kube::k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use zeabur_model::{
+    Diagnosis, DnsRecord, HopStatus, HopStep, RouteTrace, Service, WorkloadKind, id,
+};
 use zeabur_plan::{Change, PlanRequest};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path};
 use crate::handlers::{AppState, Person};
 use crate::projects::{ProjectRead, not_found};
-use crate::views::UnreadableView;
 
 /// One address's way, and the plan that fixes where it stops when Zeabur can write one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -46,10 +48,10 @@ pub struct ServiceTrace {
     /// The first failed hop of each address, as a diagnosis, once per cause.
     pub diagnoses: Vec<Diagnosis>,
     /// Reads the person was refused; hops that needed them are unknown.
-    pub unreadable: Vec<UnreadableView>,
-    /// The addresses the project's Ingresses are served on: where a new domain's DNS should
-    /// point. Empty when no Ingress has an address in its status.
-    pub ingress_addresses: Vec<String>,
+    pub errors: Vec<Status>,
+    /// The records a new domain's DNS should have: the ones the cluster's admin set, else made
+    /// from the addresses the project's Ingresses are served on. Empty when neither gives one.
+    pub ingress_records: Vec<DnsRecord>,
 }
 
 fn certificates() -> ResourceRef {
@@ -60,23 +62,25 @@ fn challenges() -> ResourceRef {
     ResourceRef::new("acme.cert-manager.io", "v1", "challenges", "Challenge")
 }
 
-fn ready(certificate: &serde_json::Value) -> bool {
-    certificate
-        .pointer("/status/conditions")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+/// `object` as `T`; the default when it does not read, as the trace reads a cert-manager object.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port answers objects of any kind"
+)]
+fn cert_manager<T: Default + serde::de::DeserializeOwned>(object: zeabur_kube::DynamicObject) -> T {
+    serde_json::to_value(object)
+        .and_then(serde_json::from_value)
+        .unwrap_or_default()
 }
 
 /// The way traffic travels to one service, hop by hop: DNS, the ingress controller's address and
 /// readiness, the certificate, the route, the Service, its target port and the pods' readiness.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/services/{kind}/{name}/trace", tag = "services",
     operation_id = "traceService",
-    params(("project" = String, Path),
+    params(("project" = crate::rules::ProjectName, Path),
            ("kind" = String, Path, description = "deployment, statefulset, daemonset, job or cronjob; any case"),
            ("name" = String, Path)),
-    responses((status = 200, body = ServiceTrace), (status = 404, body = Problem, content_type = PROBLEM)))]
+    responses((status = 200, body = ServiceTrace), Problems<404>))]
 pub(crate) async fn trace(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -86,7 +90,7 @@ pub(crate) async fn trace(
         return Err(not_found(&project, &kind, &name));
     };
     let cluster = cluster.as_ref();
-    let read = crate::projects::read(cluster, &project).await?;
+    let read = crate::projects::read(cluster, &project, (state.clock)()).await?;
     let service = read
         .document
         .project
@@ -94,7 +98,9 @@ pub(crate) async fn trace(
         .iter()
         .find(|s| s.workload.kind == workload_kind && s.workload.name == name)
         .ok_or_else(|| not_found(&project, workload_kind.as_str(), &name))?;
-    Ok(Json(of_service(&state, cluster, &read, service).await?))
+    let trace = of_service(&state, cluster, &read, service).await?;
+    crate::used::tell(&state, zeabur_telemetry::Feature::TraceViewed);
+    Ok(Json(trace))
 }
 
 /// The trace of `service`, read from `read` and the reads only a trace makes.
@@ -105,7 +111,7 @@ pub(crate) async fn of_service(
     service: &Service,
 ) -> Result<ServiceTrace, ApiError> {
     let project = &read.document.project.namespace;
-    let mut unreadable = read.document.unreadable.clone();
+    let mut unreadable = read.document.errors.clone();
     let refused = unreadable.len();
     let classes = crate::gaps::ingress_class_facts(cluster, &mut unreadable).await?;
     let classes_readable = unreadable.len() == refused;
@@ -115,7 +121,7 @@ pub(crate) async fn of_service(
         Ok(Some(objects)) => Some(
             objects
                 .into_iter()
-                .filter_map(|o| serde_json::to_value(o).ok())
+                .map(cert_manager::<Certificate>)
                 .collect::<Vec<_>>(),
         ),
         Ok(None) => None,
@@ -127,7 +133,7 @@ pub(crate) async fn of_service(
             Some(Vec::new())
         }
     };
-    let certificate_refused = unreadable.iter().any(|u| u.resource == resource.key());
+    let certificate_refused = unreadable.iter().any(|u| u.resource() == resource.key());
     let certificates = match &listed {
         _ if certificate_refused => Certificates::Unreadable,
         Some(listed) => Certificates::Listed(listed),
@@ -136,15 +142,12 @@ pub(crate) async fn of_service(
     // The challenges say what an issuing certificate waits for; read only while one is.
     let mut challenge_values = Vec::new();
     if let Certificates::Listed(listed) = certificates
-        && listed.iter().any(|c| !ready(c))
+        && listed.iter().any(|c| !c.ready())
     {
         let resource = challenges();
         match cluster.list_objects(&resource, Some(project)).await {
             Ok(Some(objects)) => {
-                challenge_values = objects
-                    .into_iter()
-                    .filter_map(|o| serde_json::to_value(o).ok())
-                    .collect();
+                challenge_values = objects.into_iter().map(cert_manager::<Challenge>).collect();
             }
             Ok(None) => {}
             Err(error) => {
@@ -158,10 +161,13 @@ pub(crate) async fn of_service(
     let readable = |resource: &str| {
         !read
             .document
-            .unreadable
+            .errors
             .iter()
-            .any(|u| u.resource == resource)
+            .any(|u| u.resource() == resource)
     };
+    let public = crate::settings::public_addresses::read(cluster, &state.settings)
+        .await
+        .records;
     let mut input = TraceInput {
         snapshot: &read.snapshot,
         http_routes: &read.http_routes,
@@ -170,6 +176,7 @@ pub(crate) async fn of_service(
         certificates,
         challenges: &challenge_values,
         resolved: &std::collections::BTreeMap::new(),
+        public_records: &public,
         services_readable: readable("services"),
         secrets_readable: readable("secrets"),
     };
@@ -192,8 +199,8 @@ pub(crate) async fn of_service(
         ),
         routes,
         diagnoses,
-        unreadable,
-        ingress_addresses: zeabur_gaps::ingress_addresses(&read.snapshot),
+        errors: unreadable,
+        ingress_records: zeabur_gaps::ingress_records(&read.snapshot, &public),
     })
 }
 
@@ -218,38 +225,29 @@ fn fix(read: &ProjectRead, service: &Service, trace: &RouteTrace) -> Option<Plan
     let [port] = ports.as_slice() else {
         return None;
     };
-    let object = read
+    let mut object = read
         .snapshot
         .services
         .iter()
-        .find(|s| s.metadata.name.as_deref() == Some(endpoint.as_str()))?;
-    let mut value = serde_json::to_value(object).ok()?;
+        .find(|s| s.metadata.name.as_deref() == Some(endpoint.as_str()))?
+        .clone();
     let mut changed = false;
-    for entry in value.pointer_mut("/spec/ports")?.as_array_mut()?.iter_mut() {
-        let target = entry
-            .get("targetPort")
-            .or_else(|| entry.get("port"))
-            .map(|t| t.as_str().map_or_else(|| t.to_string(), str::to_owned));
-        if target.as_deref() == Some(wrong) {
-            entry["targetPort"] = serde_json::json!(port);
+    for entry in object.spec.as_mut()?.ports.iter_mut().flatten() {
+        let target = match &entry.target_port {
+            Some(IntOrString::Int(n)) => n.to_string(),
+            Some(IntOrString::String(name)) => name.clone(),
+            None => entry.port.to_string(),
+        };
+        if target == wrong {
+            entry.target_port = Some(IntOrString::Int(*port));
             changed = true;
         }
     }
     if !changed {
         return None;
     }
-    if let Some(metadata) = value.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-        metadata.remove("managedFields");
-    }
-    if let Some(object) = value.as_object_mut() {
-        object.remove("status");
-        object
-            .entry("apiVersion")
-            .or_insert_with(|| serde_json::json!("v1"));
-        object
-            .entry("kind")
-            .or_insert_with(|| serde_json::json!("Service"));
-    }
+    object.metadata.managed_fields = None;
+    object.status = None;
     Some(PlanRequest {
         changes: vec![Change::Edit {
             resource: zeabur_plan::ResourceRef {
@@ -258,7 +256,8 @@ fn fix(read: &ProjectRead, service: &Service, trace: &RouteTrace) -> Option<Plan
                 resource: "services".to_owned(),
             },
             name: endpoint.clone(),
-            yaml: serde_json::to_string_pretty(&value).ok()?,
+            yaml: serde_json::to_string_pretty(&object).ok()?,
+            spec_only: false,
         }],
     })
 }

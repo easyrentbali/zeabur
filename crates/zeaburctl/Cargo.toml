@@ -1,6 +1,6 @@
 [package]
 name = "zeaburctl"
-description = "Kubernetes made simple and secure by default: the command-line tool (ui, doctor, up, components)"
+description = "Kubernetes made simple and secure by default: the command-line tool (ui, doctor, up, connect, components, templates)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,17 +12,19 @@ workspace = true
 
 [features]
 default = ["ui"]
-ui = ["dep:zeabur-ui", "zeabur-ui/interface"]
+ui = ["zeabur-local/ui"]
 
 [dependencies]
 zeabur-api.workspace = true
 zeabur-catalog.workspace = true
 zeabur-core.workspace = true
+zeabur-http.workspace = true
 zeabur-kube.workspace = true
+zeabur-local.workspace = true
+zeabur-model.workspace = true
+zeabur-plan.workspace = true
 zeabur-telemetry.workspace = true
-zeabur-ui = { workspace = true, optional = true }
 axum.workspace = true
-bytes.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
@@ -30,18 +32,15 @@ serde_json.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 http.workspace = true
-http-body-util.workspace = true
-hyper-rustls.workspace = true
-hyper-util.workspace = true
 kube.workspace = true
 regex.workspace = true
-rustls.workspace = true
-rustls-platform-verifier.workspace = true
-secrecy.workspace = true
 tar.workspace = true
 tokio.workspace = true
 tower.workspace = true
 
 [dev-dependencies]
+# Zeabur Catalog's API as files, for the tests.
+zeabur-api = { workspace = true, features = ["fixture"] }
+zeabur-catalog = { workspace = true, features = ["fixture"] }
 tempfile.workspace = true
 zeabur-kube = { workspace = true, features = ["memory"] }

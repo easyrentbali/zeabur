@@ -1,11 +1,35 @@
-Zeabur is starting in {{ .Release.Namespace }}:
+{{- $publicUrl := include "zeabur.publicUrl" . -}}
+{{- $issuer := include "zeabur.issuerUrl" . -}}
+Zeabur is starting at {{ $publicUrl }}. Wait for it with:
 
   kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "zeabur.fullname" . }}
+{{- if and .Release.IsInstall .Values.components.install }}
 
-Then open {{ .Values.publicUrl }} and sign in through {{ .Values.issuer.url }}.
+The Job {{ printf "%s-components" (include "zeabur.fullname" .) | trunc 63 | trimSuffix "-" }} installs {{ join ", " .Values.components.install }} from Zeabur Catalog
+and retries for about 45 minutes. Follow it with:
+
+  kubectl -n {{ .Release.Namespace }} logs -f job/{{ printf "%s-components" (include "zeabur.fullname" .) | trunc 63 | trimSuffix "-" }} --all-containers
+{{- end }}
+{{- if and .Values.identity.enabled .Release.IsInstall .Values.identity.admin.setupLink }}
+
+Create the first administrator ({{ .Values.identity.admin.user }}) in a browser. The link works
+once and expires in {{ .Values.identity.admin.validFor }}:
+
+  {{ $issuer }}/setup#token={{ include "identity.setupToken" (dict "Values" .Values.identity) }}
+
+The certificates can take a minute after install. If the link has expired, issue another with:
+
+  zeabur-identityctl setup-link --issuer {{ $issuer }} --username {{ .Values.identity.admin.user }}
+{{- else }}
+
+Sign in through {{ $issuer }}.
+{{- end }}
+
+kube-apiserver must accept the sign-in tokens of {{ $issuer }}.
+`zeabur-identityctl kube-config --issuer {{ $issuer }}` prints its configuration.
 {{- if not (or .Values.ingress.enabled .Values.httpRoute.enabled) }}
 
-Neither ingress.enabled nor httpRoute.enabled is set: route {{ .Values.publicUrl }} to the
+Neither ingress.enabled nor httpRoute.enabled is set: route {{ $publicUrl }} to the
 Service {{ include "zeabur.fullname" . }} (port {{ .Values.service.port }}) yourself.
 {{- end }}
 {{- if .Values.memberRoles.enabled }}
@@ -17,20 +41,16 @@ Zeabur gives members their rights with RoleBindings and ClusterRoleBindings it m
     -l app.kubernetes.io/managed-by=zeabur,zeabur.com/member
 {{- end }}
 
-{{- if not .Values.telemetry.enabled }}
+{{- if .Values.telemetry.enabled }}
 
-Help us improve Zeabur: join the experience program
+Zeabur is in the experience program. It sends the version, how many people use
+it each day, which features they use and whether changes rolled out, with a
+random installation ID. It never sends names, domains, emails or your cluster's
+contents, and PostHog doesn't keep IP addresses. What is sent:
+https://oss.zeabur.com/docs/zeabur/reference/telemetry/
 
-Out of the box, Zeabur sends nothing, so we can't tell whether anyone runs it
-or which fixes matter most. Joining sends one event a day for each person who
-uses this install, with the version and a random ID. It never says who they
-are: no names, domains or emails, and PostHog doesn't keep IP addresses.
+To leave:
 
-Join with one command:
-
-  helm upgrade {{ .Release.Name }} oci://ghcr.io/zeabur-oss/charts/zeabur --reuse-values \
-    --set telemetry.enabled=true \
-    --set telemetry.installationId=$(uuidgen | tr 'A-Z' 'a-z')
-
-What is sent: https://oss.zeabur.com/docs/zeabur/reference/telemetry/
+  helm upgrade {{ .Release.Name }} oci://ghcr.io/zeabur-oss/charts/zeabur --namespace {{ .Release.Namespace }} --version {{ .Chart.Version }} --reset-then-reuse-values \
+    --set telemetry.enabled=false
 {{- end }}

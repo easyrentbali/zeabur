@@ -1,10 +1,11 @@
 import { useState, type ReactElement, type ReactNode } from "react"
+import CaretRightIcon from "~icons/ph/caret-right"
 import CheckIcon from "~icons/ph/check"
 import CopyIcon from "~icons/ph/copy"
 import InfoIcon from "~icons/ph/info"
 
 import { GateTip } from "@/components/gate"
-import type { Gate } from "@/model/rights"
+import type { Gate } from "@/components/gate"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { ToggleGroup, ToggleGroupItem } from "@zeabur-oss/design-system/components/toggle-group"
 import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
@@ -109,7 +110,7 @@ export function Hint({ children, label }: { children: ReactNode; label: string }
       <button
         type="button"
         aria-label={label}
-        className="inline-flex size-4 shrink-0 cursor-help items-center justify-center rounded-md align-glyph-middle text-muted-foreground outline-none hover:text-foreground"
+        className="inline-flex size-4 shrink-0 cursor-help hit-area items-center justify-center rounded-md align-glyph-middle text-muted-foreground hover:text-foreground"
       >
         <InfoIcon className="size-3.5" aria-hidden="true" />
       </button>
@@ -117,7 +118,7 @@ export function Hint({ children, label }: { children: ReactNode; label: string }
   )
 }
 
-export interface Bucket {
+export interface HistogramBucket {
   error: number
   warning: number
   normal: number
@@ -129,7 +130,7 @@ export function Histogram({
   height = "h-12",
   labels,
 }: {
-  buckets: Bucket[]
+  buckets: HistogramBucket[]
   className?: string
   height?: string
   labels?: [string, string]
@@ -238,5 +239,19 @@ export function Command({ text }: { text: string }) {
         {text}
       </pre>
     </div>
+  )
+}
+
+/** A small link-like button to the rest of something, such as another tab. */
+export function More({ onClick, children }: { onClick: () => void; children: string }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="flex items-center gap-0.5 rounded text-xs font-medium text-secondary hover:text-main"
+    >
+      {children}
+      <CaretRightIcon className="size-3.5" aria-hidden="true" />
+    </button>
   )
 }

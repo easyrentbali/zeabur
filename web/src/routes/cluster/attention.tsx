@@ -13,7 +13,6 @@ import { StatusDot } from "@/components/status"
 import { buttonVariants } from "@zeabur-oss/design-system/components/button"
 import { useT } from "@/i18n"
 import { useQuantityFormat } from "@/lib/quantity"
-import { groupIssues, isProblem, nodeIssues, type IssueGroup } from "@/model/node-health"
 import { healthRank, type Health } from "@/model/service"
 import { useDate } from "@/routes/cluster/upgrade"
 import type { Newer } from "@/model/update-check"
@@ -54,46 +53,43 @@ export interface Attention {
 export function useIssueText() {
   const t = useT()
   const { percent } = useQuantityFormat()
-  return (group: IssueGroup): { text: string; detail: string } => {
+  return (group: Schemas.NodeIssueGroup) => {
     const first = group.issues[0]
-    const n = group.issues.length
     const node = first?.node ?? ""
-    const share = first?.share !== undefined ? percent(first.share) : ""
-    const severe = group.health === "fail"
-    switch (group.kind) {
-      case "memoryFull":
-        return {
-          text: t("node.memoryFull", n, node, share),
-          detail: t("common.sentences", [
-            severe ? t("node.memoryFull.fail") : t("node.memoryFull.warn"),
-            t("node.memoryFull.fix"),
-          ]),
-        }
-      case "diskFull":
-        return {
-          text: t("node.diskFull", n, node, share),
-          detail: t("common.sentences", [
-            severe ? t("node.diskFull.fail") : t("node.diskFull.warn"),
-            t("node.diskFull.fix"),
-          ]),
-        }
-      case "cordoned":
-        return {
-          text: t("node.cordoned", n, node),
-          detail: t("common.sentences", [t("node.cordoned.why"), t("node.cordoned.fix", n, node)]),
-        }
-      case "reservedMemory":
-      case "reservedCpu":
-        return {
-          text: t(`node.${group.kind}`, n, node, share),
-          detail: t("common.sentences", [t(`node.${group.kind}.why`), t(`node.${group.kind}.fix`)]),
-        }
-      default:
-        return {
-          text: t(`node.${group.kind}`, n, node),
-          detail: t("common.sentences", [t(`node.${group.kind}.why`), t(`node.${group.kind}.fix`)]),
-        }
-    }
+    const share = first?.share != null ? percent(first.share) : ""
+    return nodeIssueText(t, group, node, share)
+  }
+}
+
+function nodeIssueText(t: Translate, group: Schemas.NodeIssueGroup, node: string, share: string) {
+  const n = group.issues.length
+  const { kind } = group
+  switch (kind) {
+    case "memoryFull":
+    case "diskFull":
+      return {
+        text: t(`node.${kind}`, n, node, share),
+        detail: t("common.sentences", [
+          t(`node.${kind}.${group.health === "fail" ? "fail" : "warn"}`),
+          t(`node.${kind}.fix`),
+        ]),
+      }
+    case "cordoned":
+      return {
+        text: t("node.cordoned", n, node),
+        detail: t("common.sentences", [t("node.cordoned.why"), t("node.cordoned.fix", n, node)]),
+      }
+    case "reservedMemory":
+    case "reservedCpu":
+      return {
+        text: t(`node.${kind}`, n, node, share),
+        detail: t("common.sentences", [t(`node.${kind}.why`), t(`node.${kind}.fix`)]),
+      }
+    default:
+      return {
+        text: t(`node.${kind}`, n, node),
+        detail: t("common.sentences", [t(`node.${kind}.why`), t(`node.${kind}.fix`)]),
+      }
   }
 }
 
@@ -126,7 +122,7 @@ export function updateItem(t: Translate, zeabur: Schemas.ZeaburVersion, newer: N
   const security = newer.security.length > 0
   return {
     key: "zeabur-update",
-    health: security ? "fail" : "warn",
+    health: newer.health,
     text: security
       ? t("update.security", product, zeabur.version)
       : t("update.out", product, newer.latest.version),
@@ -183,57 +179,70 @@ export function componentsBehind(
   }
 }
 
-export function useAttention(): Attention {
-  const t = useT()
-  const date = useDate()
-  const { percent } = useQuantityFormat()
-  const issueText = useIssueText()
-  const upgradesRead = useQuery(upgradesQuery)
-  const nodesRead = useQuery(nodesQuery)
-  const capabilitiesRead = useQuery(capabilitiesQuery)
-  const upgrades = upgradesRead.data
-  const nodes = nodesRead.data
-  const capabilities = capabilitiesRead.data
-  const { zeabur, newer } = useNewer()
-  const update = zeabur && newer ? updateItem(t, zeabur, newer) : undefined
-  const items: ClusterItem[] = []
+/** End of support, as the server found it: past, or coming while only patches still ship. */
+export function eolItem(
+  t: Translate,
+  date: (date: string) => string,
+  upgrades?: Pick<Schemas.Upgrades, "minor" | "attention"> & {
+    release?: Pick<Schemas.Release, "endOfLifeOn"> | null
+  },
+): ClusterItem | undefined {
   const minor = upgrades?.minor ?? ""
-  const eol = upgrades?.release?.endOfLife
-  if (upgrades?.states.includes("end-of-life"))
-    items.push({
-      key: "eol",
-      health: "fail",
-      text: eol ? t("cluster.attEolPast", minor, date(eol)) : t("cluster.attEolOld", minor),
-      detail: t("common.sentences", [t("cluster.attEol.why"), t("cluster.attEol.fix")]),
-      nodes: [],
-      problem: false,
-    })
-  else if (upgrades?.states.includes("maintenance") && eol)
-    items.push({
-      key: "eol",
-      health: "warn",
-      text: t("cluster.attEolSoon", minor, date(eol)),
-      detail: t("common.sentences", [t("cluster.attEolSoon.why"), t("cluster.attEol.fix")]),
-      nodes: [],
-      problem: false,
-    })
+  const eol = upgrades?.release?.endOfLifeOn
+  const finding = upgrades?.attention.find(
+    (f) => f.state === "end-of-life" || (f.state === "maintenance" && eol),
+  )
+  if (!finding) return undefined
+  const past = finding.state === "end-of-life"
+  return {
+    key: "eol",
+    health: finding.health,
+    text: past
+      ? eol
+        ? t("cluster.attEolPast", minor, date(eol))
+        : t("cluster.attEolOld", minor)
+      : t("cluster.attEolSoon", minor, date(eol ?? "")),
+    detail: t("common.sentences", [
+      past ? t("cluster.attEol.why") : t("cluster.attEolSoon.why"),
+      t("cluster.attEol.fix"),
+    ]),
+    nodes: [],
+    problem: false,
+  }
+}
+
+/** Nodes whose kubelet is further behind the control plane than Kubernetes supports. */
+export function skewItem(
+  t: Translate,
+  upgrades?: Pick<Schemas.Upgrades, "skew">,
+): ClusterItem | undefined {
   const skewed = (upgrades?.skew ?? []).filter((s) => s.unsupported)
-  if (skewed.length > 0)
-    items.push({
-      key: "skew",
-      health: "fail",
-      text:
-        skewed.length === 1
-          ? t("cluster.attSkew", skewed[0]?.node ?? "", skewed[0]?.kubeletVersion ?? "")
-          : t("cluster.attSkewMany", skewed.length),
-      detail: t("common.sentences", [t("cluster.attSkew.why"), t("cluster.attSkew.fix")]),
-      members:
-        skewed.length > 1
-          ? skewed.map((s) => ({ key: s.node, label: s.node, note: s.kubeletVersion }))
-          : undefined,
-      nodes: skewed.map((s) => s.node),
-      problem: false,
-    })
+  if (skewed.length === 0) return undefined
+  return {
+    key: "skew",
+    health: "fail",
+    text:
+      skewed.length === 1
+        ? t("cluster.attSkew", skewed[0]?.node ?? "", skewed[0]?.kubeletVersion ?? "")
+        : t("cluster.attSkewMany", skewed.length),
+    detail: t("common.sentences", [t("cluster.attSkew.why"), t("cluster.attSkew.fix")]),
+    members:
+      skewed.length > 1
+        ? skewed.map((s) => ({ key: s.node, label: s.node, note: s.kubeletVersion }))
+        : undefined,
+    nodes: skewed.map((s) => s.node),
+    problem: false,
+  }
+}
+
+/** The server's node issue groups, one item each. */
+function nodeItems(
+  t: Translate,
+  percent: (share: number) => string,
+  issueText: ReturnType<typeof useIssueText>,
+  nodes?: Schemas.NodeList,
+): ClusterItem[] {
+  const items: ClusterItem[] = []
   const nodesLink = (
     <Link
       to="/cluster"
@@ -243,7 +252,7 @@ export function useAttention(): Attention {
       {t("cluster.nodes")}
     </Link>
   )
-  for (const group of groupIssues((nodes?.items ?? []).flatMap(nodeIssues))) {
+  for (const group of nodes?.attention ?? []) {
     const { text, detail } = issueText(group)
     items.push({
       key: `node-${group.kind}`,
@@ -255,26 +264,56 @@ export function useAttention(): Attention {
           ? group.issues.map((i) => ({
               key: i.node,
               label: i.node,
-              note: i.share !== undefined ? percent(i.share) : undefined,
+              note: i.share != null ? percent(i.share) : undefined,
             }))
           : undefined,
       link: nodesLink,
       nodes: group.issues.map((i) => i.node),
-      problem: group.issues.some(isProblem),
+      problem: group.problem,
     })
   }
-  const behind = componentsBehind(capabilities, t)
-  if (behind) items.push(behind)
-  if (update) items.unshift(update)
-  const answered = (read: { isSuccess: boolean }) => read.isSuccess
+  return items
+}
+
+export function useAttention(): Attention {
+  const attention = useClusterAttention()
+  const update = useReleaseAttention()
+  const items = update ? [update, ...attention.items] : attention.items
+  return {
+    ...attention,
+    items: items.toSorted((a, b) => healthRank[a.health] - healthRank[b.health]),
+  }
+}
+
+function useReleaseAttention(): ClusterItem | undefined {
+  const t = useT()
+  const { zeabur, newer } = useNewer()
+  return zeabur && newer ? updateItem(t, zeabur, newer) : undefined
+}
+
+function useClusterAttention(): Attention {
+  const t = useT()
+  const date = useDate()
+  const { percent } = useQuantityFormat()
+  const issueText = useIssueText()
+  const upgradesRead = useQuery(upgradesQuery)
+  const nodesRead = useQuery(nodesQuery)
+  const capabilitiesRead = useQuery(capabilitiesQuery)
+  const upgrades = upgradesRead.data
+  const items = [
+    eolItem(t, date, upgrades),
+    skewItem(t, upgrades),
+    ...nodeItems(t, percent, issueText, nodesRead.data),
+    componentsBehind(capabilitiesRead.data, t),
+  ]
   const reads = [upgradesRead, nodesRead, capabilitiesRead]
   return {
-    items: items.toSorted((a, b) => healthRank[a.health] - healthRank[b.health]),
+    items: items.filter((i) => i !== undefined),
     pending: reads.some((r) => r.isPending),
     checked:
-      answered(upgradesRead) &&
-      answered(nodesRead) &&
-      (answered(capabilitiesRead) || isStatus(capabilitiesRead.error, 403)),
+      upgradesRead.isSuccess &&
+      nodesRead.isSuccess &&
+      (capabilitiesRead.isSuccess || isStatus(capabilitiesRead.error, 403)),
     unreachable: reads.every((r) => r.isError && isUnreachable(r.error)),
   }
 }

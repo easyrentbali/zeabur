@@ -6,24 +6,26 @@ import { projectGlyphs } from "@/components/project-icon"
 import type { Translate } from "@/i18n"
 import { en } from "@/i18n/en"
 import {
+  projectPartsOf,
   buildCeiling,
   buildLimitProblem,
   buildLimitsChange,
   isBuildQuantity,
   projectMention,
   compareProjects,
-  kubectlLabel,
   matchesProject,
   mayAdopt,
   newProjectProblem,
   mayChange,
+  mayAdoptNone,
   otherNamespaces,
-  patchRole,
+  projectRank,
+  readable,
   projectIcons,
   projectTitle,
   restartsIn,
 } from "@/model/project"
-import { destinationOf, weigh } from "@/model/risk"
+import { destinationOf } from "@/model/destination"
 
 const english: Translate = (key, ...args) => {
   const message = en[key] as string | ((...a: unknown[]) => string)
@@ -61,6 +63,27 @@ describe("the list of namespaces to adopt", () => {
     ])
   })
 
+  test("leaves out the namespaces the person may not adopt", () => {
+    const refused = [
+      summary("shop", { adopted: true }),
+      summary("blog", { canAdopt: { allowed: false, denied: true } }),
+    ]
+    expect(otherNamespaces(refused, false)).toStrictEqual([])
+    expect(mayAdoptNone(refused)).toBe(true)
+    expect(mayAdoptNone([...refused, summary("legacy", { canAdopt: { allowed: false } })])).toBe(
+      false,
+    )
+    expect(mayAdoptNone([summary("shop", { adopted: true })])).toBe(false)
+  })
+
+  test("leaves out the projects the person may not read", () => {
+    const listed = [
+      summary("shop", { adopted: true }),
+      summary("hr", { adopted: true, read: "refused" }),
+    ]
+    expect(readable(listed).map((p) => p.name)).toStrictEqual(["shop"])
+  })
+
   test("names a project by its display name, else its namespace", () => {
     expect(projectTitle(summary("shop", { displayName: "Web shop" }), "shop")).toBe("Web shop")
     expect(projectTitle(summary("shop"), "shop")).toBe("shop")
@@ -76,13 +99,6 @@ describe("adopting and letting go, as a plan", () => {
     const adopt = describePlan(english, { changes: [{ op: "adopt" }] }, empty, () => undefined)
     expect(adopt.lines.join(" ")).toMatch(/Nothing in it changes/)
     expect(actionOf(english, { changes: [{ op: "details" }] })).toBe("Save details")
-  })
-
-  test("adopting and details are light; letting go is confirmed in full", () => {
-    const none = () => undefined
-    expect(weigh([{ op: "adopt" }], none).risk).toBe("low")
-    expect(weigh([{ op: "details", displayName: "Shop" }], none).risk).toBe("low")
-    expect(weigh([{ op: "unadopt" }], none).risk).toBe("normal")
   })
 
   test("after the change, View goes to the project, the list or the settings", () => {
@@ -108,33 +124,18 @@ describe("adopting and letting go, as a plan", () => {
 
 describe("without the right to patch the namespace", () => {
   test("the details are read-only only when the rules say no", () => {
-    expect(mayChange({ canChange: "denied" })).toBe(false)
-    expect(mayChange({ canChange: "allowed" })).toBe(true)
+    expect(mayChange({ canChange: { allowed: false, denied: true } })).toBe(false)
+    expect(mayChange({ canChange: { allowed: true } })).toBe(true)
     // Another authorizer may allow it: the plan's dry run decides.
-    expect(mayChange({ canChange: "unknown" })).toBe(true)
+    expect(mayChange({ canChange: { allowed: false } })).toBe(true)
   })
 
   test("adopting follows its own answer, which can say no where the details say yes", () => {
-    expect(mayAdopt({ canAdopt: "denied" })).toBe(false)
-    expect(mayAdopt({ canAdopt: "unknown" })).toBe(true)
+    expect(mayAdopt({ canAdopt: { allowed: false, denied: true } })).toBe(false)
+    expect(mayAdopt({ canAdopt: { allowed: false } })).toBe(true)
   })
 
-  test("the kubectl commands add and remove the one label", () => {
-    expect(kubectlLabel("shop")).toStrictEqual({
-      adopt: "kubectl label namespace shop zeabur.com/project=true",
-      unadopt: "kubectl label namespace shop zeabur.com/project-",
-    })
-  })
-
-  test("the role to ask for patches this namespace only, and the help says what else it allows", () => {
-    expect(patchRole("shop", "alice", true)).toMatch(/verbs: \["get", "patch", "zeabur-manage"\]/)
-    const yaml = patchRole("shop", "system:serviceaccount:shop:alice", false)
-    expect(yaml).toMatch(/kind: ClusterRole\n/)
-    expect(yaml).toMatch(
-      /resources: \["namespaces"\]\n\s+resourceNames: \["shop"\]\n\s+verbs: \["get", "patch"\]/,
-    )
-    expect(yaml).toMatch(/kind: ClusterRoleBinding/)
-    expect(yaml).toMatch(/kind: ServiceAccount\n\s+name: "alice"\n\s+namespace: "shop"/)
+  test("the help says what else the role allows", () => {
     expect(en["access.alsoLabels"]).toMatch(/pod-security\.kubernetes\.io/)
   })
 })
@@ -154,7 +155,14 @@ describe("the projects list", () => {
     adopted: true,
     system: false,
     origin: { apiVersion: "v1", kind: "Namespace", name },
-    health: { services: 2, healthy: 2 - failing, failing, warning: 0, progressing: 0 },
+    health: {
+      services: 2,
+      healthy: 2 - failing,
+      failing,
+      warning: 0,
+      progressing: 0,
+      worst: failing > 0 ? "fail" : "ok",
+    },
     ...extra,
   })
 
@@ -192,7 +200,6 @@ describe("a new project's name", () => {
     expect(newProjectProblem("Shop", [])).toBe("invalid")
     expect(newProjectProblem("shop-", [])).toBe("invalid")
     expect(newProjectProblem("a".repeat(64), [])).toBe("long")
-    expect(newProjectProblem("kube-tools", [])).toBe("system")
     expect(newProjectProblem("web", ["web"])).toBe("taken")
   })
 })
@@ -245,5 +252,39 @@ describe("a project's build limits", () => {
     )
     expect(said.lines.join(" ")).toMatch(/build memory and CPU/)
     expect(said.action).toBe("Save build limits")
+  })
+})
+
+describe("the order of projects", () => {
+  test("puts a project not read this time with the ones that need a look", () => {
+    const project = (name: string, fields: Partial<Schemas.ProjectSummary>) =>
+      ({ name, ...fields }) as Schemas.ProjectSummary
+    const ok = project("ok", { read: "read", health: { worst: "ok" } as Schemas.ProjectHealth })
+    const failed = project("failed", { read: "failed" })
+    expect(projectRank(failed)).toBeLessThan(projectRank(ok))
+  })
+})
+
+describe("A project's Settings parts", () => {
+  const adopted = { adopted: true, system: false, deleting: null }
+  test("group by object, with the danger zone last", () => {
+    expect(projectPartsOf(adopted, { network: true, backups: true })).toStrictEqual([
+      "project",
+      "builds",
+      "connections",
+      "backups",
+      "notifications",
+      "services",
+      "danger",
+    ])
+  })
+
+  test("leave out what the cluster can't show and what can't be removed", () => {
+    expect(
+      projectPartsOf({ ...adopted, system: true }, { network: false, backups: false }),
+    ).toStrictEqual(["project", "builds", "notifications", "services"])
+    expect(
+      projectPartsOf({ ...adopted, adopted: false }, { network: true, backups: true }),
+    ).toStrictEqual(["project"])
   })
 })

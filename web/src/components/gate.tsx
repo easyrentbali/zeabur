@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query"
+import { useQueries, useQuery } from "@tanstack/react-query"
 import { useParams } from "@tanstack/react-router"
 import { MenuItem } from "@zeabur-oss/design-system/components/menu"
 import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
@@ -7,54 +7,104 @@ import LockSimpleIcon from "~icons/ph/lock-simple"
 
 import type { Schemas } from "@/api/client"
 import { accountQuery } from "@/api/members"
-import { clusterQuery, namespaceQuery, whoamiQuery } from "@/api/queries"
+import { pageQuery } from "@/api/pages"
+import { clusterQuery, namespaceQuery } from "@/api/queries"
 import { useT } from "@/i18n"
 import { cn } from "@/lib/utils"
-import {
-  askerOf,
-  gate,
-  type ClusterRights,
-  type Gate,
-  type ProjectRights,
-  type Right,
-} from "@/model/rights"
+import { anyOpen, type Answers, type Page } from "@/model/pages"
 
-type Permission = Schemas.Permission
+type Permission = Schemas.AccessReview
 
-function useAsker() {
-  return askerOf(useQuery(whoamiQuery).data)
+/** What a control does, for the sentence that says it is closed. */
+export type Action =
+  | "deploy"
+  | "deployFromGit"
+  | "build"
+  | "changeServices"
+  | "deleteServices"
+  | "scale"
+  | "readSecrets"
+  | "changeSecrets"
+  | "changeConfig"
+  | "changeDomains"
+  | "createServices"
+  | "changeStorage"
+  | "changeDatabases"
+  | "changeObjectStorage"
+  | "backUpDatabases"
+  | "backUpVolumes"
+  | "restoreVolumes"
+  | "openTerminal"
+  | "portForward"
+  | "changeNetworkPolicies"
+  | "changeObject"
+  | "deleteObject"
+  | "changeMembers"
+  | "changeApiTokens"
+  | "changeNodes"
+  | "deleteNodes"
+  | "changeBackups"
+  | "restoreBackups"
+  | "changeDomainSuffixes"
+  | "changePublicAddresses"
+  | "changeNotifications"
+  | "testNotifications"
+  | "changeS3Destinations"
+  | "changeGitHubApp"
+  | "changeBuildLimits"
+
+/** Who can give the missing permission: a project admin or a cluster administrator. */
+export type Asked = "project" | "cluster"
+
+/** An action is open, or closed because kube-apiserver said no. */
+export type Gate = { open: true } | { open: false; action: Action; ask: Asked }
+
+const open: Gate = { open: true }
+
+/** Only a definite denial closes an action: an undecided review (another authorizer may allow it) and an
+ * answer not yet read stay open, and the plan's dry run decides. */
+export function gateOf(action: Action, permission: Permission | undefined, ask: Asked): Gate {
+  if (!permission?.denied) return open
+  return { open: false, action, ask }
 }
 
-/** Whether the person may do `right` in `project`, from the namespace's rights. */
-export function useGate(project: string | undefined, right: keyof ProjectRights): Gate {
-  const asker = useAsker()
-  const namespace = useQuery({ ...namespaceQuery(project ?? ""), enabled: Boolean(project) })
-  return gate(right, namespace.data?.can[right], asker)
+/** A change in a project: denied when the project is read-only for the person, unknown when that
+ * is not known. */
+export const projectPermission = (readOnly: boolean | null | undefined): Permission =>
+  readOnly === true ? { allowed: false, denied: true } : { allowed: readOnly === false }
+
+/** A change of one object: denied when the project is read-only or the object's own review says
+ * no. */
+export const objectPermission = (
+  readOnly: boolean | null | undefined,
+  own: Permission | undefined,
+): Permission | undefined => (readOnly === true ? { allowed: false, denied: true } : own)
+
+/** Whether the person may do `action` in `project`: a change is closed when the project is
+ * read-only for them, a read when its own review refuses it; otherwise the plan's dry run
+ * decides. */
+export function useGate(project: string | undefined, action: Action): Gate {
+  return useGates(project)(action)
 }
 
 /** `useGate` in the project of the current route, for a control deep in a page. */
-export function useHereGate(right: keyof ProjectRights): Gate {
+export function useHereGate(action: Action): Gate {
   const { project } = useParams({ strict: false }) as { project?: string }
-  return useGate(project, right)
+  return useGate(project, action)
 }
 
-/** Every project right at once, for a page with many actions. */
-export function useGates(project: string | undefined): (right: keyof ProjectRights) => Gate {
-  const asker = useAsker()
+/** Every action in a project at once, for a page with many actions. */
+export function useGates(project: string | undefined): (action: Action) => Gate {
   const namespace = useQuery({ ...namespaceQuery(project ?? ""), enabled: Boolean(project) })
-  const can = namespace.data?.can
-  return (right) => gate(right, can?.[right], asker)
+  const permission = projectPermission(namespace.data?.readOnly)
+  // A read is not closed by a read-only project; it has its own review.
+  const readSecrets = namespace.data?.canReadSecrets
+  return (action) => gateOf(action, action === "readSecrets" ? readSecrets : permission, "project")
 }
 
-/** A right from a hint another answer carries, such as the members list's `canManage`. */
-export function useHintGate(right: Right, hint: Permission | undefined): Gate {
-  return gate(right, hint, useAsker())
-}
-
-export function useClusterGate(right: keyof ClusterRights): Gate {
-  const asker = useAsker()
+export function useClusterGate(action: keyof Schemas.ClusterRights): Gate {
   const cluster = useQuery(clusterQuery)
-  return gate(right, cluster.data?.can[right], asker)
+  return gateOf(action, cluster.data?.can[action], "cluster")
 }
 
 export function useClusterAdmin(): boolean {
@@ -66,13 +116,12 @@ export function useGateReason(): (gate: Gate) => string | undefined {
   const t = useT()
   return (g) => {
     if (g.open) return undefined
-    return g.member
-      ? t("rights.needs", t(g.role === "admin" ? "account.role.admin" : "account.role.developer"))
-      : t("rights.needsRule", g.rule)
+    const action = t(`gate.action.${g.action}`)
+    return g.ask === "project" ? t("gate.askProject", action) : t("gate.askCluster", action)
   }
 }
 
-/** A control the person's role cannot use: disabled, with the role that can in a tooltip. */
+/** A control the person may not use: disabled, with the missing action in a tooltip. */
 export function GateTip({
   gate: g,
   className,
@@ -98,7 +147,7 @@ export function GateTip({
   )
 }
 
-/** A menu item the person's role cannot use: disabled, with the role that can under its label. */
+/** A menu item the person may not use: disabled, with the missing action under its label. */
 export function GatedMenuItem({
   gate: g,
   testid,
@@ -129,7 +178,7 @@ export function GatedMenuItem({
   )
 }
 
-/** One line over a form the person's role cannot change: its fields are disabled, and a field
+/** One line over a form the person may not change: its fields are disabled, and a field
  * shows no tooltip. */
 export function GateNote({ gate: g }: { gate: Gate }) {
   const reason = useGateReason()(g)
@@ -140,4 +189,14 @@ export function GateNote({ gate: g }: { gate: Gate }) {
       {reason}
     </p>
   )
+}
+
+/** Whether any of `pages` is open, and whether that is still being asked. An answer not yet known, or that the server could not give, counts as no. */
+export function usePages(pages: Page[]): { open: boolean; pending: boolean } {
+  const queries = useQueries({ queries: pages.map(pageQuery) })
+  const answers: Answers = {}
+  pages.forEach((page, i) => {
+    answers[page] = queries[i]?.data
+  })
+  return { open: anyOpen(answers, pages), pending: queries.some((query) => query.isPending) }
 }

@@ -88,6 +88,7 @@ describe("Components", () => {
 describe("installed version provenance", () => {
   const base = {
     component: "traefik",
+    running: true,
     displayName: "Traefik",
     source: "helm" as const,
     version: "42.3.0",

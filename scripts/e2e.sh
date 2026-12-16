@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Zeabur in a cluster, end to end, on the development cluster (scripts/dev-cluster.sh: Zeabur
-# Identity and Zeabur from zeabur-installer's objects, behind Traefik over HTTPS): a browser
+# Identity from its manifests and Zeabur from its chart, behind Traefik over HTTPS): a browser
 # (web/e2e/full) enrols a passkey, signs in, confirms a terminal with the passkey again, runs a
 # command, then reads and changes with admin rights; an admin invites a Developer and a Viewer,
 # who each see what their role allows. Then, from the outside: Zeabur's service account can do
@@ -29,6 +29,15 @@ finish() {
   if ((status != 0)) && [[ -s "$KUBECONFIG" ]]; then
     echo "--- failure context" >&2
     kubectl get pods,events -A -o wide >&2 || true
+    # A refused connection inside the cluster: kube-proxy rejects one to a Service with no ready
+    # endpoint, and k3s' network policy controller one to a pod no NetworkPolicy lets it reach.
+    kubectl get endpointslices,networkpolicies -A -o wide >&2 || true
+    kubectl get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name} Ready={range .status.conditions[?(@.type=="Ready")]}{.status} since {.lastTransitionTime}{end}{"\n"}{end}' >&2 || true
+    for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+      echo "--- REJECT rules on $node, with packet and byte counts" >&2
+      docker exec "$node" iptables-save -c 2>&1 | rg REJECT >&2 || true
+      docker logs "$node" 2>&1 | rg -i 'netpol|network ?polic|proxier' | tail -n 50 >&2 || true
+    done
     kubectl -n "$namespace" logs deploy/zeabur --tail=200 >&2 || true
     kubectl -n zeabur-identity logs deploy/zeabur-identity --tail=200 >&2 || true
     for context in "$state"/results/*/error-context.md; do
@@ -51,7 +60,7 @@ restarted=$(kubectl -n "$project" get deployment/talker \
 [[ -n "$restarted" ]] || { echo "error: deployment/talker was not restarted" >&2; exit 1; }
 
 # --- Zeabur's and Zeabur Proxy's own rights: none beyond what any service account has, except -----
-# --- Zeabur's pods in the terminal namespace --------------------------------------------------------
+# --- Zeabur's pods in the terminal namespace and its catalog ConfigMap -----------------------------
 # kubectl adds no groups to --as; these are the ones a service account's token carries. A name
 # no object has stands for a fresh service account, to which only the cluster's defaults apply.
 groups=(--as-group=system:serviceaccounts "--as-group=system:serviceaccounts:$namespace"
@@ -65,7 +74,9 @@ for account in zeabur zeabur-proxy; do
     exit 1
   fi
   for scope in "$namespace" default "$project" kube-system; do
-    if ! diff <(kubectl auth can-i --list -n "$scope" "${as_account[@]}") \
+    # deploy/chart/zeabur/templates/catalog.yaml
+    if ! diff <(kubectl auth can-i --list -n "$scope" "${as_account[@]}" |
+      rg -v '^configmaps +\[\] +\[zeabur-catalog\] +\[get patch\]') \
       <(kubectl auth can-i --list -n "$scope" "${as_fresh[@]}"); then
       echo "error: service account $account has rights a fresh one lacks (namespace $scope)" >&2
       exit 1
@@ -88,7 +99,126 @@ for right in "create secrets" "create rolebindings" "patch pods"; do
 done
 echo "service account zeabur: pods in zeabur-terminals only"
 
-# --- Domains of the system namespaces (crates/zeabur-installer/manifests/system-hosts.yaml) -------
+# --- An API token with Developer in the project (docs/reference/api-tokens.mdx) ----------------------
+# Made as the Members page makes one (crates/zeabur-api/src/members/), then used on its own: the
+# automation the docs show works, and nothing outside its project does.
+token_name=e2e-ci
+kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: $token_name
+  namespace: zeabur-api-tokens
+  labels: {app.kubernetes.io/managed-by: zeabur, zeabur.com/api-token: $token_name}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zeabur-api-token-$token_name
+  namespace: $project
+  labels: {app.kubernetes.io/managed-by: zeabur, zeabur.com/api-token: $token_name}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: zeabur-project-developer}
+subjects: [{kind: ServiceAccount, name: $token_name, namespace: zeabur-api-tokens}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: zeabur-api-token-$token_name
+  labels: {app.kubernetes.io/managed-by: zeabur, zeabur.com/api-token: $token_name}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: zeabur-member}
+subjects: [{kind: ServiceAccount, name: $token_name, namespace: zeabur-api-tokens}]
+YAML
+token=$(kubectl -n zeabur-api-tokens create token "$token_name" --duration=1h)
+# Its own kubeconfig: kube-apiserver's address and CA, and the token, without the admin's certificate.
+token_config="$state/api-token.kubeconfig"
+kubectl config view --raw --minify -o json | jq --arg token "$token" --arg ns "$project" '{
+  apiVersion: "v1", kind: "Config", clusters: .clusters,
+  users: [{name: "token", user: {token: $token}}],
+  contexts: [{name: "token", context: {cluster: .clusters[0].name, user: "token", namespace: $ns}}],
+  "current-context": "token"}' >"$token_config"
+kt() { KUBECONFIG="$token_config" kubectl "$@"; }
+[[ "$(kt auth whoami -o jsonpath='{.status.userInfo.username}')" == "system:serviceaccount:zeabur-api-tokens:$token_name" ]] ||
+  { echo "error: the API token is not its ServiceAccount" >&2; exit 1; }
+kt create deployment token-probe --image=busybox:1.37 --replicas=0 >/dev/null
+kt set image deployment/token-probe busybox=busybox:1.36 >/dev/null
+kt create secret generic token-probe --from-literal=LOG_LEVEL=info >/dev/null
+kt patch secret token-probe --type=merge -p '{"stringData": {"LOG_LEVEL": "debug"}}' >/dev/null
+kt set env deployment/token-probe --from=secret/token-probe >/dev/null
+kt logs deployment/talker --tail=1 >/dev/null
+kt exec deployment/talker -- true
+kt rollout restart deployment/talker >/dev/null
+wait_for "$project" kubectl -n "$project" rollout status deployment/talker --timeout=180s
+if kubectl get crd builds.builder.zeabur.com >/dev/null 2>&1; then
+  [[ "$(kt auth can-i patch builds.builder.zeabur.com)" == yes ]] ||
+    { echo "error: the API token may not build again" >&2; exit 1; }
+  for build in $(kubectl -n "$project" get builds.builder.zeabur.com -o name); do
+    kt annotate "$build" --overwrite builder.zeabur.com/rebuild="$(date -u +%Y-%m-%dT%H:%M:%SZ)" >/dev/null
+  done
+fi
+refused_token=(
+  "create namespace token-probe"
+  "-n zeabur-e2e-second get deployments"
+  "label nodes --all zeabur.com/token-probe=1"
+  "-n zeabur-api-tokens get serviceaccounts"
+  "-n zeabur-api-tokens create token $token_name"
+  "-n zeabur-api-tokens run token-probe --image=busybox:1.37"
+)
+for case in "${refused_token[@]}"; do
+  # shellcheck disable=SC2086 # each case is words
+  if out=$(kt $case 2>&1); then
+    echo "error: the API token may: $case" >&2
+    exit 1
+  fi
+  [[ "$out" == *Forbidden* || "$out" == *forbidden* ]] || { echo "error: unexpected refusal of $case: $out" >&2; exit 1; }
+done
+# zeaburctl and kubectl with the token's kubeconfig only (docs/deploy/from-outside.mdx). zeaburctl
+# up doesn't name the project: the context's namespace is the default.
+cargo build -q --locked --no-default-features -p zeaburctl --manifest-path "$root/Cargo.toml"
+zc() { KUBECONFIG="$token_config" "$root/target/debug/zeaburctl" "$@"; }
+kt create deployment token-web --image=docker.io/traefik/whoami:v1.10 --port=80 >/dev/null
+kt expose deployment token-web --port=80 >/dev/null
+wait_for "$project" kubectl -n "$project" rollout status deployment/token-web --timeout=180s
+# The port-forward a database page shows (web/src/model/databases.ts, `outside`). Not through kt:
+# $! must be the pid of kubectl itself, or kill leaves it listening.
+KUBECONFIG="$token_config" kubectl -n "$project" port-forward svc/token-web 18080:80 >"$state/connect.log" 2>&1 &
+connect=$!
+answered=
+for _ in $(seq 30); do
+  if curl -fsS http://127.0.0.1:18080/ 2>/dev/null | rg -q '^Hostname: token-web-'; then answered=1; break; fi
+  sleep 1
+done
+kill "$connect"
+wait "$connect" 2>/dev/null || true
+[[ -n "$answered" ]] || { cat "$state/connect.log" >&2; echo "error: kubectl port-forward did not reach token-web" >&2; exit 1; }
+if kubectl get crd builds.builder.zeabur.com >/dev/null 2>&1; then
+  # As saving the token's access makes it (crates/zeabur-api/src/members/access.rs).
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: zeabur-registry-zeabur-api-token-$token_name
+  namespace: zot
+  labels: {app.kubernetes.io/managed-by: zeabur, zeabur.com/api-token: $token_name}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: zeabur-registry-client}
+subjects: [{kind: ServiceAccount, name: $token_name, namespace: zeabur-api-tokens}]
+YAML
+  site=$(mktemp -d)
+  echo "FROM docker.io/traefik/whoami:v1.10" >"$site/Dockerfile"
+  zc up "$site" --service token-up --port 80 --method dockerfile
+  rm -rf "$site"
+  wait_for "$project" kubectl -n "$project" wait --for=create deployment/token-up --timeout=60s
+  wait_for "$project" kubectl -n "$project" rollout status deployment/token-up --timeout=900s
+  kubectl -n "$project" delete deployment/token-up service/token-up builds.builder.zeabur.com/token-up \
+    --ignore-not-found --wait >/dev/null
+fi
+kubectl -n "$project" delete deployment/token-probe secret/token-probe deployment/token-web service/token-web --wait >/dev/null
+kubectl delete rolebindings,clusterrolebindings -A -l "zeabur.com/api-token=$token_name" --wait >/dev/null
+kubectl -n zeabur-api-tokens delete serviceaccount "$token_name" --wait >/dev/null
+rm -f "$token_config"
+echo "API token: Developer work and zeaburctl in its project, refused elsewhere"
+
+# --- Domains of the system namespaces (the chart's templates/system-hosts.yaml) -------------------
 # A project cannot take Zeabur's or Zeabur Identity's domain, or every domain; it can use its own.
 admit() { # $1 = kind, $2 = spec as JSON
   jq -n --arg ns "$project" --arg kind "$1" --argjson spec "$2" '{kind: $kind, spec: $spec,
@@ -102,6 +232,7 @@ refused=(
   "Ingress|{\"rules\": [{\"http\": $backend}]}"
   "Ingress|{\"rules\": [{\"host\": \"*.localhost\", \"http\": $backend}]}"
   "Ingress|{\"tls\": [{\"hosts\": [\"zeabur.localhost\"]}], \"rules\": [{\"host\": \"shop.localhost\", \"http\": $backend}]}"
+  "Ingress|{\"defaultBackend\": {\"service\": {\"name\": \"talker\", \"port\": {\"number\": 80}}}}"
 )
 if kubectl get crd httproutes.gateway.networking.k8s.io >/dev/null 2>&1; then
   refused+=("HTTPRoute|{\"rules\": [{}]}" "HTTPRoute|{\"hostnames\": [\"*.localhost\"], \"rules\": [{}]}")
@@ -115,24 +246,45 @@ for case in "${refused[@]}"; do
 done
 out=$(admit Ingress "{\"rules\": [{\"host\": \"shop.localhost\", \"http\": $backend}]}") ||
   { echo "error: the cluster refused a project's own domain: $out" >&2; exit 1; }
+# Served by an HTTPRoute instead of an Ingress, Zeabur keeps its domain too.
+if kubectl get crd httproutes.gateway.networking.k8s.io >/dev/null 2>&1; then
+  helm upgrade zeabur "$root/deploy/chart/zeabur" -n "$namespace" --reuse-values --wait --timeout=180s \
+    --set ingress.enabled=false --set httpRoute.enabled=true \
+    --set-json 'httpRoute.parentRefs=[{"name": "zeabur-e2e", "namespace": "kube-system"}]' >/dev/null
+  kubectl -n "$namespace" get httproute/zeabur >/dev/null
+  [[ -z "$(kubectl -n "$namespace" get ingress -o name)" ]] ||
+    { echo "error: an Ingress is left in $namespace in HTTPRoute mode" >&2; exit 1; }
+  for case in "Ingress|{\"rules\": [{\"host\": \"zeabur.localhost\", \"http\": $backend}]}" \
+    "HTTPRoute|{\"hostnames\": [\"zeabur.localhost\"], \"rules\": [{}]}"; do
+    # A new policy takes a moment to reach the API server's admission.
+    for _ in $(seq 1 30); do
+      out=$(admit "${case%%|*}" "${case#*|}") || break
+      sleep 1
+    done
+    [[ "$out" == *zeabur-system-hosts-httproutes* ]] ||
+      { echo "error: HTTPRoute mode: ${case#*|} in $project: $out" >&2; exit 1; }
+  done
+  helm rollback zeabur -n "$namespace" --wait --timeout=180s >/dev/null
+  echo "domains: Zeabur keeps its domain behind an HTTPRoute"
+fi
 echo "domains: the system namespaces keep theirs"
 
 # --- Memory when idle -----------------------------------------------------------------------------
 # Of the `ci` build (scripts/build-image.sh); release-smoke.sh records the release build's.
-working_set=$(idle_working_set "$namespace")
-printf '{"pod_working_set_bytes": %s}\n' "$working_set" >"$state/measurements.json"
-if ((working_set > memory_budget)); then
-  echo "error: idle working set $working_set bytes exceeds 30 MiB in every reading" >&2
+anonymous=$(idle_memory "$namespace")
+printf '{"pod_anonymous_bytes": %s}\n' "$anonymous" >"$state/measurements.json"
+if ((anonymous > memory_budget)); then
+  echo "error: idle anonymous memory $anonymous bytes exceeds 30 MiB in every reading" >&2
   exit 1
 fi
 
 # --- Removal leaves the cluster as it was -----------------------------------------------------------
 [[ -z "${ZEABUR_E2E_KEEP:-}" ]] || exit 0
-# As `zeabur-installer uninstall` removes Zeabur, and the values only this cluster sets.
-wait_for kube-system kubectl -n kube-system delete helmchart.helm.cattle.io zeabur --wait --timeout=180s
-kubectl -n kube-system delete helmchartconfig.helm.cattle.io zeabur --wait
+# As docs/leave/uninstall.mdx removes a chart install.
+wait_for "$namespace" helm uninstall zeabur -n "$namespace" --wait --timeout=180s
 wait_for "$namespace" kubectl delete namespace "$namespace" --wait --timeout=180s
 wait_for zeabur-terminals kubectl wait --for=delete namespace/zeabur-terminals --timeout=180s
+wait_for zeabur-api-tokens kubectl wait --for=delete namespace/zeabur-api-tokens --timeout=180s
 kubectl delete rolebindings,clusterrolebindings -A -l app.kubernetes.io/managed-by=zeabur,zeabur.com/member --wait
 # The chart keeps the S3 destinations' namespace on purpose; the project's name is the person's.
 wait_for zeabur-s3-destinations kubectl delete namespace zeabur-s3-destinations --wait --timeout=180s

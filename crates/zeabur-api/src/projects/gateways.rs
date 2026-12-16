@@ -7,15 +7,14 @@
 
 use std::collections::BTreeMap;
 
-use axum::Json;
-use axum::extract::Path;
 use serde::Serialize;
 use utoipa::ToSchema;
-use zeabur_core::problem::{MEDIA_TYPE as PROBLEM, Problem};
 use zeabur_kube::{Cluster, ResourceRef};
+use zeabur_model::gateway::Gateway;
 use zeabur_plan::Attachable;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path};
 use crate::handlers::Person;
 
 /// A Gateway that accepts an `HTTPRoute` from the project.
@@ -66,9 +65,9 @@ pub(crate) async fn attachable<C: Cluster + ?Sized>(
     if listed.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let gateways: Vec<serde_json::Value> = listed
+    let gateways: Vec<Gateway> = listed
         .iter()
-        .filter_map(|g| serde_json::to_value(g).ok())
+        .filter_map(|g| serde_json::from_value(serde_json::to_value(g).ok()?).ok())
         .collect();
     // A listener that selects namespaces by label needs the namespace's labels; without them it
     // does not match.
@@ -86,9 +85,9 @@ pub(crate) async fn attachable<C: Cluster + ?Sized>(
 /// The Gateways a new `HTTPRoute` of the project can attach to.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/gateways", tag = "projects",
     operation_id = "listProjectGateways",
-    params(("project" = String, Path, description = "The project's namespace")),
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
     responses((status = 200, body = ProjectGateways),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+              Problems<403>))]
 pub(crate) async fn list(
     Person(cluster): Person,
     Path(project): Path<String>,

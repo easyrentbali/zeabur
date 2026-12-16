@@ -3,7 +3,7 @@ title: Permissions
 description: Compare member roles, admin accounts, and Kubernetes RBAC to check which operations each account can access and how long sign-in lasts.
 ---
 
-If you can see a project but can't read its logs, check your role in that project: a **Viewer** can only view status and events. A **Developer** can also read logs, read secrets, and deploy. Zeabur calls kube-apiserver with your identity. Kubernetes RBAC decides what you can do.
+If you can see a project but can't read its logs, check your role in that project: a **Viewer** can only view status and events. A **Developer** can also read logs, read secrets, and deploy. Zeabur OSS calls kube-apiserver with your identity. Kubernetes RBAC decides what you can do.
 
 For steps to assign member roles, see [Members](../cluster/members.mdx). When you run [`zeaburctl ui`](./zeaburctl.mdx) locally, your permissions come from kubeconfig. The Helm chart provides the member roles below, and admins bind them when inviting members.
 
@@ -23,9 +23,12 @@ For steps to assign member roles, see [Members](../cluster/members.mdx). When yo
 | Create databases, object storage, and supported backup configurations | No | Yes |
 | Deploy from Git and rebuild | No | Yes |
 | Open container terminals and add debug containers | No | Yes |
+| Connect to databases and services with `kubectl port-forward` | No | Yes |
+| Upload a folder to build with `zeaburctl up` | No | Yes |
 | Edit a project's display name, description, and icon | No | Yes |
-| Create or delete namespaces and add namespaces to or remove them from Zeabur | No | No |
+| Create or delete namespaces and add namespaces to or remove them from Zeabur OSS | No | No |
 | Edit roles, member access, nodes, and cluster components | No | No |
+| Create and manage [API tokens](./api-tokens.mdx) | No | No |
 | Restore volumes from backups (K8up) | No | Yes |
 | Configure cluster backups and restore from cluster backups | No | No |
 
@@ -47,16 +50,18 @@ The chart sets `memberRoles.enabled` to `true` by default and creates:
 - `zeabur-member`: Reads nodes, namespaces, storage classes, and PersistentVolumes whose names are known. Every member can see the names and annotations of all namespaces, so don't put secrets in project descriptions.
 - `zeabur-project-viewer`, `zeabur-project-developer`: Project roles that aggregate rules using the `zeabur.com/aggregate-to-<role>` label.
 - `zeabur-project-viewer-rules`, `zeabur-project-developer-rules`, `zeabur-project-builds-read`, `zeabur-project-builds-write`: The actual verbs and resources for the two roles above. Viewers can view builds. Developers can also deploy from Git and rebuild.
+- `zeabur-registry-client`: Gets Kubernetes Services, lists EndpointSlices, and forwards ports. Zeabur OSS binds it only in the build registry's namespace, so `zeaburctl up` can push through kube-apiserver. See [Images in the build registry](#images-in-the-build-registry).
 - The `zeabur-project-namespace` ValidatingAdmissionPolicy and its binding: Restricts which namespace fields developers can change. Requires Kubernetes 1.30 or later.
 
-The chart doesn't bind roles to anyone. When an admin invites or updates a member in Zeabur, Zeabur uses the admin's permissions to create:
+The chart doesn't bind roles to anyone. When an admin invites or updates a member in Zeabur OSS, Zeabur OSS uses the admin's permissions to create:
 
 | Object | Scope and contents |
 |---|---|
 | `ClusterRoleBinding zeabur-member-<username>` | Binds `zeabur-member` to `zeabur:<username>` |
 | `RoleBinding zeabur-member-<username>` in each project | Binds the project's developer or viewer role to the same user |
+| `RoleBinding zeabur-registry-zeabur-member-<username>` in the build registry's namespace (`zot` by default) | Binds `zeabur-registry-client` to the same user while they are a Developer in at least one project |
 
-These bindings have the labels `zeabur.com/member: <username>` and `app.kubernetes.io/managed-by: zeabur`. `zeabur-installer uninstall` deletes them too. If you remove Zeabur with `helm uninstall`, you must delete them yourself. See [Permissions after uninstalling](../leave/uninstall.mdx#member-permissions-and-admission-policies).
+These bindings have the labels `zeabur.com/member: <username>` and `app.kubernetes.io/managed-by: zeabur`. If you remove Zeabur OSS with `helm uninstall`, you must delete them yourself. See [Permissions after uninstalling](../leave/uninstall.mdx#member-permissions-and-admission-policies).
 
 When `memberRoles.enabled` is off, the chart doesn't create these roles or the namespace policy. When inviting a member, the only role choice is whether to make them an **Admin**.
 
@@ -72,7 +77,7 @@ zeabur.com/icon
 
 Developers can't change other annotations, any labels, finalizers, ownerReferences, or spec. This includes labels that control Pod Security levels and NetworkPolicy selection.
 
-This restriction doesn't apply to anyone with `zeabur-manage` permission on that namespace or `patch`/`update` permission on all namespaces. Adding an existing namespace to Zeabur or removing it therefore requires an admin or someone with these additional permissions.
+This restriction doesn't apply to anyone with `zeabur-manage` permission on that namespace or `patch`/`update` permission on all namespaces. Adding an existing namespace to Zeabur OSS or removing it therefore requires an admin or someone with these additional permissions.
 
 ## Which secrets developers can access
 
@@ -83,6 +88,28 @@ Developers can read the project's secrets, create replicas, edit workloads, and 
 The Developer role can't write RBAC objects or ServiceAccounts and has no `bind`, `escalate`, `impersonate`, `nodes/proxy`, or service/pod proxy permissions, so developers can't grant themselves more permissions.
 
 Viewers can't read secrets or logs, but they can read config files and workload configurations. They can also see passwords written directly in those places.
+
+## Images in the build registry
+
+Images in the build registry aren't separated by project. A Developer in any project can forward a port to the registry and list or pull every project's images. Nodes already pull from the registry without credentials, and a Developer can already point a service at another project's image. Pushing still needs the token a build issues for its own repository. Don't put secrets in images.
+
+A Developer who can reach the registry can also list the name of every image repository, `<project>/<service>`, through the registry's `/v2/_catalog`. The folders that `zeaburctl up` and the web interface upload, `<project>/<service>/source`, can't be read or listed. The registry has no setting that turns the list off on its own.
+
+Zeabur OSS creates the registry binding when an admin saves a member's or API token's access, and only when the registry runs in the cluster. If you install the registry later, save each Developer's access again. When a Developer's last Developer project is deleted, the binding stays until their access is next saved.
+
+## API tokens and RBAC
+
+An [API token](./api-tokens.mdx) gets roles the same way a member does. Its subject is a ServiceAccount in the `zeabur-api-tokens` namespace instead of `zeabur:<username>`:
+
+| Object | Scope and contents |
+|---|---|
+| `ClusterRoleBinding zeabur-api-token-<name>` | Binds `zeabur-member` to the ServiceAccount |
+| `RoleBinding zeabur-api-token-<name>` in each project | Binds the project's developer or viewer role to the same ServiceAccount |
+| `RoleBinding zeabur-registry-zeabur-api-token-<name>` in the build registry's namespace | Binds `zeabur-registry-client` to the same ServiceAccount while the token is a Developer in at least one project |
+
+These bindings and the ServiceAccount have the labels `zeabur.com/api-token: <name>` and `app.kubernetes.io/managed-by: zeabur`.
+
+The chart creates the `zeabur-api-tokens` namespace and grants no role in it, so only admins can create ServiceAccounts there or request tokens for them. A pod can run only as a ServiceAccount in its own namespace, and members can't create pods in `zeabur-api-tokens`, so nobody else can run a pod as a token. Zeabur OSS refuses to make `zeabur-api-tokens` a project or give anyone a role in it.
 
 ## Admin accounts and regular accounts
 
@@ -99,14 +126,14 @@ When a regular account lacks permissions, the interface says more permissions ar
 
 After a member becomes an **Admin**, they can only sign in with a passkey. Existing GitHub or Google sessions end the next time they refresh their tokens.
 
-The first admin comes from the setup link generated during installation (`zeabur-installer setup-link`). You can also invite admins or change an existing account's type from the command line:
+The first admin registers through a Zeabur Identity setup link. You can also invite admins or change an existing account's type from the command line:
 
 ```sh
 zeabur-identityctl invite --username alice --admin
 zeabur-identityctl account-type alice admin     # back to a regular account: regular
 ```
 
-Only the account type can grant the `admins` group. For details, see [Admin accounts](https://oss.zeabur.com/docs/identity/managing-users#admin-accounts) in the Zeabur Identity docs.
+Only the account type can grant the `admins` group. For details, see [Admin accounts](https://oss.zeabur.com/docs/identity/users/admin-sessions#create-and-switch-admins) in the Zeabur Identity docs.
 
 ## How long sign-in lasts
 
@@ -118,7 +145,7 @@ Regular accounts must sign in again after 1 hour of inactivity. Admin accounts a
 | Admin account, default | 5 minutes | 1 hour | 12 hours after sign-in |
 | Admin account, set to 15 minutes or AAL3 enabled | 5 minutes | 15 minutes | 12 hours after sign-in |
 
-Zeabur automatically refreshes expired tokens without asking you to use your passkey again. The 12-hour limit starts when you sign in with a passkey, GitHub, or Google. Refreshing a token doesn't extend it. The Zeabur web interface has a 1-hour idle timeout, or the shorter timeout set by Zeabur Identity.
+Zeabur OSS automatically refreshes expired tokens without asking you to use your passkey again. The 12-hour limit starts when you sign in with a passkey, GitHub, or Google. Refreshing a token doesn't extend it. The Zeabur OSS web interface has a 1-hour idle timeout, or the shorter timeout set by Zeabur Identity.
 
 Leaving the page open without interacting doesn't count as activity. After 60 seconds without interaction, automatic status refresh requests no longer count as activity, and idle time continues to accumulate.
 
@@ -135,7 +162,7 @@ Terminals stay open while in use and close after 15 minutes of inactivity.
 
 Installation can't determine whether one team or multiple teams will use the cluster, so it always starts with 1 hour. In a single-team cluster, the admin is usually the only user, so the idle timeout matches regular accounts. If multiple teams share the cluster, change the setting to 15 minutes.
 
-Neither setting has a Helm value because Zeabur Identity isn't part of the Zeabur chart. Change them on the **Settings** page or use kubectl to edit the same config file:
+Neither setting has a Helm value because Zeabur Identity isn't part of the Zeabur OSS chart. Change them on the **Settings** page or use kubectl to edit the same config file:
 
 ```sh
 kubectl -n zeabur-identity create configmap zeabur-identity-settings --from-literal=teams=multiple
@@ -148,7 +175,7 @@ If the config file or a key is missing, Zeabur Identity uses the default.
 
 With AAL3 enabled, admin accounts can only use passkeys that don't sync to other devices, such as security keys or passkeys stored on a single device. Zeabur Identity rejects synced passkeys stored in services such as iCloud Keychain or Google Password Manager at sign-in. The interface explains that the passkey syncs and that admin accounts require a security key or a passkey stored on a single device. Anyone already signed in with a synced passkey is signed out at the next token refresh.
 
-Before enabling AAL3, make sure every admin has a device-bound passkey. Zeabur won't let you enable it until you have one yourself, so you can't lock yourself out. Other admins without one won't be able to sign in after you enable it. Use `sudo zeabur-installer setup-link --username <admin> --reset` to generate a new link so they can register a security key. For steps to check each passkey, see [AAL3 for admins](https://oss.zeabur.com/docs/identity/managing-users#aal3-for-admins) in the Zeabur Identity docs.
+Before enabling AAL3, make sure every admin has a device-bound passkey. Zeabur OSS won't let you enable it until you have one yourself, so you can't lock yourself out. Other admins without one won't be able to sign in after you enable it. Generate a new Zeabur Identity setup link for each of them so they can register a security key. For steps to check each passkey, see [AAL3 for admins](https://oss.zeabur.com/docs/identity/users/admin-sessions#require-device-bound-passkeys-for-admins-aal3) in the Zeabur Identity docs.
 
 ## Using kubectl
 
@@ -159,7 +186,7 @@ By default, kubelogin stores refresh tokens in `~/.kube/cache/oidc-login`. To av
 - `--token-cache-storage=keyring`: Store tokens in the operating system's keyring.
 - `--token-cache-storage=none`: Store nothing and open the sign-in page for every kubectl command.
 
-For steps to configure kubeconfig, see [Get started](https://oss.zeabur.com/docs/identity/get-started#7-set-up-kubectl-on-your-computer) in the Zeabur Identity docs.
+To write the kubeconfig, see [Sign in with kubectl](../deploy/from-outside.mdx#sign-in-with-kubectl). The same page shows how to use zeaburctl with it.
 
 ## Checking permissions with kubectl
 
@@ -173,4 +200,4 @@ kubectl auth can-i create pods/exec --namespace shop
 kubectl auth can-i patch deployments.apps --namespace shop
 ```
 
-Zeabur uses `SelfSubjectRulesReview` to decide which operations to show in the interface. If a policy or quota rejects the operation, fix the conditions it identifies. Admin accounts must also pass admission policies.
+Zeabur OSS uses `SelfSubjectRulesReview` to decide which operations to show in the interface. If a policy or quota rejects the operation, fix the conditions it identifies. Admin accounts must also pass admission policies.

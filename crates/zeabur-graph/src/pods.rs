@@ -6,19 +6,25 @@
 //! follow.
 //!
 //! [k8s-labels]: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors
+//! [k8s-owners]: https://kubernetes.io/docs/concepts/overview/working-with-objects/owners-dependents/
 
 use std::collections::BTreeMap;
 
-use k8s_openapi::api::core::v1::{ContainerState, ContainerStateTerminated, ContainerStatus, Pod};
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
+use k8s_openapi::api::apps::v1::ReplicaSet;
+use k8s_openapi::api::core::v1::{
+    ConfigMap, ContainerState, ContainerStateTerminated, ContainerStatus, PersistentVolumeClaim,
+    Pod, PodSpec, Secret, Service as KubeService,
+};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference};
 use k8s_openapi::jiff::Timestamp;
 use zeabur_model::adapters::selector;
 use zeabur_model::{
-    ContainerStatusSummary, ContainerTermination, ContainerWaiting, Health, Origin, PodSummary,
+    ContainerStatusSummary, ContainerTermination, ContainerWaiting, Health, LocalObjectRef,
+    ObjectReference, PodCause, PodSummary, WorkloadKind, WorkloadRef,
 };
 
 use crate::snapshot::{Snapshot, name_of};
-use crate::workload::Workload;
+use crate::workload::{Workload, containers, workloads};
 
 /// The pods of `workload`, sorted by name.
 #[must_use]
@@ -31,6 +37,169 @@ pub fn pods_of(snapshot: &Snapshot, workload: Workload<'_>) -> Vec<PodSummary> {
         .collect();
     pods.sort_by(|a, b| a.name.cmp(&b.name));
     pods
+}
+
+/// An object a pod uses ([`pod_uses`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodUse {
+    /// The pod.
+    pub pod: String,
+    /// The workload whose controller chain holds the pod, when the chain resolves.
+    pub workload: Option<WorkloadRef>,
+    /// The object it uses.
+    pub object: LocalObjectRef,
+}
+
+/// What the live pods of `snapshot` use, but the pods of `except`.
+///
+/// The ConfigMaps, Secrets and claims each pod's own spec reads or mounts, and the Kubernetes
+/// Services that select it. A workload's relations come from its current pod template; a pod made
+/// on its own (`kubectl run`, a Pod manifest) has none, and an old pod of a rollout can still use
+/// what the template no longer names, so every pod counts.
+///
+/// A pod is `except`'s only when its controller `ownerReference` chain leads to `except` by uid
+/// [k8s-owners]: Pod → ReplicaSet (one of `replica_sets`) → Deployment, Pod → StatefulSet,
+/// DaemonSet or Job, Pod → Job → CronJob. Labels do not decide: a pod whose chain does not
+/// resolve, a ReplicaSet not in `replica_sets` included, uses what it uses.
+#[must_use]
+pub fn pod_uses(
+    snapshot: &Snapshot,
+    replica_sets: &[ReplicaSet],
+    except: &WorkloadRef,
+) -> Vec<PodUse> {
+    let mut out = Vec::new();
+    for pod in &snapshot.pods {
+        let workload = holder(snapshot, replica_sets, &pod.metadata);
+        if workload.as_ref() == Some(except) {
+            continue;
+        }
+        let name = name_of(&pod.metadata);
+        let labels = pod.metadata.labels.as_ref();
+        let mut objects = pod.spec.as_ref().map_or_else(Vec::new, spec_uses);
+        objects.extend(
+            snapshot
+                .services
+                .iter()
+                .filter(|service| {
+                    service
+                        .spec
+                        .as_ref()
+                        .and_then(|spec| spec.selector.as_ref())
+                        .is_some_and(|selector| {
+                            !selector.is_empty()
+                                && selector.iter().all(|(key, value)| {
+                                    labels.and_then(|labels| labels.get(key)) == Some(value)
+                                })
+                        })
+                })
+                .map(|service| LocalObjectRef::of::<KubeService>(name_of(&service.metadata))),
+        );
+        out.extend(objects.into_iter().map(|object| PodUse {
+            pod: name.to_owned(),
+            workload: workload.clone(),
+            object,
+        }));
+    }
+    out
+}
+
+/// The controller `ownerReference` of `meta`.
+fn controller(meta: &ObjectMeta) -> Option<&OwnerReference> {
+    meta.owner_references
+        .iter()
+        .flatten()
+        .find(|owner| owner.controller == Some(true))
+}
+
+/// The workload of `snapshot` that holds the pod of `meta`, by the uids of its controller chain.
+fn holder(
+    snapshot: &Snapshot,
+    replica_sets: &[ReplicaSet],
+    meta: &ObjectMeta,
+) -> Option<WorkloadRef> {
+    let owner = controller(meta)?;
+    let by_uid = |kind: WorkloadKind, uid: &str| {
+        workloads(snapshot)
+            .into_iter()
+            .find(|w| w.kind() == kind && w.meta().uid.as_deref() == Some(uid))
+            .map(Workload::reference)
+    };
+    match owner.kind.as_str() {
+        "ReplicaSet" => {
+            let set = replica_sets
+                .iter()
+                .find(|set| set.metadata.uid.as_deref() == Some(owner.uid.as_str()))?;
+            let deployment = controller(&set.metadata).filter(|o| o.kind == "Deployment")?;
+            by_uid(WorkloadKind::Deployment, &deployment.uid)
+        }
+        "StatefulSet" => by_uid(WorkloadKind::StatefulSet, &owner.uid),
+        "DaemonSet" => by_uid(WorkloadKind::DaemonSet, &owner.uid),
+        "Job" => {
+            let job = snapshot
+                .jobs
+                .iter()
+                .find(|job| job.metadata.uid.as_deref() == Some(owner.uid.as_str()))?;
+            controller(&job.metadata)
+                .filter(|o| o.kind == "CronJob")
+                .map_or_else(
+                    || by_uid(WorkloadKind::Job, &owner.uid),
+                    |cron_job| by_uid(WorkloadKind::CronJob, &cron_job.uid),
+                )
+        }
+        _ => None,
+    }
+}
+
+/// The ConfigMaps, Secrets and claims a pod spec reads or mounts.
+fn spec_uses(spec: &PodSpec) -> Vec<LocalObjectRef> {
+    let secret = |name: &str| LocalObjectRef::of::<Secret>(name);
+    let config_map = |name: &str| LocalObjectRef::of::<ConfigMap>(name);
+    let mut out = Vec::new();
+    for container in containers(spec) {
+        for from in container.env.iter().filter_map(|v| v.value_from.as_ref()) {
+            out.extend(from.secret_key_ref.as_ref().map(|r| secret(&r.name)));
+            out.extend(
+                from.config_map_key_ref
+                    .as_ref()
+                    .map(|r| config_map(&r.name)),
+            );
+        }
+        for import in container.env_from {
+            out.extend(import.secret_ref.as_ref().map(|r| secret(&r.name)));
+            out.extend(import.config_map_ref.as_ref().map(|r| config_map(&r.name)));
+        }
+    }
+    for volume in spec.volumes.iter().flatten() {
+        out.extend(
+            volume
+                .secret
+                .as_ref()
+                .and_then(|s| s.secret_name.as_deref())
+                .map(secret),
+        );
+        out.extend(volume.config_map.as_ref().map(|c| config_map(&c.name)));
+        out.extend(
+            volume
+                .persistent_volume_claim
+                .as_ref()
+                .map(|c| LocalObjectRef::of::<PersistentVolumeClaim>(&c.claim_name)),
+        );
+        for source in volume
+            .projected
+            .iter()
+            .flat_map(|p| p.sources.iter().flatten())
+        {
+            out.extend(source.secret.as_ref().map(|s| secret(&s.name)));
+            out.extend(source.config_map.as_ref().map(|c| config_map(&c.name)));
+        }
+    }
+    out.extend(
+        spec.image_pull_secrets
+            .iter()
+            .flatten()
+            .map(|s| secret(&s.name)),
+    );
+    out
 }
 
 fn owned_by(meta: &ObjectMeta, kind: &str, name: &str) -> bool {
@@ -87,12 +256,10 @@ pub fn summary(namespace: &str, pod: &Pod, now: Option<Timestamp>) -> PodSummary
             .flat_map(|spec| spec.containers.iter().map(|c| c.name.clone()))
             .collect(),
         reason: reason(statuses),
-        created: pod
-            .metadata
-            .creation_timestamp
-            .as_ref()
-            .map(|time| time.0.to_string()),
+        cause: None,
+        created_at: pod.metadata.creation_timestamp.as_ref().map(|time| time.0),
         node: pod.spec.as_ref().and_then(|spec| spec.node_name.clone()),
+        terminating: pod.metadata.deletion_timestamp.is_some(),
         container_statuses: status
             .and_then(|s| s.init_container_statuses.as_deref())
             .unwrap_or_default()
@@ -100,8 +267,15 @@ pub fn summary(namespace: &str, pod: &Pod, now: Option<Timestamp>) -> PodSummary
             .map(|c| container_status(c, true))
             .chain(statuses.iter().map(|c| container_status(c, false)))
             .collect(),
-        origin: Origin::object("Pod", name),
+        origin: ObjectReference::object("Pod", name),
     };
+    let task = pod
+        .metadata
+        .owner_references
+        .iter()
+        .flatten()
+        .any(|owner| owner.kind == "Job");
+    summary.cause = PodCause::of(summary.reason.as_deref(), task);
     summary.health = crate::health::pod_health(&summary, now);
     summary
 }
@@ -122,7 +296,7 @@ fn container_status(status: &ContainerStatus, init: bool) -> ContainerStatusSumm
         started_at: state
             .and_then(|s| s.running.as_ref())
             .and_then(|running| running.started_at.as_ref())
-            .map(|time| time.0.to_string()),
+            .map(|time| time.0),
         terminated: state.and_then(|s| s.terminated.as_ref()).map(termination),
         last_termination: status
             .last_state
@@ -136,14 +310,8 @@ fn termination(terminated: &ContainerStateTerminated) -> ContainerTermination {
     ContainerTermination {
         reason: terminated.reason.clone(),
         exit_code: terminated.exit_code,
-        started: terminated
-            .started_at
-            .as_ref()
-            .map(|time| time.0.to_string()),
-        finished: terminated
-            .finished_at
-            .as_ref()
-            .map(|time| time.0.to_string()),
+        started_at: terminated.started_at.as_ref().map(|time| time.0),
+        finished_at: terminated.finished_at.as_ref().map(|time| time.0),
         message: terminated.message.clone(),
     }
 }

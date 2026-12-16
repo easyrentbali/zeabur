@@ -1,12 +1,10 @@
 #!/usr/bin/env bash
-# Tries release artifacts as they will ship, never rebuilding them: the zeaburctl archive, and the
-# chart installed on the development cluster (scripts/dev-cluster.sh). With an image (a local
-# candidate from release-build.sh), the chart runs exactly that image, imported into the node;
-# without one, the node pulls the image the chart names, as an installation would
-# (`release.ts verify`). Run inside `nix develop` on Linux amd64 or arm64 with Docker; it uses port
-# 443 and never touches the caller's kubeconfig.
-#   scripts/release-smoke.sh dist/zeaburctl-v0.0.2-linux-arm64.tar.gz deploy/chart/zeabur zeabur:release-arm64
-#   scripts/release-smoke.sh zeaburctl-v0.0.2-linux-arm64.tar.gz oci://ghcr.io/zeabur-oss/charts/zeabur@sha256:…
+# Installs a release's zeaburctl and chart on a disposable cluster and checks that they work.
+#
+#   scripts/release-smoke.sh <zeaburctl archive> <chart> [<local image>]
+#
+# With a local image, the cluster runs that image. Without one, it pulls the image the chart names.
+# Needs Linux, Docker and port 443.
 set -euo pipefail
 
 if [[ $# != 2 && $# != 3 ]]; then
@@ -69,8 +67,8 @@ else
   image="$(helm show values "$chart" | yq '.image.repository + "@" + .image.digest')"
 fi
 
-# The chart on the development cluster, with zeabur-installer's values, Zeabur Identity, and Zeabur
-# Proxy off as the chart's default.
+# The chart on the development cluster, with the values of xtask dev-cluster, Zeabur Identity,
+# and Zeabur Proxy off as the chart's default.
 "$root/scripts/dev-cluster.sh" up --zeabur-chart "$chart" --zeabur-image "$image"
 export KUBECONFIG="$state/kubeconfig"
 running="$(kubectl -n zeabur get pods -l app.kubernetes.io/name=zeabur \
@@ -80,19 +78,20 @@ health="$(curl --fail --silent --show-error --max-time 10 --cacert "$state/tls/c
   --resolve zeabur.localhost:443:127.0.0.1 https://zeabur.localhost/api/healthz)"
 [[ "$health" == ok ]] || { echo "/api/healthz answered '$health'" >&2; exit 1; }
 
-# A local candidate is the release build: its image's size and its idle pod's working set, in the
-# run's summary when there is one. The CI jobs build with another profile (scripts/build-image.sh).
+# A local candidate is the release build: its image's size and its idle pod's anonymous memory, in
+# the run's summary when there is one. The CI jobs build with another profile
+# (scripts/build-image.sh).
 if [[ "$image" != *@sha256:* ]]; then
   size="$(docker image inspect --format '{{.Size}}' "$image")"
   echo "image $image: $size bytes"
-  working_set="$(idle_working_set zeabur)"
+  anonymous="$(idle_memory zeabur)"
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     {
       echo "### Zeabur's release build (linux/$arch)"
       echo "| Measure | Bytes |"
       echo "|---|---|"
       echo "| Image \`$image\` | $size |"
-      echo "| Pod working set when idle | $working_set |"
+      echo "| Pod anonymous memory when idle | $anonymous |"
     } >>"$GITHUB_STEP_SUMMARY"
   fi
 fi

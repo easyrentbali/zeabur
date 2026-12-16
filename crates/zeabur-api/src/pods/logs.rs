@@ -7,23 +7,24 @@
 
 use std::convert::Infallible;
 
-use axum::Json;
-use axum::extract::{Path, RawQuery};
+use axum::extract::{RawQuery, State};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use futures_util::{Stream, StreamExt as _};
 use utoipa::IntoParams;
 use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem};
 use zeabur_kube::{ClusterError, LogOptions, unavailable_log};
-use zeabur_model::Origin;
+use zeabur_model::ObjectReference;
+use zeabur_telemetry::Feature;
 
-use crate::error::{ApiError, get_read, read_problem};
-use crate::handlers::Person;
+use crate::error::{ApiError, Problems, get_read, read_problem};
+use crate::extract::{Json, Path};
+use crate::handlers::{AppState, Person};
 use crate::views::LogSnapshot;
 
 /// Which part of a container's log to read.
 ///
-/// Parsed by hand from the query string: axum's `Query` extractor would bring
-/// `serde_urlencoded` and its float formatter into the binary for five parameters.
+/// Parsed by hand from the query string: axum's `Query` extractor would bring `serde_urlencoded`
+/// and its float formatter into the binary for five parameters.
 #[derive(Debug, Default, IntoParams)]
 #[into_params(parameter_in = Query, rename_all = "camelCase")]
 pub(crate) struct LogQuery {
@@ -76,13 +77,13 @@ impl LogQuery {
         }
     }
 
-    fn origin(&self, project: &str, pod: &str) -> Origin {
-        Origin {
+    fn origin(&self, project: &str, pod: &str) -> ObjectReference {
+        ObjectReference {
             field_path: self
                 .container
                 .as_ref()
                 .map(|c| format!("spec.containers{{{c}}}")),
-            ..Origin::complete("v1", "Pod", Some(project), pod)
+            ..ObjectReference::complete("v1", "Pod", Some(project), pod)
         }
     }
 }
@@ -109,8 +110,8 @@ fn log_problem(error: ClusterError, what: &str, project: &str, pod: &str) -> Api
 /// started, has not restarted, or is gone) is a `log-unavailable` problem, never a log line.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/pods/{pod}/logs", tag = "pods",
     operation_id = "getPodLogs",
-    params(("project" = String, Path), ("pod" = String, Path), LogQuery),
-    responses((status = 200, body = LogSnapshot), (status = 403, body = Problem, content_type = PROBLEM),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), LogQuery),
+    responses((status = 200, body = LogSnapshot), Problems<403>,
               (status = 404, description = "The pod does not exist, or the log asked for cannot be read (`log-unavailable`)", body = Problem, content_type = PROBLEM)))]
 pub(crate) async fn logs(
     Person(cluster): Person,
@@ -133,11 +134,12 @@ pub(crate) async fn logs(
 /// `error` event with a problem (JSON) when the stream fails, after which it ends.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/pods/{pod}/logs/follow", tag = "pods",
     operation_id = "followPodLogs",
-    params(("project" = String, Path), ("pod" = String, Path), LogQuery),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), LogQuery),
     responses((status = 200, content_type = "text/event-stream", body = String),
-              (status = 403, body = Problem, content_type = PROBLEM),
+              Problems<403>,
               (status = 404, description = "The pod does not exist, or the log asked for cannot be read (`log-unavailable`)", body = Problem, content_type = PROBLEM)))]
 pub(crate) async fn follow_logs(
+    State(state): State<AppState>,
     Person(cluster): Person,
     Path((project, pod)): Path<(String, String)>,
     RawQuery(query): RawQuery,
@@ -148,6 +150,9 @@ pub(crate) async fn follow_logs(
         .follow_pod_logs(&project, &pod, &query.options())
         .await
         .map_err(|e| log_problem(e, &what, &project, &pod))?;
+    if let Some(used) = &state.used {
+        used(Feature::LogsViewed);
+    }
     let events = lines.scan(false, move |failed, line| {
         if *failed {
             return std::future::ready(None);

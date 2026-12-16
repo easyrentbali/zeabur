@@ -4,19 +4,20 @@
 //! | Route | What it does |
 //! |---|---|
 //! | `GET /api/v1/cluster/s3-destinations` | the destinations, without their keys, and what the person may do with them |
-//! | `POST /api/v1/cluster/s3-destinations/plan` | what saving or removing a destination writes, and a token; writes nothing |
-//! | `POST /api/v1/cluster/s3-destinations/apply` | carries out that plan by its token |
+//! | `POST /api/v1/cluster/s3-destinations/plan` | what saving or removing a destination writes; writes nothing |
+//! | `POST /api/v1/cluster/s3-destinations/apply` | writes those writes, as the plan returned them |
 //!
 //! A destination is two objects named after it in the namespace [`NAMESPACE`], both labelled
-//! [`LABEL`]: a ConfigMap with the endpoint, the bucket, the region and the folder, and a Secret
-//! with the keys (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`). Everything is read and written as
-//! the person, so RBAC in that namespace decides who may register a destination and who may use
-//! its keys. Zeabur's chart lets everyone signed in read the ConfigMaps there, and nobody the
-//! Secrets.
+//! [`LABEL`]: a ConfigMap with the endpoint, the bucket, the region, the folder and the CA
+//! certificates of a store whose certificate a private CA signs, and a Secret with the keys
+//! (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`). Everything is read and written as the person, so
+//! RBAC in that namespace decides who may register a destination and who may use its keys. Zeabur's
+//! chart lets everyone signed in read the ConfigMaps there, and nobody the Secrets.
 //!
-//! The list is only a picker. A backup never reads a destination: a plan copies the keys into a
-//! Secret of the backup's own namespace (`open` and `keys`), labels that Secret with [`LABEL`] and
-//! the destination's name, and names the keys that hold them in the annotation [`KEYS`]. Backups
+//! The list is only a picker. A backup never reads a destination: a plan writes a copy of the keys
+//! into a Secret of the backup's own namespace ([`zeabur_plan::Change::CopyS3Keys`]), labels that
+//! Secret with [`LABEL`] and the destination's name, and names the keys that hold them in the
+//! annotation [`KEYS`]; the apply reads the keys as the person (`keys`) and writes them. Backups
 //! keep running when Zeabur or the list is removed.
 //!
 //! A plan that changes a destination's keys finds the copies with one list of Secrets in every
@@ -24,46 +25,38 @@
 //! Secrets. It names the other copies, and says when the person may not list Secrets in every
 //! namespace, so copies were not looked for.
 //!
-//! The plan token is sealed, so the keys a person types travel in it unreadable. It binds the
-//! person, the request and the `resourceVersion` of every object the plan reads. Apply reads
-//! them again, refuses when one moved, dry-runs every write, then writes. A plan's YAML never
-//! holds a key.
+//! The plan returns its writes and the apply sends them back (see [`crate::writes`]): each patch
+//! tests the `resourceVersion` the plan read, so kube-apiserver refuses a write to an object that
+//! changed since, and the apply refuses a write outside the destinations and their copies. A
+//! plan's YAML never holds a key.
 
 use std::collections::BTreeMap;
 
-use axum::Json;
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::ToSchema;
-use zeabur_core::problem::{Denied, Kind, MEDIA_TYPE as PROBLEM, Problem};
-use zeabur_kube::k8s_openapi::jiff::Timestamp;
-use zeabur_kube::{
-    Cluster, ClusterExt as _, DynamicObject, ObjectTarget, Preconditions, ResourceRef, WriteBody,
-    WriteRequest,
-};
-use zeabur_model::Origin;
+use zeabur_core::dns::is_dns_label;
+use zeabur_core::problem::{Denied, Kind, Problem, Status};
+use zeabur_kube::k8s_openapi::api::core::v1::{ConfigMap, Namespace, Secret};
+use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use zeabur_kube::{Cluster, ClusterExt as _, DynamicObject, ResourceRef};
+use zeabur_model::kernel::s3::{is_bucket_name, is_ca_bundle};
+use zeabur_model::{AccessReview, ObjectReference};
 use zeabur_modules::velero::cluster as v;
-use zeabur_plan::{Change, CopyS3KeysChange, PlanRequest};
+use zeabur_plan::{Change, PlanRequest, Write};
 
-use crate::error::{ApiError, get_read, list_read, read_problem};
+use crate::error::{ApiError, Problems, get_read, list_read, read_problem, to_json};
+use crate::extract::Json;
 use crate::handlers::{AppState, Person};
-use crate::plan_token::{self as token, LIFETIME_SECONDS, TokenError};
-use crate::projects::namespace::Permission;
-use crate::projects::writes::token_problem;
-use crate::views::UnreadableView;
+use crate::writes::{ClusterWrite, WriteTarget};
 
 /// The namespace the destinations are kept in.
 pub const NAMESPACE: &str = "zeabur-s3-destinations";
-/// The label of a destination's objects, and the annotation of a Secret its keys were copied
-/// into; the value is the destination's name.
-pub const LABEL: &str = "zeabur.com/s3-destination";
-/// The annotation of a copy that names the keys holding the access key ID and the secret access
-/// key, `ID,SECRET`; one key holds an AWS shared credentials file.
-pub const KEYS: &str = "zeabur.com/s3-destination-keys";
+pub use zeabur_model::kernel::s3::{KEYS, LABEL};
 const ACCESS_KEY_ID: &str = "AWS_ACCESS_KEY_ID";
 const SECRET_ACCESS_KEY: &str = "AWS_SECRET_ACCESS_KEY";
-const PREFIX: &str = "s3d1.";
+const CA_CERT: &str = "caCert";
 const HIDDEN: &str = "(hidden)";
 
 /// The cluster's S3 destinations.
@@ -75,11 +68,11 @@ pub struct S3Destinations {
     /// The destinations, by name.
     pub items: Vec<S3Destination>,
     /// Whether the person may add, change and remove destinations.
-    pub can_change: Permission,
+    pub can_change: AccessReview,
     /// Whether the person may read the keys, which copying them into a project needs.
-    pub can_use_keys: Permission,
+    pub can_use_keys: AccessReview,
     /// What could not be read.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
 }
 
 /// One S3 destination, without its keys.
@@ -96,8 +89,11 @@ pub struct S3Destination {
     pub region: String,
     /// A folder in the bucket that backups go under; empty for the bucket's root.
     pub prefix: String,
+    /// The CA certificates, in PEM, that the store's certificate chains to; empty to trust the
+    /// system's.
+    pub ca_cert: String,
     /// The ConfigMap.
-    pub origin: Origin,
+    pub origin: ObjectReference,
 }
 
 /// A destination's fields, and its keys.
@@ -105,10 +101,12 @@ pub struct S3Destination {
 #[serde(rename_all = "camelCase")]
 pub struct S3DestinationFields {
     /// Its name: lower-case letters, digits and `-`, at most 63.
+    #[schema(max_length = 63, pattern = "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")]
     pub name: String,
     /// The S3-compatible endpoint, `https://…`.
     pub endpoint: String,
     /// The bucket.
+    #[schema(pattern = "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")]
     pub bucket: String,
     /// The region.
     #[serde(default)]
@@ -116,6 +114,11 @@ pub struct S3DestinationFields {
     /// A folder in the bucket.
     #[serde(default)]
     pub prefix: String,
+    /// The CA certificates in PEM that the store's certificate chains to, such as a self-hosted
+    /// `MinIO`'s own CA; empty to trust the system's.
+    #[serde(default)]
+    #[schema(max_length = 65536)]
+    pub ca_cert: String,
     /// The access key ID; empty with the secret to keep the keys the destination has.
     #[serde(default)]
     pub access_key_id: String,
@@ -137,48 +140,13 @@ pub enum S3DestinationsPlanRequest {
     },
 }
 
-/// What a write does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum S3DestinationWriteAction {
-    /// Creates the object.
-    Create,
-    /// Changes it.
-    Patch,
-    /// Deletes it.
-    Delete,
-}
-
-/// One object a plan writes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct S3DestinationWrite {
-    /// What it does.
-    pub action: S3DestinationWriteAction,
-    /// The object's kind.
-    pub kind: String,
-    /// Its name.
-    pub name: String,
-    /// Its namespace; empty for a Namespace.
-    pub namespace: String,
-    /// The object as it is, YAML; absent for a creation and for a Secret.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before_yaml: Option<String>,
-    /// The object as it will be, YAML, a Secret's values hidden; absent for a deletion.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after_yaml: Option<String>,
-}
-
-/// A plan, and the token that applies it.
+/// A plan.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct S3DestinationsPlan {
-    /// Send this to `apply` to carry out exactly this plan.
-    pub token: String,
-    /// When the token stops working, RFC 3339.
-    pub expires_at: String,
-    /// The writes, in order; empty when nothing changes.
-    pub writes: Vec<S3DestinationWrite>,
+    /// The writes, in order; empty when nothing changes. Send them to `apply` unchanged. A
+    /// Secret outside [`NAMESPACE`] is a copy of the keys.
+    pub writes: Vec<ClusterWrite>,
     /// Copies of the keys that the plan leaves with the old keys.
     pub kept_copies: Vec<KeptCopy>,
     /// The person may not list Secrets in every namespace, so the plan did not look for copies.
@@ -208,11 +176,13 @@ pub enum CopyKept {
     UnknownKeys,
 }
 
-/// The token of a plan to apply.
+/// A plan to carry out.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct S3DestinationsApply {
-    /// The token `plan` returned.
-    pub token: String,
+    /// The request the plan was made from.
+    pub request: S3DestinationsPlanRequest,
+    /// The writes the plan returned.
+    pub writes: Vec<ClusterWrite>,
 }
 
 /// What an apply wrote.
@@ -222,60 +192,61 @@ pub struct S3DestinationsApplied {
     pub written: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Claims {
-    person: String,
-    groups: Vec<String>,
-    request: S3DestinationsPlanRequest,
-    versions: BTreeMap<String, String>,
-    expires_at: i64,
+fn namespaces() -> ResourceRef {
+    ResourceRef::of::<Namespace>()
 }
 
-fn resource(kind: &str) -> ResourceRef {
-    match kind {
-        "Secret" => ResourceRef::new("", "v1", "secrets", "Secret"),
-        "Namespace" => ResourceRef::new("", "v1", "namespaces", "Namespace"),
-        _ => ResourceRef::new("", "v1", "configmaps", "ConfigMap"),
-    }
+fn config_maps() -> ResourceRef {
+    ResourceRef::of::<ConfigMap>()
+}
+
+fn secrets() -> ResourceRef {
+    ResourceRef::of::<Secret>()
 }
 
 fn invalid(detail: &str) -> ApiError {
     ApiError::from(Problem::new(Kind::Invalid, detail))
 }
 
-fn right(verb: &str, plural: &str, name: Option<&str>) -> Denied {
-    Denied {
-        verb: verb.to_owned(),
-        group: String::new(),
-        resource: plural.to_owned(),
-        name: name.map(str::to_owned),
-        namespace: Some(NAMESPACE.to_owned()),
-    }
+async fn permission(cluster: &dyn Cluster, verb: &str, plural: &str) -> AccessReview {
+    AccessReview::from(
+        cluster
+            .review_access(&Denied::new(verb, "", plural, Some(NAMESPACE), None))
+            .await,
+    )
 }
 
-async fn permission(cluster: &dyn Cluster, verb: &str, plural: &str) -> Permission {
-    match cluster.review_access(&right(verb, plural, None)).await {
-        Ok(true) => Permission::Allowed,
-        Ok(false) => Permission::Denied,
-        Err(_) => Permission::Unknown,
-    }
+/// The `data` of a ConfigMap or a Secret, as the object holds it.
+#[derive(Deserialize)]
+struct DataView {
+    #[serde(default)]
+    data: BTreeMap<String, String>,
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port answers the ConfigMap and Secret as objects"
+)]
+fn data_of(object: &DynamicObject) -> BTreeMap<String, String> {
+    DataView::deserialize(&object.data).map_or_default(|view| view.data)
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port answers the ConfigMap and Secret as objects"
+)]
 fn text(object: &DynamicObject, key: &str) -> String {
-    object
-        .data
-        .pointer(&format!("/data/{key}"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
+    data_of(object).remove(key).unwrap_or_default()
 }
 
-fn labelled(
-    meta: &zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta,
-) -> bool {
+fn labelled(meta: &ObjectMeta) -> bool {
     meta.labels.as_ref().is_some_and(|l| l.contains_key(LABEL))
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port answers the ConfigMap and Secret as objects"
+)]
 fn destination(object: &DynamicObject) -> Option<S3Destination> {
     if !labelled(&object.metadata) {
         return None;
@@ -286,7 +257,8 @@ fn destination(object: &DynamicObject) -> Option<S3Destination> {
         bucket: text(object, "bucket"),
         region: text(object, "region"),
         prefix: text(object, "prefix"),
-        origin: Origin::complete("v1", "ConfigMap", Some(NAMESPACE), &name),
+        ca_cert: text(object, CA_CERT),
+        origin: ObjectReference::complete("v1", "ConfigMap", Some(NAMESPACE), &name),
         name,
     })
 }
@@ -296,14 +268,11 @@ fn destination(object: &DynamicObject) -> Option<S3Destination> {
 #[utoipa::path(get, path = "/api/v1/cluster/s3-destinations", tag = "cluster",
     operation_id = "getS3Destinations",
     responses((status = 200, body = S3Destinations),
-              (status = 401, body = Problem, content_type = PROBLEM)))]
+              Problems<401>))]
 pub(crate) async fn get(Person(cluster): Person) -> Result<Json<S3Destinations>, ApiError> {
     let cluster = cluster.as_ref();
     let mut unreadable = Vec::new();
-    let mut items = match cluster
-        .list_kind(&resource("ConfigMap"), Some(NAMESPACE))
-        .await
-    {
+    let mut items = match cluster.list_kind(&config_maps(), Some(NAMESPACE)).await {
         Ok(objects) => objects.iter().filter_map(destination).collect(),
         Err(error) => {
             let refusal = error
@@ -322,7 +291,7 @@ pub(crate) async fn get(Person(cluster): Person) -> Result<Json<S3Destinations>,
         items,
         can_change,
         can_use_keys: permission(cluster, "get", "secrets").await,
-        unreadable,
+        errors: unreadable,
     }))
 }
 
@@ -358,40 +327,76 @@ pub(crate) async fn keys(cluster: &dyn Cluster, name: &str) -> Result<(String, S
         })
 }
 
+/// The CA certificates of destination `name`, read as the person, empty when it trusts the
+/// system's, and the resource version of the ConfigMap that holds them.
+///
+/// # Errors
+///
+/// `403` naming the read when the person may not read the destination, `404` when it does not
+/// exist.
+pub(crate) async fn ca_cert(
+    cluster: &dyn Cluster,
+    name: &str,
+) -> Result<(String, String), ApiError> {
+    let found = cluster
+        .find_object(&config_maps(), Some(NAMESPACE), name)
+        .await
+        .map_err(|e| {
+            read_problem(
+                e,
+                &format!("S3 destination {name}"),
+                get_read("", "configmaps", Some(NAMESPACE), name),
+            )
+        })?;
+    let object = found.filter(|o| labelled(&o.metadata)).ok_or_else(|| {
+        ApiError::from(Problem::new(
+            Kind::NotFound,
+            format!("There is no S3 destination named {name}."),
+        ))
+    })?;
+    let version = object.metadata.resource_version.clone().unwrap_or_default();
+    Ok((text(&object, CA_CERT), version))
+}
+
 /// The destination a Secret's keys were copied from, by its label.
-pub(crate) fn copied_from(
-    meta: &zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta,
-) -> Option<String> {
+pub(crate) fn copied_from(meta: &ObjectMeta) -> Option<String> {
     meta.labels.as_ref()?.get(LABEL).cloned()
 }
 
-/// Marks `object`, a Secret to create, as a copy of `destination` with the keys in `keys`.
-pub(crate) fn mark(object: &mut Value, destination: &str, keys: &str) {
-    set(
-        object,
-        &["metadata", "labels", LABEL],
-        destination.to_owned(),
-    );
-    set(object, &["metadata", "annotations", KEYS], keys.to_owned());
+/// Marks `secret`, a Secret to create, as a copy of `destination` with the keys in `keys`.
+pub(crate) fn mark(secret: &mut Secret, destination: &str, keys: &str) {
+    let meta = &mut secret.metadata;
+    meta.labels
+        .get_or_insert_default()
+        .insert(LABEL.to_owned(), destination.to_owned());
+    meta.annotations
+        .get_or_insert_default()
+        .insert(KEYS.to_owned(), keys.to_owned());
 }
 
-/// The JSON Patch operations that mark the Secret `existing` as a copy of `destination` with the
-/// keys in `keys`, or remove the marks when `destination` is `None`.
-pub(crate) fn mark_ops(existing: &Value, destination: Option<&str>, keys: &str) -> Vec<Value> {
+/// The JSON Patch operations that mark the Secret with the metadata `existing` as a copy of
+/// `destination` with the keys in `keys`, or remove the marks when `destination` is `None`. The
+/// operations are the patch body, so they are `Value`s: an edge of this module.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
+pub(crate) fn mark_ops(existing: &ObjectMeta, destination: Option<&str>, keys: &str) -> Vec<Value> {
     let mut ops = Vec::new();
-    for (field, key, value) in [
-        ("labels", LABEL, destination),
-        ("annotations", KEYS, destination.map(|_| keys)),
+    for (field, key, value, current) in [
+        ("labels", LABEL, destination, &existing.labels),
+        (
+            "annotations",
+            KEYS,
+            destination.map(|_| keys),
+            &existing.annotations,
+        ),
     ] {
-        let mut map = existing
-            .pointer(&format!("/metadata/{field}"))
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
+        let mut map = current.clone().unwrap_or_default();
         let before = map.clone();
         match value {
             Some(value) => {
-                map.insert(key.to_owned(), Value::String(value.to_owned()));
+                map.insert(key.to_owned(), value.to_owned());
             }
             None => {
                 map.remove(key);
@@ -404,140 +409,23 @@ pub(crate) fn mark_ops(existing: &Value, destination: Option<&str>, keys: &str) 
     ops
 }
 
-/// `request` with each `copyS3Keys` change opened into the `create` of its Secret, with the
-/// destination's keys read as the person; the request as it is when it has none.
+/// Refuses `request` when the person may not read the keys of a destination it copies, so a
+/// plan the apply cannot carry out is not offered. The keys read are dropped; the apply reads them
+/// again.
 ///
 /// # Errors
 ///
-/// What [`keys`] refuses, and `422` for an object that is not a Secret.
-pub(crate) async fn open(
+/// What [`keys`] refuses.
+pub(crate) async fn check_copies(
     cluster: &dyn Cluster,
-    request: PlanRequest,
-) -> Result<PlanRequest, ApiError> {
-    let mut changes = Vec::with_capacity(request.changes.len());
-    for change in request.changes {
-        changes.push(match change {
-            Change::CopyS3Keys(copy) => Change::Create {
-                object: copied(cluster, copy).await?,
-                yaml: None,
-            },
-            other @ (Change::Env { .. }
-            | Change::Data { .. }
-            | Change::AddDomain { .. }
-            | Change::RenameDomain { .. }
-            | Change::RemoveDomain { .. }
-            | Change::Redirect(_)
-            | Change::BasicAuth(_)
-            | Change::ErrorPageHtml(_)
-            | Change::PageServer(_)
-            | Change::Template(_)
-            | Change::ErrorPages(_)
-            | Change::IpAllow(_)
-            | Change::EgressLimit(_)
-            | Change::Maintenance(_)
-            | Change::Certificate(_)
-            | Change::EnvImport(_)
-            | Change::PublicPort(_)
-            | Change::Restart { .. }
-            | Change::Rollback { .. }
-            | Change::ExpandVolume { .. }
-            | Change::LabelVolume(_)
-            | Change::AddVolume { .. }
-            | Change::EditMount { .. }
-            | Change::RemoveVolume { .. }
-            | Change::SwapClaim { .. }
-            | Change::Probe { .. }
-            | Change::ConfigReload { .. }
-            | Change::Image { .. }
-            | Change::Rebuild { .. }
-            | Change::UploadToken { .. }
-            | Change::ArchiveDigest { .. }
-            | Change::BuildOptions(_)
-            | Change::AutoUpdate { .. }
-            | Change::Scale { .. }
-            | Change::Resources { .. }
-            | Change::SecurityProfile { .. }
-            | Change::Edit { .. }
-            | Change::Create { .. }
-            | Change::CreateUploadService(_)
-            | Change::DeployKey { .. }
-            | Change::Delete { .. }
-            | Change::Adopt
-            | Change::Unadopt
-            | Change::DeleteProject
-            | Change::CreateProject { .. }
-            | Change::Details { .. }
-            | Change::BuildLimits { .. }
-            | Change::ScheduleTask { .. }
-            | Change::RunTask { .. }
-            | Change::EditTask { .. }
-            | Change::DebugContainer { .. }
-            | Change::ClusterTools) => other,
-        });
-    }
-    Ok(PlanRequest { changes })
-}
-
-/// Sets the string at `path` in `object`, making the maps on the way; a field on the way that is
-/// not a map is replaced.
-pub(crate) fn set(object: &mut Value, path: &[&str], value: String) {
-    let Some((last, parents)) = path.split_last() else {
-        return;
-    };
-    let mut at = object;
-    for key in parents {
-        if !at.get(*key).is_some_and(Value::is_object)
-            && let Some(map) = at.as_object_mut()
-        {
-            map.insert((*key).to_owned(), json!({}));
+    request: &PlanRequest,
+) -> Result<(), ApiError> {
+    for change in &request.changes {
+        if let Change::CopyS3Keys(copy) = change {
+            keys(cluster, &copy.destination).await?;
         }
-        let Some(next) = at.get_mut(*key) else {
-            return;
-        };
-        at = next;
     }
-    if let Some(map) = at.as_object_mut() {
-        map.insert((*last).to_owned(), Value::String(value));
-    }
-}
-
-async fn copied(cluster: &dyn Cluster, copy: CopyS3KeysChange) -> Result<Value, ApiError> {
-    let CopyS3KeysChange {
-        destination,
-        mut object,
-        access_key_id,
-        secret_access_key,
-    } = copy;
-    if object.get("kind").and_then(Value::as_str) != Some("Secret") {
-        return Err(invalid("The keys of an S3 destination go into a Secret."));
-    }
-    let (access, secret) = keys(cluster, &destination).await?;
-    mark(
-        &mut object,
-        &destination,
-        &format!("{access_key_id},{secret_access_key}"),
-    );
-    set(&mut object, &["stringData", &access_key_id], access);
-    set(&mut object, &["stringData", &secret_access_key], secret);
-    Ok(object)
-}
-
-fn dns_label(name: &str) -> bool {
-    (1..=63).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !name.starts_with('-')
-        && !name.ends_with('-')
-}
-
-fn bucket_name(bucket: &str) -> bool {
-    (3..=63).contains(&bucket.len())
-        && bucket
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-        && bucket.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && bucket.ends_with(|c: char| c.is_ascii_alphanumeric())
+    Ok(())
 }
 
 /// What is wrong with `fields`, in words for the person.
@@ -546,128 +434,145 @@ fn fields_problem(fields: &S3DestinationFields) -> Option<&'static str> {
     let host = endpoint
         .strip_prefix("https://")
         .or_else(|| endpoint.strip_prefix("http://"));
-    if !dns_label(&fields.name) {
+    if !is_dns_label(&fields.name) {
         Some(
             "A name has lower-case letters, digits and -, at most 63, and starts with a letter or digit.",
         )
     } else if host.is_none_or(|h| h.is_empty() || h.contains(char::is_whitespace)) {
         Some("The endpoint starts with https:// or http://.")
-    } else if !bucket_name(fields.bucket.trim()) {
+    } else if !is_bucket_name(fields.bucket.trim()) {
         Some("A bucket name has 3 to 63 lower-case letters, digits, dots and -.")
     } else if fields.prefix.contains("..") || fields.prefix.contains(char::is_whitespace) {
         Some("A folder has no spaces and no ..")
+    } else if !fields.ca_cert.trim().is_empty() && !is_ca_bundle(&fields.ca_cert) {
+        Some(CA_PROBLEM)
     } else {
         None
     }
 }
 
-fn config_map(fields: &S3DestinationFields) -> Value {
+/// Why a CA bundle is refused, in words for the person.
+pub(crate) const CA_PROBLEM: &str = "A CA certificate is one or more PEM blocks that start with \
+     -----BEGIN CERTIFICATE-----, 64 KiB at most.";
+
+fn meta(name: &str) -> ObjectMeta {
+    ObjectMeta {
+        name: Some(name.to_owned()),
+        namespace: Some(NAMESPACE.to_owned()),
+        labels: Some(BTreeMap::from([(LABEL.to_owned(), name.to_owned())])),
+        ..ObjectMeta::default()
+    }
+}
+
+fn config_map(fields: &S3DestinationFields) -> ConfigMap {
     let mut data = BTreeMap::from([
         ("endpoint", fields.endpoint.trim().trim_end_matches('/')),
         ("bucket", fields.bucket.trim()),
     ]);
     let region = fields.region.trim();
     let prefix = fields.prefix.trim().trim_matches('/');
+    let ca_cert = fields.ca_cert.trim();
     if !region.is_empty() {
         data.insert("region", region);
     }
     if !prefix.is_empty() {
         data.insert("prefix", prefix);
     }
-    json!({
-        "apiVersion": "v1",
-        "kind": "ConfigMap",
-        "metadata": {"name": fields.name, "namespace": NAMESPACE,
-                     "labels": {LABEL: fields.name}},
-        "data": data,
-    })
-}
-
-fn secret(name: &str, access: &str, secret: &str) -> Value {
-    json!({
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "metadata": {"name": name, "namespace": NAMESPACE, "labels": {LABEL: name}},
-        "type": "Opaque",
-        "stringData": {ACCESS_KEY_ID: access, SECRET_ACCESS_KEY: secret},
-    })
-}
-
-struct Planned {
-    target: ObjectTarget,
-    body: WriteBody,
-    action: S3DestinationWriteAction,
-    before: Option<Value>,
-    shown: Option<Value>,
-}
-
-fn target(kind: &str, namespace: &str, name: &str) -> ObjectTarget {
-    ObjectTarget {
-        api_version: "v1".to_owned(),
-        kind: kind.to_owned(),
-        plural: resource(kind).resource,
-        namespace: namespace.to_owned(),
-        name: name.to_owned(),
+    if !ca_cert.is_empty() {
+        data.insert(CA_CERT, ca_cert);
+    }
+    ConfigMap {
+        metadata: meta(&fields.name),
+        data: Some(
+            data.into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        ),
+        ..ConfigMap::default()
     }
 }
 
-fn own(kind: &str, name: &str) -> ObjectTarget {
-    target(kind, if kind == "Namespace" { "" } else { NAMESPACE }, name)
-}
-
-fn version(object: Option<&Value>) -> String {
-    object
-        .and_then(|o| o.pointer("/metadata/resourceVersion"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
-}
-
-fn create(kind: &str, name: &str, body: Value, shown: Value) -> Planned {
-    Planned {
-        target: own(kind, name),
-        body: WriteBody::Create(body),
-        action: S3DestinationWriteAction::Create,
-        before: None,
-        shown: Some(shown),
-    }
-}
-
-fn patch(kind: &str, before: &Value, path: &str, value: &Value, shown: Value) -> Planned {
-    let name = before
-        .pointer("/metadata/name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    Planned {
-        target: own(kind, name),
-        body: WriteBody::JsonPatch(json!([
-            {"op": "test", "path": "/metadata/resourceVersion", "value": version(Some(before))},
-            {"op": "add", "path": path, "value": value},
+fn secret(name: &str, access: &str, secret: &str) -> Secret {
+    Secret {
+        metadata: meta(name),
+        type_: Some("Opaque".to_owned()),
+        string_data: Some(BTreeMap::from([
+            (ACCESS_KEY_ID.to_owned(), access.to_owned()),
+            (SECRET_ACCESS_KEY.to_owned(), secret.to_owned()),
         ])),
-        action: S3DestinationWriteAction::Patch,
-        before: (kind != "Secret").then(|| before.clone()),
-        shown: Some(shown),
+        ..Secret::default()
     }
 }
 
-fn delete(kind: &str, before: &Value) -> Planned {
-    let field = |pointer: &str| {
-        before
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+fn own(resource: &ResourceRef, name: &str) -> WriteTarget {
+    let namespace = if *resource == namespaces() {
+        ""
+    } else {
+        NAMESPACE
     };
-    Planned {
-        target: own(kind, &field("/metadata/name").unwrap_or_default()),
-        body: WriteBody::Delete(Preconditions {
-            uid: field("/metadata/uid"),
-            resource_version: field("/metadata/resourceVersion"),
-            grace_period_seconds: None,
-        }),
-        action: S3DestinationWriteAction::Delete,
-        before: (kind != "Secret").then(|| before.clone()),
-        shown: None,
+    WriteTarget::of(resource, namespace, name)
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port answers the ConfigMap and Secret as objects"
+)]
+fn version(object: Option<&DynamicObject>) -> String {
+    object
+        .and_then(|o| o.metadata.resource_version.clone())
+        .unwrap_or_default()
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
+fn create(resource: &ResourceRef, name: &str, body: Value, shown: &Value) -> ClusterWrite {
+    ClusterWrite::create(own(resource, name), body, shown)
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
+fn patch(
+    resource: &ResourceRef,
+    before: &DynamicObject,
+    path: &str,
+    value: &Value,
+    shown: &Value,
+) -> Result<ClusterWrite, ApiError> {
+    let name = before.metadata.name.as_deref().unwrap_or_default();
+    let operations = vec![
+        json!({"op": "test", "path": "/metadata/resourceVersion", "value": version(Some(before))}),
+        json!({"op": "add", "path": path, "value": value}),
+    ];
+    let before = (!resource.is_secret())
+        .then(|| to_json(before))
+        .transpose()?;
+    Ok(ClusterWrite::new(
+        own(resource, name),
+        Write::Patch { operations },
+        before.as_ref(),
+        Some(shown),
+    ))
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
+fn delete(resource: &ResourceRef, before: &DynamicObject) -> Result<ClusterWrite, ApiError> {
+    let metadata = &before.metadata;
+    let mut write = ClusterWrite::delete(
+        own(resource, metadata.name.as_deref().unwrap_or_default()),
+        metadata.uid.clone(),
+        metadata.resource_version.clone(),
+    );
+    if !resource.is_secret() {
+        write.before_yaml = crate::writes::yaml(&to_json(before)?);
     }
+    Ok(write)
 }
 
 /// A copy of a destination's keys in another namespace.
@@ -684,10 +589,7 @@ struct Copy {
 /// The copies of a destination's keys; `None` when the person may not list Secrets in every
 /// namespace.
 async fn copies(cluster: &dyn Cluster, name: &str) -> Result<Option<Vec<Copy>>, ApiError> {
-    let found = match cluster
-        .list_labelled(&resource("Secret"), None, LABEL, name)
-        .await
-    {
+    let found = match cluster.list_labelled(&secrets(), None, LABEL, name).await {
         Ok(found) => found,
         Err(error) if error.is_refused() => return Ok(None),
         Err(error) => {
@@ -708,13 +610,7 @@ async fn copies(cluster: &dyn Cluster, name: &str) -> Result<Option<Vec<Copy>>, 
             continue;
         }
         if !writable.contains_key(&namespace) {
-            let review = Denied {
-                verb: "patch".to_owned(),
-                group: String::new(),
-                resource: "secrets".to_owned(),
-                name: None,
-                namespace: Some(namespace.clone()),
-            };
+            let review = Denied::new("patch", "", "secrets", Some(&namespace), None);
             let allowed = matches!(cluster.review_access(&review).await, Ok(true));
             writable.insert(namespace.clone(), allowed);
         }
@@ -730,7 +626,7 @@ async fn copies(cluster: &dyn Cluster, name: &str) -> Result<Option<Vec<Copy>>, 
 }
 
 /// The write that puts the keys into `copy`, or why there is none.
-fn rotate(copy: &Copy, access: &str, key: &str) -> Result<Planned, CopyKept> {
+fn rotate(copy: &Copy, access: &str, key: &str) -> Result<ClusterWrite, CopyKept> {
     if !copy.writable {
         return Err(CopyKept::Denied);
     }
@@ -745,65 +641,70 @@ fn rotate(copy: &Copy, access: &str, key: &str) -> Result<Planned, CopyKept> {
     let (data, shown) = match names.as_slice() {
         [file] => (
             json!({*file: v::credentials_file(access, key)}),
-            json!({*file: HIDDEN}),
+            BTreeMap::from([((*file).to_owned(), HIDDEN.to_owned())]),
         ),
         [id, secret] => (
             json!({*id: access, *secret: key}),
-            json!({*id: HIDDEN, *secret: HIDDEN}),
+            BTreeMap::from([
+                ((*id).to_owned(), HIDDEN.to_owned()),
+                ((*secret).to_owned(), HIDDEN.to_owned()),
+            ]),
         ),
         _ => return Err(CopyKept::UnknownKeys),
     };
-    Ok(Planned {
-        target: target("Secret", &copy.namespace, &copy.name),
-        body: WriteBody::JsonPatch(json!([
-            {"op": "test", "path": "/metadata/resourceVersion", "value": copy.version},
-            {"op": "add", "path": "/stringData", "value": data},
-        ])),
-        action: S3DestinationWriteAction::Patch,
-        before: None,
-        shown: Some(json!({"apiVersion": "v1", "kind": "Secret",
-            "metadata": {"name": copy.name, "namespace": copy.namespace},
-            "stringData": shown})),
+    let shown = serde_json::to_value(Secret {
+        metadata: ObjectMeta {
+            name: Some(copy.name.clone()),
+            namespace: Some(copy.namespace.clone()),
+            ..ObjectMeta::default()
+        },
+        string_data: Some(shown),
+        ..Secret::default()
     })
+    .ok();
+    Ok(ClusterWrite::new(
+        WriteTarget::of(&secrets(), &copy.namespace, &copy.name),
+        Write::Patch {
+            operations: vec![
+                json!({"op": "test", "path": "/metadata/resourceVersion", "value": copy.version}),
+                json!({"op": "add", "path": "/stringData", "value": data}),
+            ],
+        },
+        None,
+        shown.as_ref(),
+    ))
 }
 
 /// What a plan reads: the namespace, and the destination's ConfigMap and Secret.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port answers the ConfigMap and Secret as objects"
+)]
 struct Current {
-    namespace: Option<Value>,
-    config_map: Option<Value>,
-    secret: Option<Value>,
+    namespace: Option<DynamicObject>,
+    config_map: Option<DynamicObject>,
+    secret: Option<DynamicObject>,
 }
 
 impl Current {
     async fn read(cluster: &dyn Cluster, name: &str) -> Result<Self, ApiError> {
-        let find = async |kind: &str, namespace: Option<&str>, object: &str| {
-            let resource = resource(kind);
+        let find = async |resource: ResourceRef, namespace: Option<&str>, object: &str| {
             cluster
                 .find_object(&resource, namespace, object)
                 .await
                 .map_err(|e| {
                     read_problem(
                         e,
-                        &format!("{kind} {object}"),
+                        &format!("{} {object}", resource.kind),
                         get_read("", &resource.resource, namespace, object),
                     )
-                })?
-                .map(|o| serde_json::to_value(o).unwrap_or_default())
-                .map_or(Ok(None), |v| Ok::<_, ApiError>(Some(v)))
+                })
         };
         Ok(Self {
-            namespace: find("Namespace", None, NAMESPACE).await?,
-            config_map: find("ConfigMap", Some(NAMESPACE), name).await?,
-            secret: find("Secret", Some(NAMESPACE), name).await?,
+            namespace: find(namespaces(), None, NAMESPACE).await?,
+            config_map: find(config_maps(), Some(NAMESPACE), name).await?,
+            secret: find(secrets(), Some(NAMESPACE), name).await?,
         })
-    }
-
-    fn versions(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([
-            ("Namespace".to_owned(), version(self.namespace.as_ref())),
-            ("ConfigMap".to_owned(), version(self.config_map.as_ref())),
-            ("Secret".to_owned(), version(self.secret.as_ref())),
-        ])
     }
 
     fn save(
@@ -811,7 +712,7 @@ impl Current {
         fields: &S3DestinationFields,
         copies: Option<&[Copy]>,
         kept: &mut Vec<KeptCopy>,
-    ) -> Result<Vec<Planned>, ApiError> {
+    ) -> Result<Vec<ClusterWrite>, ApiError> {
         if let Some(problem) = fields_problem(fields) {
             return Err(invalid(problem));
         }
@@ -827,35 +728,46 @@ impl Current {
         };
         let mut writes = Vec::new();
         if self.namespace.is_none() {
-            let namespace = json!({"apiVersion": "v1", "kind": "Namespace",
-                                   "metadata": {"name": NAMESPACE}});
-            writes.push(create("Namespace", NAMESPACE, namespace.clone(), namespace));
+            let namespace = to_json(&Namespace {
+                metadata: ObjectMeta {
+                    name: Some(NAMESPACE.to_owned()),
+                    ..ObjectMeta::default()
+                },
+                ..Namespace::default()
+            })?;
+            writes.push(create(
+                &namespaces(),
+                NAMESPACE,
+                namespace.clone(),
+                &namespace,
+            ));
         }
-        let after = config_map(fields);
+        let wanted = config_map(fields);
+        let after = to_json(&wanted)?;
         match &self.config_map {
-            None => writes.push(create("ConfigMap", &fields.name, after.clone(), after)),
-            Some(before) if before.get("data") == after.get("data") => {}
+            None => writes.push(create(&config_maps(), &fields.name, after.clone(), &after)),
+            Some(before) if Some(data_of(before)) == wanted.data => {}
             Some(before) => {
-                let data = after.get("data").cloned().unwrap_or_default();
-                writes.push(patch("ConfigMap", before, "/data", &data, after));
+                let data = to_json(&wanted.data)?;
+                writes.push(patch(&config_maps(), before, "/data", &data, &after)?);
             }
         }
         if let Some((access, key)) = keys {
-            let shown = secret(&fields.name, HIDDEN, HIDDEN);
+            let shown = to_json(&secret(&fields.name, HIDDEN, HIDDEN))?;
             writes.push(match &self.secret {
                 None => create(
-                    "Secret",
+                    &secrets(),
                     &fields.name,
-                    secret(&fields.name, access, key),
-                    shown,
+                    to_json(&secret(&fields.name, access, key))?,
+                    &shown,
                 ),
                 Some(before) => patch(
-                    "Secret",
+                    &secrets(),
                     before,
                     "/stringData",
                     &json!({ACCESS_KEY_ID: access, SECRET_ACCESS_KEY: key}),
-                    shown,
-                ),
+                    &shown,
+                )?,
             });
             for copy in copies.unwrap_or_default() {
                 match rotate(copy, access, key) {
@@ -871,23 +783,27 @@ impl Current {
         Ok(writes)
     }
 
-    fn remove(&self, name: &str) -> Result<Vec<Planned>, ApiError> {
+    fn remove(&self, name: &str) -> Result<Vec<ClusterWrite>, ApiError> {
         let config_map = self.config_map.as_ref().ok_or_else(|| {
             ApiError::from(Problem::new(
                 Kind::NotFound,
                 format!("There is no S3 destination named {name}."),
             ))
         })?;
-        let mut writes = vec![delete("ConfigMap", config_map)];
-        writes.extend(self.secret.as_ref().map(|s| delete("Secret", s)));
+        let mut writes = vec![delete(&config_maps(), config_map)?];
+        writes.extend(
+            self.secret
+                .as_ref()
+                .map(|s| delete(&secrets(), s))
+                .transpose()?,
+        );
         Ok(writes)
     }
 }
 
 /// What a plan reads and writes.
 struct Computed {
-    versions: BTreeMap<String, String>,
-    writes: Vec<Planned>,
+    writes: Vec<ClusterWrite>,
     kept: Vec<KeptCopy>,
     copies_unknown: bool,
 }
@@ -901,7 +817,6 @@ async fn compute(
         S3DestinationsPlanRequest::Remove { name } => name,
     };
     let current = Current::read(cluster, name).await?;
-    let mut versions = current.versions();
     let mut kept = Vec::new();
     let mut copies_unknown = false;
     let writes = match request {
@@ -914,174 +829,110 @@ async fn compute(
                 Some(Vec::new())
             };
             copies_unknown = found.is_none();
-            for copy in found.iter().flatten() {
-                versions.insert(
-                    format!("Secret/{}/{}", copy.namespace, copy.name),
-                    copy.version.clone(),
-                );
-            }
             current.save(fields, found.as_deref(), &mut kept)?
         }
         S3DestinationsPlanRequest::Remove { name } => current.remove(name)?,
     };
     Ok(Computed {
-        versions,
         writes,
         kept,
         copies_unknown,
     })
 }
 
-fn yaml(object: &Value) -> Option<String> {
-    zeabur_graph::manifest::to_yaml(&zeabur_graph::manifest::clean(object)).ok()
-}
-
-fn plan_key(state: &AppState) -> Result<std::sync::Arc<token::PlanKey>, ApiError> {
-    state.plan_key.clone().ok_or_else(|| {
-        ApiError::from(Problem::new(
-            Kind::Internal,
-            "Zeabur could not make a token key when it started, so it cannot plan changes.",
-        ))
-    })
-}
-
-/// Works out what saving or removing a destination writes, and a token to apply it; writes
-/// nothing. The keys never appear in the answer.
+/// Works out what saving or removing a destination writes; writes nothing. The keys never appear
+/// in its YAML.
 #[utoipa::path(post, path = "/api/v1/cluster/s3-destinations/plan", tag = "cluster",
     operation_id = "planS3Destinations", request_body = S3DestinationsPlanRequest,
     responses((status = 200, body = S3DestinationsPlan),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 422, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<422>))]
 pub(crate) async fn plan(
-    State(state): State<AppState>,
     Person(cluster): Person,
     Json(request): Json<S3DestinationsPlanRequest>,
 ) -> Result<Json<S3DestinationsPlan>, ApiError> {
-    let sealing = plan_key(&state)?;
-    let identity = cluster
-        .whoami()
-        .await
-        .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
     let Computed {
-        versions,
         writes,
         kept,
         copies_unknown,
     } = compute(cluster.as_ref(), &request).await?;
-    let expires_at = (state.clock)().as_second().saturating_add(LIFETIME_SECONDS);
-    let claims = Claims {
-        person: identity.username,
-        groups: identity.groups,
-        request,
-        versions,
-        expires_at,
-    };
-    let token = token::sign_as(&sealing, PREFIX, &claims).map_err(|_random| {
-        ApiError::from(Problem::new(
-            Kind::Internal,
-            "The system random number generator failed, so Zeabur could not seal the plan.",
-        ))
-    })?;
     Ok(Json(S3DestinationsPlan {
-        token,
-        expires_at: Timestamp::from_second(expires_at)
-            .unwrap_or(Timestamp::UNIX_EPOCH)
-            .to_string(),
-        writes: writes
-            .iter()
-            .map(|w| S3DestinationWrite {
-                action: w.action,
-                kind: w.target.kind.clone(),
-                name: w.target.name.clone(),
-                namespace: w.target.namespace.clone(),
-                before_yaml: w.before.as_ref().and_then(yaml),
-                after_yaml: w.shown.as_ref().and_then(yaml),
-            })
-            .collect(),
+        writes,
         kept_copies: kept,
         copies_unknown,
     }))
 }
 
-async fn send(cluster: &dyn Cluster, write: &Planned, dry_run: bool) -> Result<(), ApiError> {
-    let request = WriteRequest {
-        target: write.target.clone(),
-        body: write.body.clone(),
-        dry_run,
-    };
-    let verb = match write.action {
-        S3DestinationWriteAction::Create => "create",
-        S3DestinationWriteAction::Patch => "patch",
-        S3DestinationWriteAction::Delete => "delete",
-    };
+/// Why `write` is not one a destinations plan makes, if it is not: a Namespace other than
+/// [`NAMESPACE`], an object outside it other than the patch of a copy of the keys, or a kind a
+/// destination is not made of.
+fn out_of_scope(write: &ClusterWrite) -> Option<&'static str> {
     let target = &write.target;
-    let mut denied = right(
-        verb,
-        &target.plural,
-        (write.action != S3DestinationWriteAction::Create).then_some(target.name.as_str()),
-    );
-    denied.namespace = (!target.namespace.is_empty()).then(|| target.namespace.clone());
-    cluster.write(&request).await.map(|_| ()).map_err(|error| {
-        read_problem(
-            error,
-            &format!("{} {} in {}", target.kind, target.name, target.namespace),
-            denied,
-        )
-    })
+    let fits = if target.is("", "namespaces") {
+        target.name == NAMESPACE && matches!(write.write, Write::Create { .. })
+    } else if target.namespace == NAMESPACE {
+        (target.is("", "configmaps") || target.is("", "secrets"))
+            && matches!(
+                write.write,
+                Write::Create { .. } | Write::Patch { .. } | Write::Delete { .. }
+            )
+    } else {
+        target.is("", "secrets") && matches!(write.write, Write::Patch { .. })
+    };
+    (!fits).then_some("a destinations plan does not make that write")
 }
 
-/// Carries out a destinations plan by its token: checks it, dry-runs every write, then writes.
+/// Carries out a destinations plan: checks each write is one a destination is made of, dry-runs
+/// every write, then writes. A Namespace the plan creates is written before the others are
+/// dry-run.
 #[utoipa::path(post, path = "/api/v1/cluster/s3-destinations/apply", tag = "cluster",
     operation_id = "applyS3Destinations", request_body = S3DestinationsApply,
     responses((status = 200, body = S3DestinationsApplied),
-              (status = 400, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM),
-              (status = 422, body = Problem, content_type = PROBLEM)))]
+              Problems<400>,
+              Problems<403>,
+              Problems<409>,
+              Problems<422>))]
 pub(crate) async fn apply(
     State(state): State<AppState>,
     Person(cluster): Person,
-    Json(request): Json<S3DestinationsApply>,
+    Json(apply): Json<S3DestinationsApply>,
 ) -> Result<Json<S3DestinationsApplied>, ApiError> {
-    let sealing = plan_key(&state)?;
-    let claims: Claims = token::open_as(&sealing, PREFIX, &request.token).map_err(token_problem)?;
-    if (state.clock)().as_second() >= claims.expires_at {
-        return Err(token_problem(TokenError::Expired));
+    crate::writes::in_scope(&apply.writes, out_of_scope)?;
+    new_copies(cluster.as_ref(), &apply).await?;
+    let written = crate::writes::apply(&state, cluster.as_ref(), apply.writes).await?;
+    Ok(Json(S3DestinationsApplied { written }))
+}
+
+/// Refuses a rotation when a copy it would write appeared after the plan: the writes test only
+/// the copies the plan found, so they would leave the new one on the old keys.
+async fn new_copies(cluster: &dyn Cluster, apply: &S3DestinationsApply) -> Result<(), ApiError> {
+    let S3DestinationsPlanRequest::Save(fields) = &apply.request else {
+        return Ok(());
+    };
+    if fields.access_key_id.trim().is_empty() || fields.secret_access_key.trim().is_empty() {
+        return Ok(());
     }
-    let identity = cluster
-        .whoami()
-        .await
-        .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
-    if (identity.username.as_str(), identity.groups.as_slice())
-        != (claims.person.as_str(), claims.groups.as_slice())
-    {
-        return Err(ApiError::from(Problem::new(
-            Kind::Forbidden,
-            "Someone else made this plan, or you made it with other group memberships.",
-        )));
-    }
-    let Computed {
-        versions, writes, ..
-    } = compute(cluster.as_ref(), &claims.request).await?;
-    if versions != claims.versions {
-        return Err(ApiError::from(Problem::new(
-            Kind::Conflict,
-            "The destination or a copy of its keys changed after the plan was made.",
-        )));
-    }
-    for write in &writes {
-        send(cluster.as_ref(), write, true).await?;
-    }
-    for write in &writes {
-        send(cluster.as_ref(), write, false).await?;
-    }
-    Ok(Json(S3DestinationsApplied {
-        written: writes
-            .iter()
-            .map(|w| format!("{}/{}", w.target.kind, w.target.name))
-            .collect(),
-    }))
+    let written: Vec<(&str, &str)> = apply
+        .writes
+        .iter()
+        .map(|w| (w.target.namespace.as_str(), w.target.name.as_str()))
+        .collect();
+    let copies = copies(cluster, &fields.name).await?.unwrap_or_default();
+    let Some(copy) = copies.iter().find(|copy| {
+        rotate(copy, "", "").is_ok()
+            && !written.contains(&(copy.namespace.as_str(), copy.name.as_str()))
+    }) else {
+        return Ok(());
+    };
+    Err(ApiError::from(Problem::new(
+        Kind::Changed,
+        format!(
+            "Secret {} in {} took the keys of S3 destination {} after the plan was made; \
+             make the plan again.",
+            copy.name, copy.namespace, fields.name
+        ),
+    )))
 }
 
 #[cfg(test)]
@@ -1089,14 +940,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_and_buckets_follow_kubernetes_and_s3() {
-        assert!(dns_label("r2-backups"));
-        for bad in ["", "-a", "a-", "A", "a_b", &"a".repeat(64)] {
-            assert!(!dns_label(bad), "{bad}");
-        }
-        assert!(bucket_name("my.bucket-1"));
+    fn a_destination_names_an_s3_bucket() {
+        let fields = |bucket: &str| S3DestinationFields {
+            name: "offsite".to_owned(),
+            endpoint: "https://s3.example.com".to_owned(),
+            bucket: bucket.to_owned(),
+            region: String::new(),
+            prefix: String::new(),
+            ca_cert: String::new(),
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+        };
+        assert_eq!(fields_problem(&fields("my.bucket-1")), None);
         for bad in ["ab", "My", ".ab", "ab-", "a b"] {
-            assert!(!bucket_name(bad), "{bad}");
+            assert!(fields_problem(&fields(bad)).is_some(), "{bad}");
         }
     }
 }

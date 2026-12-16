@@ -1,38 +1,44 @@
 import type { Schemas } from "@/api/client"
+import { WorkloadKind } from "@/api/zeabur"
 
 export type Pod = Schemas.PodSummary
 export type Service = Schemas.Service
 export type Endpoint = Schemas.Endpoint
+export type OpenedPort = Schemas.OpenedPort
 export type Route = Schemas.Route
 export type Network = Pick<Schemas.Project, "endpoints" | "routes">
 export type Event = Schemas.EventView
 export type Health = Schemas.Health
-export type Role = "web" | "internal" | "worker" | "job" | "data"
-
-const roles: Role[] = ["web", "internal", "worker", "job", "data"]
+export type Role = Schemas.ServiceRole
 
 export const serviceId = (service: { kind: string; name: string }) =>
   `${service.kind}/${service.name}`
 
-const workloadKinds: Schemas.WorkloadKind[] = [
-  "CronJob",
-  "DaemonSet",
-  "Deployment",
-  "Job",
-  "StatefulSet",
-]
-
 /** The API reads any case, so links typed or copied from kubectl work; an unknown kind is kept. */
 export const canonicalKind = (kind: string): string =>
-  workloadKinds.find((known) => known.toLowerCase() === kind.toLowerCase()) ?? kind
+  Object.values(WorkloadKind).find((known) => known.toLowerCase() === kind.toLowerCase()) ?? kind
 
+/** An image reference read for display: the repository without its registry host, the tag, and the digest's hex. */
+export function imageParts(image: string): { repository: string; tag?: string; digest?: string } {
+  const [named = "", digest] = image.split("@")
+  const segments = named.split("/")
+  const first = segments[0] ?? ""
+  if (segments.length > 1 && (first.includes(".") || first.includes(":") || first === "localhost"))
+    segments.shift()
+  const path = segments.join("/")
+  const colon = path.lastIndexOf(":")
+  return {
+    repository: colon >= 0 ? path.slice(0, colon) : path,
+    tag: colon >= 0 ? path.slice(colon + 1) : undefined,
+    digest: digest?.replace(/^[^:]+:/, ""),
+  }
+}
+
+/** The tag, else the digest's first 12 hex digits, else `latest`. */
 export function imageTag(image?: string | null): string {
   if (!image) return ""
-  const last = image.split("/").at(-1) ?? image
-  const at = last.indexOf("@")
-  if (at >= 0) return last.slice(at + 1, at + 13)
-  const colon = last.indexOf(":")
-  return colon >= 0 ? last.slice(colon + 1) : "latest"
+  const { tag, digest } = imageParts(image)
+  return tag ?? digest?.slice(0, 12) ?? "latest"
 }
 
 export function volumesOf(service: Service): Schemas.Mount[] {
@@ -51,14 +57,6 @@ export function volumesOf(service: Service): Schemas.Mount[] {
 }
 
 export const claimOf = (mount: Schemas.Mount) => mount.object?.name ?? mount.claimName ?? mount.name
-
-export function roleOf(service: Service): Role {
-  if (service.routeNames.length > 0) return "web"
-  if (service.dataStore) return "data"
-  if (service.kind === "CronJob" || service.kind === "Job") return "job"
-  if (service.endpointNames.length > 0) return "internal"
-  return "worker"
-}
 
 const byName = new WeakMap<readonly { name: string }[], Map<string, { name: string }>>()
 
@@ -79,6 +77,18 @@ export const routesOf = (network: Network, service: Service): Route[] =>
 
 export const podReason = (pod: Pod): string | undefined => pod.reason ?? undefined
 
+/** Controllers that keep their replicas running, so a deleted pod is made again. A Job or CronJob
+ * does not make a finished pod again. */
+const replacing = new Set(["Deployment", "StatefulSet", "DaemonSet"])
+
+/** The service whose replicas include the pod, when its controller makes a new one after a
+ * delete. */
+export const serviceOfPod = (services: Service[], pod: string): Service | undefined =>
+  services.find(
+    (service) =>
+      replacing.has(service.kind) && service.pods.some((replica) => replica.name === pod),
+  )
+
 export const podHealth = (pod: Pod): Health => pod.health
 
 export function worstPod(service: Pick<Service, "pods">): Pod | undefined {
@@ -89,8 +99,21 @@ export function worstPod(service: Pick<Service, "pods">): Pod | undefined {
   )
 }
 
-export const restartsOf = (service: Service) =>
+export const restartsOf = (service: Pick<Service, "pods">) =>
   service.pods.reduce((sum, pod) => sum + pod.restarts, 0)
+
+/** The controller's count where there is one: during a rollout old and new pods overlap. */
+export function replicaCounts(service: Service): {
+  ready: number
+  desired: number
+} {
+  return (
+    service.replicas ?? {
+      ready: service.pods.filter((pod) => pod.ready).length,
+      desired: service.pods.length,
+    }
+  )
+}
 
 type StatusWord = Schemas.StatusWord
 
@@ -99,6 +122,8 @@ export interface Status {
   word: StatusWord
   /** The kubelet's reason (`CrashLoopBackOff`). */
   reason?: string
+  /** What the reason means, when the server knows it. */
+  cause?: ReasonWord
   /** Job or CronJob: a run that ends with an error failed, rather than crashed. */
   task?: boolean
   ready?: number
@@ -115,47 +140,7 @@ export interface PodFacts {
   lastExit?: { code: number; finished?: string }
 }
 
-export type ReasonWord =
-  | "crashing"
-  | "runFailed"
-  | "outOfMemory"
-  | "imagePull"
-  | "imageName"
-  | "configMissing"
-  | "cantStart"
-  | "waitingForRoom"
-  | "starting"
-  | "evicted"
-  | "releaseStuck"
-  | "gaveUp"
-  | "buildFailed"
-  | "security"
-
-const reasonWords: Record<string, ReasonWord> = {
-  CrashLoopBackOff: "crashing",
-  OOMKilled: "outOfMemory",
-  ErrImagePull: "imagePull",
-  ImagePullBackOff: "imagePull",
-  InvalidImageName: "imageName",
-  CreateContainerConfigError: "configMissing",
-  ContainerCannotRun: "cantStart",
-  RunContainerError: "cantStart",
-  StartError: "cantStart",
-  Unschedulable: "waitingForRoom",
-  ContainerCreating: "starting",
-  PodInitializing: "starting",
-  Evicted: "evicted",
-  ProgressDeadlineExceeded: "releaseStuck",
-  BackoffLimitExceeded: "gaveUp",
-  BuildFailed: "buildFailed",
-}
-
-/** `Error` is how a run ended: a task's run failed, a service that keeps restarting crashed. */
-export function reasonWord(reason: string | undefined, task: boolean): ReasonWord | undefined {
-  if (!reason) return undefined
-  if (reason === "Error") return task ? "runFailed" : "crashing"
-  return reasonWords[reason]
-}
+export type ReasonWord = Schemas.PodCause
 
 export const isTask = (kind: string) => kind === "Job" || kind === "CronJob"
 
@@ -163,17 +148,17 @@ function podFacts(pod: Pod): PodFacts {
   const ended = (pod.containerStatuses ?? [])
     .map((c) => c.lastTermination)
     .filter((t): t is NonNullable<typeof t> => !!t && t.exitCode !== 0)
-    .toSorted((a, b) => (b.finished ?? "").localeCompare(a.finished ?? ""))[0]
+    .toSorted((a, b) => (b.finishedAt ?? "").localeCompare(a.finishedAt ?? ""))[0]
   return {
     running: pod.ready && pod.phase === "Running",
     restarts: pod.restarts,
-    lastExit: ended ? { code: ended.exitCode, finished: ended.finished ?? undefined } : undefined,
+    lastExit: ended ? { code: ended.exitCode, finished: ended.finishedAt ?? undefined } : undefined,
   }
 }
 
 /** Mirrors `crates/zeabur-graph/src/health.rs`; a CronJob between runs has no replica counts. */
 export function statusOf(service: Service): Status {
-  const { health, word, reason } = service.status
+  const { health, word, reason, cause } = service.status
   const counts =
     word === "scheduled"
       ? {}
@@ -183,6 +168,7 @@ export function statusOf(service: Service): Status {
     health,
     word,
     reason: reason ?? undefined,
+    cause: cause ?? undefined,
     task: isTask(service.kind),
     ...counts,
     ...(pod ? { pod: podFacts(pod) } : {}),
@@ -197,14 +183,6 @@ function hasReadinessCheck(service: Service): boolean {
   return main.length === 0 || main.some((c) => !!c.probes?.readiness)
 }
 
-/** Must agree with `worstHealth` over the same services. */
-export function countsHealth(counts: Schemas.ProjectHealth): Health {
-  if (counts.failing > 0) return "fail"
-  if (counts.warning > 0) return "warn"
-  if (counts.progressing > 0) return "progress"
-  return "ok"
-}
-
 export const isHealthy = (status: Status) => status.health === "ok" || status.health === "idle"
 export const needsAttention = (status: Status) =>
   status.health === "fail" || status.health === "warn"
@@ -215,15 +193,6 @@ export function byHealth(a: Service, b: Service): number {
   return (
     healthRank[statusOf(a).health] - healthRank[statusOf(b).health] || a.name.localeCompare(b.name)
   )
-}
-
-function worstHealth(statuses: Status[]): Health {
-  let worst: Health = "ok"
-  for (const status of statuses) {
-    if (status.health === "idle") continue
-    if (healthRank[status.health] < healthRank[worst]) worst = status.health
-  }
-  return worst
 }
 
 export interface Domain {
@@ -294,64 +263,18 @@ export function envSecretsOf(service: Service): string[] {
   return [...names]
 }
 
-export interface ServiceGroup {
-  key: string
-  role?: Role
-  name?: string
-  services: Service[]
-}
-
-/** By `app.kubernetes.io/part-of` when the project uses more than one group, else by role. */
-export function groupServices(services: Service[]): ServiceGroup[] {
-  const named = new Set(services.map((s) => s.group).filter((g) => g && g !== "default"))
-  if (named.size > 1) {
-    const groups = new Map<string, Service[]>()
-    for (const service of services) {
-      const key = service.group || "default"
-      groups.set(key, [...(groups.get(key) ?? []), service])
-    }
-    return [...groups.entries()].map(([key, list]) => ({
-      key,
-      name: key,
-      services: list.toSorted((a, b) => a.name.localeCompare(b.name)),
-    }))
-  }
-  return roles
-    .map((role) => ({
-      key: role,
-      role,
-      services: services
-        .filter((service) => roleOf(service) === role)
-        .toSorted((a, b) => a.name.localeCompare(b.name)),
-    }))
-    .filter((group) => group.services.length > 0)
-}
-
 export type Project = Schemas.Project
 
-export interface ProjectSummary {
-  services: number
-  healthy: number
-  podsReady: number
-  pods: number
-  restarts: number
-  domains: Domain[]
-  health: Health
-}
+/** The project's config files and secrets that a service can read variables from. */
+export const variableSourcesOf = (resources: Schemas.Resource[]): Schemas.Resource[] =>
+  resources.filter(
+    (r) =>
+      (r.kind === "ConfigMap" || r.kind === "Secret") && !r.name.startsWith("sh.helm.release."),
+  )
 
-export function summarise(project: Project): ProjectSummary {
-  const statuses = project.services.map(statusOf)
-  const pods = project.services.flatMap((s) => s.pods)
-  return {
-    services: project.services.length,
-    healthy: statuses.filter(isHealthy).length,
-    podsReady: pods.filter((p) => p.ready).length,
-    pods: pods.length,
-    restarts: pods.reduce((sum, p) => sum + p.restarts, 0),
-    domains: project.services.flatMap((service) => domainsOf(project, service)),
-    health: worstHealth(statuses),
-  }
-}
+/** The domains of every service in the project. */
+export const projectDomains = (project: Project): Domain[] =>
+  project.services.flatMap((service) => domainsOf(project, service))
 
 export interface Claim {
   name: string
@@ -391,7 +314,7 @@ export function claimsOf(project: Project): Claim[] {
 }
 
 export const newestFirst = (a: Event, b: Event) =>
-  (b.lastSeen ?? "").localeCompare(a.lastSeen ?? "")
+  (b.lastSeenAt ?? "").localeCompare(a.lastSeenAt ?? "")
 
 /** About the workload itself or one of its pods. */
 export function eventsFor(events: Event[], service: Service): Event[] {

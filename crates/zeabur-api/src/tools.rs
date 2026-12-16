@@ -27,16 +27,15 @@
 //!
 //! # The credential
 //!
-//! The pod's spec holds no credential. Each time a terminal opens, Zeabur writes a kubeconfig
-//! with the person's current token into the pod's
-//! memory-backed `~/.kube`, through standard input of a command run in it with `pods/exec`
-//! (`Cluster::run`), so it never appears in an object, an environment variable, a command line
-//! or a log. It names kube-apiserver's in-cluster address, the CA from the pod's
-//! `kube-root-ca.crt`, and the project as the namespace (`default` in a cluster tools pod). The
-//! token is the one the session uses (minutes long; see `zeabur_auth`), and kube-apiserver accepts
-//! it until it expires: Zeabur cannot revoke it. The next terminal writes a fresh token.
-//! `kubectl` and `helm` in the pod are wrappers that refuse to run once the token has expired, with
-//! a message saying to reopen the terminal.
+//! The pod's spec holds no credential. Each time a terminal opens, Zeabur writes a kubeconfig with
+//! the person's current token into the pod's memory-backed `~/.kube`, through standard input of a
+//! command run in it with `pods/exec` (`Cluster::run`), so it never appears in an object, an
+//! environment variable, a command line or a log. It names kube-apiserver's in-cluster address, the
+//! CA from the pod's `kube-root-ca.crt`, and the project as the namespace (`default` in a cluster
+//! tools pod). The token is the one the session uses (minutes long; see `zeabur_auth`), and
+//! kube-apiserver accepts it until it expires: Zeabur cannot revoke it. The next terminal writes a
+//! fresh token. `kubectl` and `helm` in the pod are wrappers that refuse to run once the token has
+//! expired, with a message saying to reopen the terminal.
 //!
 //! # Lifetime
 //!
@@ -47,32 +46,32 @@
 //!
 //! # Who else can use the token
 //!
-//! Whoever may run commands in pods of the terminal namespace: Zeabur's service account and
-//! cluster administrators; and a node's administrator, who can read its memory. They could act as
-//! the person until the token expires. A plan for a cluster tools pod has no token while a
-//! binding lets anyone else into the namespace (see `cluster::tools`).
+//! Whoever may run commands in pods of the terminal namespace: Zeabur's service account, cluster
+//! administrators, and any other subject a binding lets do so there or in every namespace; and a
+//! node's administrator, who can read its memory. They could act as the person until the token
+//! expires.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use axum::Json;
+use axum::extract::State;
 use axum::extract::ws::WebSocket;
-use axum::extract::{Path, State, WebSocketUpgrade};
 use axum::http::StatusCode;
 use axum::response::Response;
-use secrecy::ExposeSecret as _;
+use kube::config::{AuthInfo, Context, Kubeconfig, NamedAuthInfo, NamedCluster, NamedContext};
 use secrecy::zeroize::Zeroizing;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::Serialize;
-use serde_json::{Value, json};
 use utoipa::ToSchema;
-use zeabur_core::problem::{Denied, Kind, MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::{Denied, Kind, Problem};
 use zeabur_kube::k8s_openapi::api::core::v1::Pod;
 use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_kube::{Cluster, ExecRequest, ExitStatus, WriteRequest};
 use zeabur_plan::terminal::{self as plans, TOOLS_CONTAINER, TOOLS_PROJECT_ANNOTATION, ToolsScope};
 
 use crate::access::Handoff;
-use crate::error::{ApiError, read_problem, review_refusal};
+use crate::error::{ApiError, Problems, read_problem, review_refusal};
+use crate::extract::{Json, Path, WebSocketUpgrade};
 use crate::handlers::{AppState, Person};
 use crate::pods::exec::{self, ServerFrame, Terminal};
 use crate::projects::writes::terminal::{list_pods, local_mode, read_pod};
@@ -152,13 +151,7 @@ impl Scope {
 
 /// `create` on `pods/exec` in `namespace`, for any pod.
 fn exec_in(namespace: &str) -> Denied {
-    Denied {
-        verb: "create".to_owned(),
-        group: String::new(),
-        resource: "pods/exec".to_owned(),
-        name: None,
-        namespace: Some(namespace.to_owned()),
-    }
+    Denied::new("create", "", "pods/exec", Some(namespace), None)
 }
 
 /// Zeabur's own service account in the terminal namespace, from `settings.token_file`.
@@ -270,12 +263,12 @@ pub struct ToolsPodStatus {
     pub phase: String,
     /// Whether a terminal can open in it now.
     pub ready: bool,
-    /// When it started, RFC 3339.
+    /// When it started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<String>,
-    /// When it stops whatever happens (`activeDeadlineSeconds` after it started), RFC 3339.
+    pub started_at: Option<Timestamp>,
+    /// When it stops whatever happens (`activeDeadlineSeconds` after it started).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stops_at: Option<String>,
+    pub stops_at: Option<Timestamp>,
     /// How many terminals are open in it on this server.
     pub terminals: usize,
     /// Why it does not start, when it cannot.
@@ -295,59 +288,64 @@ pub struct ToolsStatus {
     /// The person's tools pods there that have not stopped and are not being deleted, oldest
     /// first.
     pub pods: Vec<ToolsPodStatus>,
-    /// The tools pods that had stopped or outlived their deadline and were deleted now.
+    /// The tools pods this request deleted. They had stopped or outlived their deadline.
     pub deleted: Vec<String>,
 }
 
-fn text<'a>(object: &'a Value, path: &str) -> Option<&'a str> {
-    object.pointer(path).and_then(Value::as_str)
-}
-
-fn stops_at(pod: &Value) -> Option<Timestamp> {
-    let started = text(pod, "/status/startTime")?.parse::<Timestamp>().ok()?;
-    let deadline = pod.pointer("/spec/activeDeadlineSeconds")?.as_i64()?;
+fn stops_at(pod: &Pod) -> Option<Timestamp> {
+    let started = pod.status.as_ref()?.start_time.as_ref()?.0;
+    let deadline = pod.spec.as_ref()?.active_deadline_seconds?;
     Timestamp::from_second(started.as_second().saturating_add(deadline)).ok()
 }
 
-fn pod_status(pod: &Value, sessions: &Sessions) -> ToolsPodStatus {
-    let name = text(pod, "/metadata/name").unwrap_or_default().to_owned();
-    let namespace = text(pod, "/metadata/namespace")
-        .unwrap_or_default()
-        .to_owned();
-    let image = text(pod, "/spec/containers/0/image")
-        .unwrap_or_default()
-        .to_owned();
+fn pod_status(pod: &Pod, sessions: &Sessions) -> ToolsPodStatus {
+    let name = pod.metadata.name.clone().unwrap_or_default();
+    let namespace = pod.metadata.namespace.clone().unwrap_or_default();
+    let image = pod
+        .spec
+        .iter()
+        .flat_map(|s| &s.containers)
+        .next()
+        .and_then(|c| c.image.clone())
+        .unwrap_or_default();
     let state = pod
-        .pointer("/status/containerStatuses")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|s| text(s, "/name") == Some(TOOLS_CONTAINER))
-        .and_then(|s| s.get("state"));
-    let ready = state.and_then(|s| s.get("running")).is_some()
-        && pod.pointer("/metadata/deletionTimestamp").is_none();
+        .status
+        .iter()
+        .flat_map(|s| s.container_statuses.iter().flatten())
+        .find(|s| s.name == TOOLS_CONTAINER)
+        .and_then(|s| s.state.as_ref());
+    let ready =
+        state.is_some_and(|s| s.running.is_some()) && pod.metadata.deletion_timestamp.is_none();
     let problem = state.and_then(|s| {
+        let waiting = s.waiting.as_ref()?;
         crate::pods::debug::start_problem(
             &image,
             TOOLS_CONTAINER,
-            text(s, "/waiting/reason")?,
-            text(s, "/waiting/message"),
+            waiting.reason.as_deref()?,
+            waiting.message.as_deref(),
             "terminal.toolsImage",
         )
     });
+    let started_at = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.start_time.as_ref())
+        .map(|t| t.0);
     ToolsPodStatus {
         terminals: sessions.terminals(&format!("{namespace}/{name}")),
-        project: text(
-            pod,
-            &format!(
-                "/metadata/annotations/{}",
-                TOOLS_PROJECT_ANNOTATION.replace('/', "~1")
-            ),
-        )
-        .map(str::to_owned),
-        phase: text(pod, "/status/phase").unwrap_or("Pending").to_owned(),
-        started_at: text(pod, "/status/startTime").map(str::to_owned),
-        stops_at: stops_at(pod).map(|t| t.to_string()),
+        project: pod
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(TOOLS_PROJECT_ANNOTATION))
+            .cloned(),
+        phase: pod
+            .status
+            .as_ref()
+            .and_then(|s| s.phase.clone())
+            .unwrap_or_else(|| "Pending".to_owned()),
+        started_at,
+        stops_at: stops_at(pod),
         name,
         namespace,
         image,
@@ -356,33 +354,35 @@ fn pod_status(pod: &Value, sessions: &Sessions) -> ToolsPodStatus {
     }
 }
 
-fn delete_request(namespace: &str, pod: &Value) -> WriteRequest {
-    let name = text(pod, "/metadata/name").unwrap_or_default();
+pub(crate) fn delete_request(namespace: &str, pod: &Pod) -> WriteRequest {
+    let name = pod.metadata.name.as_deref().unwrap_or_default();
     crate::projects::writes::write_request(
         namespace,
         &zeabur_plan::Target::of::<Pod>(name),
         &zeabur_plan::Write::Delete {
-            uid: text(pod, "/metadata/uid").map(str::to_owned),
-            resource_version: text(pod, "/metadata/resourceVersion")
-                .unwrap_or_default()
-                .to_owned(),
+            uid: pod.metadata.uid.clone(),
+            resource_version: pod.metadata.resource_version.clone(),
+            foreground: false,
         },
     )
 }
 
 /// Whether a tools pod is done with: stopped, or past its deadline with slack, as when the
 /// kubelet that should stop it is gone.
-fn finished(pod: &Value, now: Timestamp) -> bool {
-    let stopped = matches!(text(pod, "/status/phase"), Some("Succeeded" | "Failed"));
-    let overdue = text(pod, "/metadata/creationTimestamp")
-        .and_then(|t| t.parse::<Timestamp>().ok())
-        .zip(
-            pod.pointer("/spec/activeDeadlineSeconds")
-                .and_then(Value::as_i64),
-        )
+fn finished(pod: &Pod, now: Timestamp) -> bool {
+    let stopped = matches!(
+        pod.status.as_ref().and_then(|s| s.phase.as_deref()),
+        Some("Succeeded" | "Failed")
+    );
+    let overdue = pod
+        .metadata
+        .creation_timestamp
+        .as_ref()
+        .zip(pod.spec.as_ref().and_then(|s| s.active_deadline_seconds))
         .is_some_and(|(created, deadline)| {
             now.as_second()
                 > created
+                    .0
                     .as_second()
                     .saturating_add(deadline)
                     .saturating_add(SWEEP_SLACK_SECONDS)
@@ -393,9 +393,9 @@ fn finished(pod: &Value, now: Timestamp) -> bool {
 /// The person's tools pods in the project's tools namespace, deleting those that are done with.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/tools", tag = "pods",
     operation_id = "listToolsPods",
-    params(("project" = String, Path)),
+    params(("project" = crate::rules::ProjectName, Path)),
     responses((status = 200, body = ToolsStatus),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+              Problems<403>))]
 pub(crate) async fn status(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -443,9 +443,9 @@ pub(crate) async fn status_in(
         if !plans::is_tools_pod_of(&pod, &key, scope.tools()) {
             continue;
         }
-        let name = text(&pod, "/metadata/name").unwrap_or_default().to_owned();
+        let name = pod.metadata.name.clone().unwrap_or_default();
         let key = format!("{namespace}/{name}");
-        if pod.pointer("/metadata/deletionTimestamp").is_some() {
+        if pod.metadata.deletion_timestamp.is_some() {
             continue;
         }
         let closed = state
@@ -464,7 +464,7 @@ pub(crate) async fn status_in(
         }
         pods.push(pod_status(&pod, &state.tools));
     }
-    pods.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+    pods.sort_by_key(|p| p.started_at);
     Ok(ToolsStatus {
         namespace,
         available,
@@ -481,7 +481,7 @@ async fn own_pod(
     namespace: &str,
     scope: &Scope,
     name: &str,
-) -> Result<(Value, String), ApiError> {
+) -> Result<(Pod, String), ApiError> {
     let identity = person
         .whoami()
         .await
@@ -501,11 +501,11 @@ async fn own_pod(
 /// `resourceVersion` preconditions); its terminals end with it.
 #[utoipa::path(delete, path = "/api/v1/projects/{project}/tools/{name}", tag = "pods",
     operation_id = "deleteToolsPod",
-    params(("project" = String, Path), ("name" = String, Path)),
+    params(("project" = crate::rules::ProjectName, Path), ("name" = String, Path)),
     responses((status = 204, description = "Deleted"),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn delete(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -534,43 +534,38 @@ pub(crate) async fn delete_in(
 
 /// The kubeconfig for the tools pod. It is cleared on drop.
 fn kubeconfig(handoff: &Handoff, person: &str, start: &str) -> Zeroizing<Vec<u8>> {
-    // Serialize the token from a borrowed `&str`. A `Value` would hold a copy of it.
-    #[derive(Serialize)]
-    #[serde(rename_all = "kebab-case")]
-    struct Kubeconfig<'a> {
-        api_version: &'static str,
-        kind: &'static str,
-        clusters: Value,
-        users: [User<'a>; 1],
-        contexts: Value,
-        current_context: &'static str,
-    }
-    #[derive(Serialize)]
-    struct User<'a> {
-        name: &'a str,
-        user: Token<'a>,
-    }
-    #[derive(Serialize)]
-    struct Token<'a> {
-        token: &'a str,
-    }
-    let config = |token| Kubeconfig {
-        api_version: "v1",
-        kind: "Config",
-        clusters: json!([{"name": "zeabur", "cluster": {
-            "server": IN_CLUSTER_SERVER,
-            "certificate-authority": plans::TOOLS_CA,
-        }}]),
-        users: [User {
-            name: person,
-            user: Token { token },
+    let config = |token: &str| Kubeconfig {
+        api_version: Some("v1".to_owned()),
+        kind: Some("Config".to_owned()),
+        clusters: vec![NamedCluster {
+            name: "zeabur".to_owned(),
+            cluster: Some(kube::config::Cluster {
+                server: Some(IN_CLUSTER_SERVER.to_owned()),
+                certificate_authority: Some(plans::TOOLS_CA.to_owned()),
+                ..kube::config::Cluster::default()
+            }),
+            ..NamedCluster::default()
         }],
-        contexts: json!([{"name": "zeabur", "context": {
-            "cluster": "zeabur",
-            "user": person,
-            "namespace": start,
-        }}]),
-        current_context: "zeabur",
+        auth_infos: vec![NamedAuthInfo {
+            name: person.to_owned(),
+            auth_info: Some(AuthInfo {
+                token: Some(SecretString::from(token)),
+                ..AuthInfo::default()
+            }),
+            ..NamedAuthInfo::default()
+        }],
+        contexts: vec![NamedContext {
+            name: "zeabur".to_owned(),
+            context: Some(Context {
+                cluster: "zeabur".to_owned(),
+                user: Some(person.to_owned()),
+                namespace: Some(start.to_owned()),
+                ..Context::default()
+            }),
+            ..NamedContext::default()
+        }],
+        current_context: Some("zeabur".to_owned()),
+        ..Kubeconfig::default()
     };
     let token = handoff.token.secret().expose_secret();
     // JSON writes one byte as at most six (`\u00XX`). With this capacity the buffer never moves,
@@ -654,7 +649,7 @@ async fn open(
     settings: &TerminalSettings,
     scope: &Scope,
     name: &str,
-) -> Result<(Value, zeabur_kube::ExecSession), ApiError> {
+) -> Result<(Pod, zeabur_kube::ExecSession), ApiError> {
     let (Some(handoff), Some(cluster)) = (terminal.handoff.as_ref(), zeabur) else {
         return Err(local_mode());
     };
@@ -717,12 +712,12 @@ fn after_close(
     sessions: Arc<Sessions>,
     cluster: Arc<dyn Cluster>,
     namespace: String,
-    pod: Value,
+    pod: Pod,
     closing: u64,
     grace: std::time::Duration,
 ) {
     tokio::spawn(async move {
-        let name = text(&pod, "/metadata/name").unwrap_or_default().to_owned();
+        let name = pod.metadata.name.clone().unwrap_or_default();
         let key = format!("{namespace}/{name}");
         let _gone = cluster
             .run(
@@ -760,10 +755,10 @@ fn after_close(
 /// (by default) after its last terminal closes.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/tools/{name}/terminal", tag = "pods",
     operation_id = "openToolsTerminal",
-    params(("project" = String, Path), ("name" = String, Path)),
+    params(("project" = crate::rules::ProjectName, Path), ("name" = String, Path)),
     responses((status = 101, description = "Switched to the terminal's WebSocket"),
-              (status = 401, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+              Problems<401>,
+              Problems<403>))]
 pub(crate) async fn terminal(
     State(state): State<AppState>,
     terminal: Terminal,
@@ -782,6 +777,7 @@ pub(crate) fn upgrade_in(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     upgrade
+        .0
         .max_message_size(exec::MAX_MESSAGE)
         .on_upgrade(move |socket| run(socket, state, terminal, scope, name))
 }
@@ -804,6 +800,9 @@ async fn run(
                 container: TOOLS_CONTAINER.to_owned(),
             };
             if exec::send_frame(&mut socket, &ready).await {
+                if let Some(used) = &terminal.used {
+                    used(zeabur_telemetry::Feature::TerminalOpened);
+                }
                 exec::relay(socket, session, terminal.idle, terminal.signed_out.clone()).await;
             }
             if let (Some(closing), Some(zeabur)) =
@@ -831,6 +830,8 @@ async fn run(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     #[test]
@@ -867,10 +868,11 @@ mod tests {
     #[test]
     fn a_stopped_or_overdue_pod_is_done_with() {
         let now = "2026-10-21T01:00:00Z".parse::<Timestamp>().unwrap();
-        let pod = |phase: &str, created: &str| {
-            json!({"metadata": {"creationTimestamp": created},
-                   "spec": {"activeDeadlineSeconds": 1800},
-                   "status": {"phase": phase}})
+        let pod = |phase: &str, created: &str| -> Pod {
+            serde_json::from_value(json!({"metadata": {"creationTimestamp": created},
+                   "spec": {"containers": [], "activeDeadlineSeconds": 1800},
+                   "status": {"phase": phase}}))
+            .unwrap()
         };
         assert!(!finished(&pod("Running", "2026-10-21T00:40:00Z"), now));
         assert!(finished(&pod("Failed", "2026-10-21T00:59:00Z"), now));

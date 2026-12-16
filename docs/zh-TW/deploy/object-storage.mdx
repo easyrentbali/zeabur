@@ -1,7 +1,6 @@
 ---
 title: 建立 S3 物件儲存與儲存貯體
 description: 建立 SeaweedFS 物件儲存，讓應用程式透過 S3 連線上傳檔案並管理儲存貯體。
-source: "30da7f40f8a1"
 ---
 
 在專案選**新增** → **物件儲存**，填入容量與第一個儲存貯體，再**檢查變更**。儲存服務就緒後，用**接到服務**加入 S3 端點與金鑰，讓應用程式上傳檔案。
@@ -80,24 +79,56 @@ source: "30da7f40f8a1"
 需要手動設定時，在**連線**複製**端點**、**區域**與**存取金鑰 ID**。有權限時，按**私密存取金鑰**旁的**顯示**。端點使用叢集 DNS，叢集外的電腦無法直接使用這個位址。
 
 <Callout type="warn">
-這組金鑰能讀寫這個物件儲存裡的所有儲存貯體。`S3_BUCKET` 只決定應用程式預設用哪個貯體，權限範圍不變。不要把這組金鑰放進瀏覽器前端，或交給不受信任的用戶端。
+這組金鑰能讀寫這個物件儲存裡的所有儲存貯體。`S3_BUCKET` 只決定應用程式預設用哪個貯體，權限範圍不變。不要把這組金鑰放進瀏覽器前端，或交給不受信任的用戶端。只需要部分儲存貯體的工具，改用[只能用部分儲存貯體的金鑰](#只能用部分儲存貯體的金鑰)。
 </Callout>
+
+## 只能用部分儲存貯體的金鑰
+
+CDN、備份工具或外部服務通常只需要一兩個儲存貯體。替它另建一把金鑰，只給它需要的儲存貯體和權限：
+
+1. 在物件儲存的**概覽** → **存取金鑰**，按**新增存取金鑰**。
+2. 填入名稱，例如 `backup`。金鑰會命名為 `files-backup`。
+3. 替每個儲存貯體選**唯讀**、**讀寫**或**不能存取**。唯讀可以列出和下載檔案；讀寫還能上傳和刪除檔案。
+4. 按**檢查變更**後套用。
+
+![新增存取金鑰的表單，名稱填 backup，儲存貯體 uploads 選讀寫](../images/shots/object-storage-key.avif)
+
+金鑰就緒後，在該列按**金鑰**，複製**端點**、**區域**與**存取金鑰 ID**。有權限時，按**私密存取金鑰**旁的**顯示**。這把金鑰用在沒有給它的儲存貯體，或用唯讀金鑰上傳、刪除檔案，S3 閘道都會回 `AccessDenied`。
+
+不再需要時，按該列的刪除按鈕撤銷。撤銷後 S3 閘道會立刻拒絕這把金鑰，用它的應用程式會無法存取。撤銷無法復原，只能另建一把。
+
+只有在這裡建立的金鑰會顯示權限和刪除按鈕。不是在 Zeabur 開源版建立的金鑰，頁面會顯示**這把金鑰不是在 Zeabur 建立的，這裡不會顯示它的權限，也不能在這裡撤銷**。要修改或撤銷，回到建立該金鑰的地方。
+
+頁面只在政策由這些動作組成時列出儲存貯體和權限。在 Zeabur 開源版以外改過的政策，頁面會顯示**權限在 Zeabur 以外設定**。
 
 ## 新增與刪除儲存貯體
 
 要新增儲存貯體，在**概覽**的**儲存貯體**按**新增儲存貯體**，填入名稱，**檢查變更**後套用。等待該列顯示 `Ready`，再讓應用程式使用。
 
-貯體清單會列出容量與物件數，還沒有統計時顯示**還沒統計**。上傳、下載與瀏覽檔案用 S3 用戶端，這個頁面只管理儲存貯體。
+貯體清單會列出容量與物件數，還沒有統計時顯示**還沒統計**。要查看和修改儲存貯體裡的檔案，請見[瀏覽與修改檔案](#瀏覽與修改檔案)。
 
-刪除時，按貯體該列的刪除按鈕，閱讀確認內容，再套用。Zeabur 建立的貯體使用 `Delete` 回收政策，刪除時會連同檔案移除。既有貯體若使用保留政策，確認內容會說明檔案保留在儲存服務。
+刪除時，按貯體該列的刪除按鈕，閱讀確認內容，再套用。Zeabur 開源版建立的貯體使用 `Delete` 回收政策，刪除時會連同檔案移除。既有貯體若使用保留政策，確認內容會說明檔案保留在儲存服務。
 
 <Callout type="warn">
 刪除 `Delete` 政策的儲存貯體會刪除裡面的檔案。先用能連到該端點的 S3 用戶端複製要保留的內容，確認目的地讀得到，再刪除來源。
 </Callout>
 
+## 瀏覽與修改檔案
+
+開啟物件儲存的**檔案**分頁，或在**儲存貯體**清單按該列的資料夾按鈕。有多個儲存貯體時，先在上方選一個。Zeabur OSS 會用物件儲存的金鑰，透過 S3 閘道讀寫檔案，金鑰只留在伺服器。
+
+- 按資料夾就會開啟，按清單上方的路徑可以回到上一層。按檔案可以預覽：1 MB 以內的文字，以及 PNG、JPEG、GIF、WebP 和 AVIF 圖片。其他檔案會請你下載。
+- **上傳**會把檔案放進目前的資料夾，同名的檔案會被取代。大於 16 MiB 的檔案會分段傳送。
+- **新增資料夾**會建立空的資料夾。檔案選單的**重新命名**會先把檔案複製到同一個資料夾的新名稱，再刪除舊的。新名稱已經有檔案時，會拒絕這次變更。
+- 資料夾選單的**刪除**會先算出裡面有多少檔案，再全部刪除。
+
+金鑰存在機密變數裡，所以瀏覽檔案需要讀取機密變數的權限；修改檔案還需要修改儲存貯體的權限。缺少其中一項時，分頁會寫出缺少哪個權限。
+
+在 Zeabur Desktop 和 `zeaburctl ui` 裡，Zeabur 開源版跑在你的電腦上，連不到閘道的叢集位址，所以會經由 Kubernetes API 轉發連接埠，就像 `kubectl port-forward`。這還需要專案裡的 `get services`、`list endpointslices` 和 `create pods/portforward` 權限，開發者都有。
+
 ## 保留檔案與修改設定
 
-物件儲存頁面提供**概覽**、**日誌**、**事件**與**設定**。要擴充檔案資料的空間，在**設定** → **儲存空間**填入更大的值，例如 `20Gi`，按**檢查變更**，確認後按**擴充到 20Gi**。Operator 會直接擴充磁碟，檔案都會保留。容量只能擴大，欄位下方會寫出目前的儲存類別能否擴充。
+物件儲存頁面提供**概覽**、**檔案**、**日誌**、**事件**與**設定**。要擴充檔案資料的空間，在**設定** → **儲存空間**填入更大的值，例如 `20Gi`，按**檢查變更**，確認後按**擴充到 20Gi**。Operator 會直接擴充磁碟，檔案都會保留。容量只能擴大，欄位下方會寫出目前的儲存類別能否擴充。
 
 其他 operator 設定，在**設定**上方切換到 **YAML** 修改，再檢查變更後套用。
 
@@ -117,7 +148,7 @@ kubectl -n shop get secret files-app -o jsonpath='{.data.accessKey}' | base64 -d
 
 ## 用 kubectl 做同樣的事
 
-物件儲存由 SeaweedFS Operator 管理，Zeabur 只寫 operator 讀的物件，移除 Zeabur 後照樣運作。下面的 YAML 等於表單用名稱 `files`、容量 `10Gi`、儲存貯體 `uploads` 建立，存成 `files.yaml` 後用 `kubectl -n shop apply -f files.yaml` 套用：
+物件儲存由 SeaweedFS Operator 管理，Zeabur 開源版只寫 operator 讀的物件，移除 Zeabur 開源版後照樣運作。下面的 YAML 等於表單用名稱 `files`、容量 `10Gi`、儲存貯體 `uploads` 建立，存成 `files.yaml` 後用 `kubectl -n shop apply -f files.yaml` 套用：
 
 ```yaml
 apiVersion: seaweed.seaweedfs.com/v1
@@ -242,7 +273,7 @@ metadata:
   name: files-uploads
 spec:
   name: uploads
-  clusterRef:
+  seaweedRef:
     name: files
   reclaimPolicy: Delete
   access:
@@ -255,6 +286,66 @@ spec:
 - 每個儲存貯體是一個 Bucket，名稱是 `<物件儲存名稱>-<儲存貯體名稱>`，`spec.name` 才是 S3 看到的名稱。新增儲存貯體就是再建一個 Bucket。
 - 要指定儲存類別，在 `master.persistence`、`filer.persistence` 加 `storageClassName`，在 `volume` 加 `storageClassName`。
 - 擴充容量：改 `spec.volume.requests.storage`，例如 `kubectl -n shop patch seaweed files --type=merge -p '{"spec":{"volume":{"requests":{"storage":"20Gi"}}}}'`。
+
+只能用部分儲存貯體的金鑰是另外一組 S3Identity 和 S3Credentials，加上只列出這些儲存貯體的 S3Policy 和它的 S3PolicyBinding。下面是只能讀 `uploads` 的 `files-cdn`：
+
+```yaml
+apiVersion: seaweed.seaweedfs.com/v1
+kind: S3Identity
+metadata:
+  name: files-cdn
+  labels:
+    zeabur.com/access-key: files-cdn
+spec:
+  seaweedRef:
+    name: files
+---
+apiVersion: seaweed.seaweedfs.com/v1
+kind: S3Policy
+metadata:
+  name: files-cdn
+  labels:
+    zeabur.com/access-key: files-cdn
+spec:
+  seaweedRef:
+    name: files
+  statements:
+    - effect: Allow
+      actions: ["s3:ListBucket", "s3:GetBucketLocation"]
+      resources: ["uploads"]
+    - effect: Allow
+      actions: ["s3:GetObject"]
+      resources: ["uploads/*"]
+---
+apiVersion: seaweed.seaweedfs.com/v1
+kind: S3PolicyBinding
+metadata:
+  name: files-cdn
+  labels:
+    zeabur.com/access-key: files-cdn
+spec:
+  seaweedRef:
+    name: files
+  policyRef:
+    name: files-cdn
+  subjects:
+    - kind: S3Identity
+      name: files-cdn
+---
+apiVersion: seaweed.seaweedfs.com/v1
+kind: S3Credentials
+metadata:
+  name: files-cdn
+  labels:
+    zeabur.com/access-key: files-cdn
+spec:
+  seaweedRef:
+    name: files
+  identityRef:
+    name: files-cdn
+```
+
+讀寫的儲存貯體，在 `statements` 的第一條加 `s3:ListBucketMultipartUploads`，在第二條加 `s3:PutObject`、`s3:DeleteObject`、`s3:AbortMultipartUpload` 和 `s3:ListMultipartUploadParts`。金鑰存在 `files-cdn` 機密變數裡。撤銷就是刪除這四個物件，先刪 S3Credentials。
 
 **接到服務**只是替服務加環境變數。存成 `connect.yaml`，用 `kubectl -n shop patch deployment web --patch-file connect.yaml` 套用：
 
@@ -309,7 +400,7 @@ kubectl -n shop delete seaweed files
 
 先中斷應用程式和物件儲存的連線，或把服務改接到要保留的目的地。接著在物件儲存右上角的**更多**選**刪除物件儲存**。
 
-刪除清單包含儲存貯體、身分與金鑰相關物件、Seaweed，以及 Zeabur 找到的資料磁碟區。逐一確認後再套用。底層磁碟是否留下，取決於磁碟的回收政策。
+刪除清單包含儲存貯體、身分與金鑰相關物件、Seaweed，以及 Zeabur 開源版找到的資料磁碟區。逐一確認後再套用。底層磁碟是否留下，取決於磁碟的回收政策。
 
 <Callout type="warn">
 刪除整個物件儲存會中斷 S3 連線，貯體與磁碟區的刪除也可能移除所有檔案。先完成資料複製並確認應用程式已改接，再執行刪除。

@@ -17,8 +17,7 @@ memory = []
 
 [dependencies]
 zeabur-core.workspace = true
-# Already in the binary through k8s-openapi: the claims of a JWT.
-base64.workspace = true
+zeabur-model.workspace = true
 futures-util.workspace = true
 http.workspace = true
 # kube-rs's default client with a pool that closes idle connections (see `client` in lib.rs);
@@ -27,11 +26,17 @@ hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-timeout.workspace = true
 hyper-util.workspace = true
+json-patch.workspace = true
 k8s-openapi.workspace = true
-kube.workspace = true
+# The `CustomResource` derive of the kopium-generated `helm_controller` types.
+kube = { workspace = true, features = ["derive"] }
+# The JSON Schema of the `GatewayClass` derive, which a test checks against the CRD.
+schemars.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Already in the binary through zeabur-api: the header blocks of the file manager's archives.
+tar.workspace = true
 thiserror.workspace = true
 tower = { workspace = true, features = ["retry"] }
 tower-http.workspace = true
@@ -40,5 +45,7 @@ tracing.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+serde-saphyr.workspace = true
 zeabur-kube = { workspace = true, features = ["memory"] }
-zeabur-test-support = { workspace = true, features = ["sandbox"] }
+zeabur-test-support = { workspace = true, features = ["sandbox", "allocations"] }

@@ -1,7 +1,7 @@
 //! A project being deleted: its Namespace is `Terminating`, and the namespace controller says in
 //! its conditions what is left [k8s-ns-conditions]. When objects with finalizers hold it, they are
-//! listed as the person, so the interface can name them and show how to look at them. Zeabur
-//! never removes a finalizer.
+//! listed as the person, so the interface can name them and show how to look at them. Only a
+//! force deletion (`zeabur_plan::Change::ForceDeleteProject`) removes their finalizers.
 //!
 //! The controller's messages are `Some resources are remaining: <group-resource> has <n>
 //! resource instances, …` (`NamespaceContentRemaining`) and `Some content in the namespace has
@@ -12,20 +12,18 @@
 //! [k8s-ns-conditions]: https://kubernetes.io/docs/reference/kubernetes-api/cluster-resources/namespace-v1/#NamespaceStatus
 //! [k8s-ns-messages]: https://github.com/kubernetes/kubernetes/blob/v1.34.1/pkg/controller/namespace/deletion/status_condition_utils.go
 
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use zeabur_kube::k8s_openapi::api::core::v1::NamespaceStatus;
+use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_kube::{Cluster, DynamicObject, ResourceRef};
 
-/// Objects held back from more than this many kinds are not listed one by one.
-const KINDS_LISTED: usize = 10;
-
 /// A project whose Namespace is being deleted.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDeleting {
-    /// When the deletion started, RFC 3339.
-    pub since: String,
+    /// When the deletion started.
+    pub started_at: Timestamp,
     /// What is left, by resource, as the namespace controller counts it.
     pub remaining: Vec<RemainingContent>,
     /// The finalizers that hold objects back, as the namespace controller counts them.
@@ -35,7 +33,7 @@ pub struct ProjectDeleting {
 }
 
 /// Objects of one resource that are left.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RemainingContent {
     /// The API group; empty for the core group.
@@ -47,7 +45,7 @@ pub struct RemainingContent {
 }
 
 /// One finalizer that holds objects back.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RemainingFinalizer {
     /// The finalizer (`cnpg.io/cleanup`).
@@ -57,7 +55,7 @@ pub struct RemainingFinalizer {
 }
 
 /// An object whose finalizers keep the Namespace.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HeldObject {
     /// The API group; empty for the core group.
@@ -74,47 +72,73 @@ pub struct HeldObject {
 
 /// What the namespace controller says is left of `namespace`; `None` when it is not being
 /// deleted.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port answers objects of any kind"
+)]
 pub(super) async fn read(
     cluster: &dyn Cluster,
     project: &str,
     namespace: &DynamicObject,
 ) -> Option<ProjectDeleting> {
-    let since = namespace
-        .metadata
-        .deletion_timestamp
-        .as_ref()?
-        .0
-        .to_string();
-    let conditions = namespace
-        .data
-        .pointer("/status/conditions")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let message = |kind: &str| {
-        conditions
-            .iter()
-            .find(|c| {
-                c.get("type").and_then(Value::as_str) == Some(kind)
-                    && c.get("status").and_then(Value::as_str) == Some("True")
-            })
-            .and_then(|c| c.get("message").and_then(Value::as_str))
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let remaining = remaining(&message("NamespaceContentRemaining"));
-    let finalizers = finalizers(&message("NamespaceFinalizersRemaining"));
+    let since = namespace.metadata.deletion_timestamp.as_ref()?.0;
+    let remaining = remaining(&condition(namespace, "NamespaceContentRemaining"));
+    let finalizers = finalizers(&condition(namespace, "NamespaceFinalizersRemaining"));
     let held = if finalizers.is_empty() {
         Vec::new()
     } else {
-        held(cluster, project, &remaining).await
+        held(cluster, project, &remaining)
+            .await
+            .into_iter()
+            .map(|(resource, object)| HeldObject {
+                group: resource.group,
+                resource: resource.resource,
+                kind: resource.kind,
+                name: object.metadata.name.unwrap_or_default(),
+                finalizers: object.metadata.finalizers.unwrap_or_default(),
+            })
+            .collect()
     };
     Some(ProjectDeleting {
-        since,
+        started_at: since,
         remaining,
         finalizers,
         held,
     })
+}
+
+/// The objects with finalizers among what the namespace controller says is left of `namespace`,
+/// read as the person.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port answers objects of any kind"
+)]
+pub(crate) async fn held_objects(
+    cluster: &dyn Cluster,
+    project: &str,
+    namespace: &DynamicObject,
+) -> Vec<(ResourceRef, DynamicObject)> {
+    let remaining = remaining(&condition(namespace, "NamespaceContentRemaining"));
+    held(cluster, project, &remaining).await
+}
+
+/// The message of `namespace`'s condition `kind` when it is `True`; empty otherwise.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the cluster port answers objects of any kind"
+)]
+fn condition(namespace: &DynamicObject, kind: &str) -> String {
+    namespace
+        .data
+        .get("status")
+        .and_then(|s| NamespaceStatus::deserialize(s).ok())
+        .and_then(|s| s.conditions)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|c| c.type_ == kind && c.status == "True")
+        .and_then(|c| c.message)
+        .unwrap_or_default()
 }
 
 /// The items of a condition message: what follows the colon, split on `", "`.
@@ -158,16 +182,20 @@ fn finalizers(message: &str) -> Vec<RemainingFinalizer> {
 
 /// The objects with finalizers among `remaining`, read as the person; a resource that is not
 /// served or not readable is left out.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port answers objects of any kind"
+)]
 async fn held(
     cluster: &dyn Cluster,
     project: &str,
     remaining: &[RemainingContent],
-) -> Vec<HeldObject> {
+) -> Vec<(ResourceRef, DynamicObject)> {
     let Ok(served) = cluster.served_resources().await else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for left in remaining.iter().take(KINDS_LISTED) {
+    for left in remaining {
         let Some(found) = served
             .iter()
             .find(|s| s.group == left.group && s.resource == left.resource && s.namespaced)
@@ -178,16 +206,18 @@ async fn held(
         let Ok(Some(objects)) = cluster.list_objects(&resource, Some(project)).await else {
             continue;
         };
-        out.extend(objects.into_iter().filter_map(|object| {
-            let finalizers = object.metadata.finalizers.clone().unwrap_or_default();
-            (!finalizers.is_empty()).then(|| HeldObject {
-                group: found.group.clone(),
-                resource: found.resource.clone(),
-                kind: found.kind.clone(),
-                name: object.metadata.name.clone().unwrap_or_default(),
-                finalizers,
-            })
-        }));
+        out.extend(
+            objects
+                .into_iter()
+                .filter(|object| {
+                    object
+                        .metadata
+                        .finalizers
+                        .as_ref()
+                        .is_some_and(|f| !f.is_empty())
+                })
+                .map(|object| (resource.clone(), object)),
+        );
     }
     out
 }

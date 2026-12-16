@@ -2,14 +2,17 @@ import { useMutation, useQuery } from "@tanstack/react-query"
 import { useNavigate } from "@tanstack/react-router"
 import { useId, useState, type ReactNode } from "react"
 
+import { TrimmedInput } from "@/components/form-field"
 import { toProblem } from "@/api/client"
 import * as zeabur from "@/api/zeabur"
 import {
+  capabilitiesQuery,
   clusterQuery,
   creatableQuery,
   databasesQuery,
   nodesQuery,
   objectStorageQuery,
+  templatesQuery,
 } from "@/api/queries"
 import { useTakenNames } from "@/components/add/taken"
 import { useGates } from "@/components/gate"
@@ -30,7 +33,13 @@ import {
   type KeptReason,
   type Managed,
 } from "@/model/compose"
-import { engineName } from "@/model/databases"
+import {
+  creatable,
+  engineName,
+  missingTemplate,
+  unfinishedRequirement,
+  type Engine,
+} from "@/model/databases"
 import {
   hostProblem,
   imageOptions,
@@ -41,9 +50,11 @@ import {
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Card, CardRow, SectionLabel } from "@zeabur-oss/design-system/components/card"
-import { Input } from "@zeabur-oss/design-system/components/input"
 import { Label } from "@zeabur-oss/design-system/components/label"
 import { Switch } from "@zeabur-oss/design-system/components/switch"
+import { providerState, type ProviderState } from "@/lib/status"
+import { newObjectStorage } from "@/model/object-storage"
+import type { AppTemplate } from "@/model/app-templates"
 
 type Finding = ComposeService["findings"][number]
 type Offer = ReturnType<typeof managedOffer>
@@ -54,17 +65,41 @@ function useComposeContext(project: string) {
   const domains = useQuery(clusterQuery).data?.domains ?? {}
   const options = imageOptions(rightsOf(useQuery(creatableQuery(project)).data))
   const operators = useQuery(databasesQuery(project)).data?.operators ?? []
-  const store = useQuery(objectStorageQuery(project)).data?.state
+  const store = useQuery(objectStorageQuery(project)).data
   const nodes = useQuery(nodesQuery).data?.items.length || 1
+  const templates = useQuery(templatesQuery).data?.items ?? []
   const gates = useGates(project)
   const databases = gates("changeDatabases").open
   const objectStorage = gates("changeObjectStorage").open
   const mayCreate = (engine: Managed) => (engine === "objectStorage" ? objectStorage : databases)
   const taken = useTakenNames(project)
-  const states: Partial<Record<Managed, (typeof operators)[number]["state"]>> = {}
-  for (const o of operators) states[o.engine] = o.state
-  if (store) states.objectStorage = store
-  return { domains, options, nodes, states, mayCreate, taken }
+  const installations = useQuery(capabilitiesQuery).data?.items.flatMap((c) => c.installations)
+  const states = providerStates(
+    operators,
+    store,
+    templates,
+    (engine) =>
+      missingTemplate(engine, templates) ||
+      unfinishedRequirement(engine, templates, installations) !== undefined,
+  )
+  return { domains, options, nodes, templates, states, mayCreate, taken }
+}
+
+/** Each engine the project can make, and whether its operator is ready. An engine made from a
+ * template is offered once Zeabur has the template and its component is fully installed; object
+ * storage once Zeabur has the SeaweedFS template, whose disk size a new store starts from. */
+export function providerStates(
+  operators: Parameters<typeof creatable>[0],
+  store: { error?: Parameters<typeof providerState>[0] } | undefined,
+  templates: AppTemplate[],
+  blocked: (engine: Engine) => boolean,
+) {
+  const states: Partial<Record<Managed, ProviderState>> = {}
+  for (const o of creatable(operators))
+    if (!blocked(o.engine)) states[o.engine] = providerState(o.error)
+  if (store && newObjectStorage(templates).storage)
+    states.objectStorage = providerState(store.error)
+  return states
 }
 
 /** The file as the server reads it, and whether the text changed since. */
@@ -100,7 +135,7 @@ function useChoices(
 function differencesOf(
   conversion: Conversion | undefined,
   offers: Map<string, Offer>,
-  context: { project: string; nodes: number },
+  context: Parameters<typeof differences>[3],
 ): Map<string, Difference[]> {
   const out = new Map<string, Difference[]>()
   for (const service of conversion?.services ?? []) {
@@ -125,7 +160,11 @@ export function ComposeDrawer({ project, onClose }: { project: string; onClose: 
     conversion,
     context,
   )
-  const diffs = differencesOf(conversion, offers, { project, nodes: context.nodes })
+  const diffs = differencesOf(conversion, offers, {
+    project,
+    nodes: context.nodes,
+    templates: context.templates,
+  })
   const made = (conversion?.services ?? []).filter((s) => s.image)
   const problems = problemsOf(t, made, choices.published, context.taken)
   const planner = usePlanStep(project, onClose, () => {
@@ -136,6 +175,7 @@ export function ComposeDrawer({ project, onClose }: { project: string; onClose: 
     if (!conversion || problems.size > 0 || made.length === 0) return
     planner.plan({
       title: t("add.composePlan", made.length),
+      via: "compose",
       changes: composeChanges(conversion, choices, { project, ...context }),
       notes: notesOf(t, conversion, offers, diffs, choices.managed, envFiles),
     })
@@ -232,7 +272,7 @@ function Footer({
 
 const ReadError = ({ error }: { error: Error | null }) =>
   error ? (
-    <Alert variant="destructive">
+    <Alert variant="destructive" role="alert">
       <AlertDescription>{toProblem(error).detail}</AlertDescription>
     </Alert>
   ) : null
@@ -511,13 +551,16 @@ function PublicDomain({
         {t("add.publicUrl")}
       </Toggle>
       {host === undefined ? null : (
-        <Input
+        <TrimmedInput
           size="sm"
           mono
+          inputMode="url"
           aria-label={t("add.publicUrl")}
           value={host}
           placeholder={placeholder}
-          onChange={(event) => onHost(event.target.value.trim())}
+          autoComplete="off"
+          spellCheck={false}
+          onValue={onHost}
         />
       )}
     </span>
@@ -578,9 +621,9 @@ function keptText(t: Translate, kept: KeptReason, image: string, service: Compos
   return KEPT[kept](t, image, counterpart ? managedName(t, counterpart) : "")
 }
 
-type Of<C extends Finding["code"]> = Extract<Finding, { code: C }>
+type Of<C extends Finding["type"]> = Extract<Finding, { type: C }>
 const FINDING: {
-  [C in Finding["code"]]: (t: Translate, finding: Of<C>, service: ComposeService) => string
+  [C in Finding["type"]]: (t: Translate, finding: Of<C>, service: ComposeService) => string
 } = {
   privileged: (t) => t("add.composeFinding.privileged"),
   hostNetwork: (t) => t("add.composeFinding.hostNetwork"),
@@ -598,7 +641,7 @@ const FINDING: {
 }
 
 const findingText = (t: Translate, finding: Finding, service: ComposeService) =>
-  (FINDING[finding.code] as (t: Translate, f: Finding, s: ComposeService) => string)(
+  (FINDING[finding.type] as (t: Translate, f: Finding, s: ComposeService) => string)(
     t,
     finding,
     service,

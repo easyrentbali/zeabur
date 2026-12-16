@@ -4,6 +4,8 @@ import {
   canGrow,
   chosenClass,
   classNamed,
+  copiesOf,
+  databaseClass,
   offeredClasses,
   placementOf,
   type ProjectStorage,
@@ -34,20 +36,30 @@ const longhorn: StorageClass = {
   bindingMode: "Immediate",
 }
 
+const longhornLocal: StorageClass = {
+  ...longhorn,
+  origin: origin("longhorn-local"),
+  name: "longhorn-local",
+  kind: "local",
+}
+
 const storage: ProjectStorage = {
   id: "projects/shop/storage",
   classes: [longhorn, localPath],
   claims: [],
-  unreadable: [],
+  newDiskSize: "1Gi",
+  errors: [],
 }
 
 const refused: ProjectStorage = {
   ...storage,
   classes: [],
-  unreadable: [
+  errors: [
     {
-      resource: "storageclasses.storage.k8s.io",
-      kubernetes: { code: 403, reason: "Forbidden", message: "forbidden" },
+      code: 403,
+      reason: "Forbidden",
+      message: "forbidden",
+      details: { kind: "storageclasses", group: "storage.k8s.io" },
     },
   ],
 }
@@ -75,6 +87,39 @@ describe("classes", () => {
   })
 })
 
+describe("a new database's class", () => {
+  const withLonghorn = { ...storage, classes: [longhorn, longhornLocal, localPath] }
+  const longhornDefault = {
+    ...storage,
+    classes: [
+      { ...longhorn, default: true },
+      { ...localPath, default: false },
+    ],
+  }
+
+  test("two or more instances go on a local class, one that can grow first", () => {
+    expect(databaseClass(withLonghorn, 3)).toBe("longhorn-local")
+    expect(databaseClass(longhornDefault, 2)).toBe("local-path")
+  })
+
+  test("a default that is the local class is sent as no class", () => {
+    expect(databaseClass(storage, 3)).toBeUndefined()
+  })
+
+  test("one instance, or a cluster with no local class, keeps the default", () => {
+    expect(databaseClass(withLonghorn, 1)).toBeUndefined()
+    const onlyLonghorn = { ...storage, classes: [{ ...longhorn, default: true }] }
+    expect(databaseClass(onlyLonghorn, 3)).toBeUndefined()
+    const staticLocal = { ...localPath, name: "disks", provisioner: "kubernetes.io/no-provisioner" }
+    const withStatic = {
+      ...onlyLonghorn,
+      classes: [...onlyLonghorn.classes, { ...staticLocal, default: false }],
+    }
+    expect(databaseClass(withStatic, 3)).toBeUndefined()
+    expect(databaseClass(refused, 3)).toBeUndefined()
+  })
+})
+
 describe("placement", () => {
   test("a pinned volume names its node, a Longhorn one moves", () => {
     expect(placementOf({ ...claim, pinned: true, node: "vps-3" }, localPath)).toEqual({
@@ -82,6 +127,12 @@ describe("placement", () => {
       node: "vps-3",
     })
     expect(placementOf({ ...claim, pinned: false }, longhorn)).toEqual({ kind: "moves" })
+  })
+
+  test("a local Longhorn volume stays on its replica's node", () => {
+    const local = { ...claim, storageClass: "longhorn-local", volume: "pvc-1", pinned: false }
+    expect(placementOf(local, longhornLocal, "vps-2")).toEqual({ kind: "node", node: "vps-2" })
+    expect(placementOf(local, longhornLocal)).toEqual({ kind: "pinned" })
   })
 
   test("without its volume, a local claim is placed by its replica or by first use", () => {
@@ -92,5 +143,24 @@ describe("placement", () => {
     expect(placementOf({ ...claim, volume: "pvc-1" }, localPath)).toEqual({ kind: "pinned" })
     expect(placementOf(claim, localPath)).toEqual({ kind: "firstUse" })
     expect(placementOf(claim, undefined)).toBeUndefined()
+  })
+})
+
+describe("copies", () => {
+  const volume = {
+    origin: { apiVersion: "longhorn.io/v1beta2", kind: "Volume", name: "pvc-1" },
+    name: "pvc-1",
+    robustness: "degraded" as const,
+    replicas: 3,
+    readyReplicas: 2,
+  }
+
+  test("a Longhorn volume gives its usable copies and the copies it asks for", () => {
+    expect(copiesOf({ ...claim, longhorn: volume })).toEqual({ ready: 2, wanted: 3 })
+  })
+
+  test("a claim off Longhorn, or one Longhorn does not know, gives none", () => {
+    expect(copiesOf(claim)).toBeUndefined()
+    expect(copiesOf({ ...claim, longhorn: { ...volume, robustness: "unknown" } })).toBeUndefined()
   })
 })

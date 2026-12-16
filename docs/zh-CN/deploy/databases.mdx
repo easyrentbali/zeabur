@@ -1,31 +1,32 @@
 ---
 title: 创建、备份与还原数据库
 description: 创建五种受支持的数据库、连接到服务，并完成备份、还原或转储导出。
-source: "c11818811dd7"
 ---
 
-在项目的**新增**菜单中选择数据库引擎，配置版本和存储空间，再点击**检查变更**。数据库就绪后，用**连接到服务**添加连接变量。要保留可还原的数据，接着到**备份**配置 S3 目的地。
+在项目的**新建**菜单中选择数据库引擎，配置版本和存储空间，再点击**检查变更**。数据库就绪后，用**连接到服务**添加连接变量。要保留可还原的数据，接着到**备份**配置 S3 目的地。
 
 ## 开始前
 
 - 已有项目，并有创建数据库和所需机密变量的权限。为服务添加连接时，还需要修改该服务的权限。
-- 管理员已安装所选引擎的 operator。缺少时，**新增**菜单会在引擎下方写出要先安装哪个 operator，点击后会列出安装命令，见[查看与安装集群组件](../cluster/components.mdx)。
-- 集群有可用的存储类和足够空间。创建多个实例时，表单中的容量和资源数值均按每个实例计算。
+- 管理员已安装所选引擎的 operator。缺少时，**新建**菜单会在引擎下方写出要先安装哪个 operator，点击后会在**集群** → **组件**打开安装对话框，见[查看与安装集群组件](../cluster/components.mdx)。
+- 集群有可用的存储类和足够空间。创建多个副本时，表单中的容量和资源数值均按每个副本计算。
 - 要配置备份，准备集群可访问的 S3 兼容端点、已有的存储桶和密钥，或可读取的[共享 S3 目的地](../cluster/s3-destinations.mdx)。PostgreSQL 备份还需要 Barman Cloud 插件。
 
 ## 选择引擎
 
-| 引擎 | 管理组件 | 创建表单提供的版本 | 默认每个实例容量 |
+| 引擎 | 管理组件 | 创建表单提供的版本 | 默认每个副本容量 |
 | --- | --- | --- | --- |
-| PostgreSQL | CloudNativePG | 18、17、16 | 5 GiB |
+| PostgreSQL | CloudNativePG | 19、18、17、16 | 5 GiB |
 | MongoDB | Percona Operator for MongoDB | 8.0、7.0 | 10 GiB |
 | MySQL | MOCO | 8.4 | 10 GiB |
 | MariaDB | mariadb-operator | 12.3、11.8 | 10 GiB |
 | Dragonfly（兼容 Redis） | Dragonfly Operator | 1.34 | 2 GiB |
 
-表单默认选择最新版本。MongoDB 8.0 在部分 Linux 版本上需要修改一项内存配置才能启动，Zeabur 创建和还原的 MongoDB 8 都会添加 `GLIBC_TUNABLES=glibc.pthread.rseq=1`，性能可能略有下降。对于之前创建、尚未添加这项配置的 MongoDB 8，数据库页面会显示提醒，点击“修改配置”即可补上。
+表单默认选择 PostgreSQL 18，其他数据库则选择最新版本。MongoDB 8.0 在部分 Linux 版本上需要修改一项内存配置才能启动，Zeabur 开源版创建和还原的 MongoDB 8 都会添加 `GLIBC_TUNABLES=glibc.pthread.rseq=1`，性能可能略有下降。对于之前创建、尚未添加这项配置的 MongoDB 8，数据库页面会显示提醒，点击“修改配置”即可补上。
 
 Dragonfly 的许可证为 `Apache-2.0 AND BUSL-1.1`。选用前阅读表单显示的许可限制，尤其是向他人提供托管数据库服务的场景。
+
+由 MongoDB Controllers for Kubernetes 运行的 MongoDB 数据库（`MongoDBCommunity` 对象）也会显示在项目中，包括状态、成员和连接信息。Zeabur 开源版不会创建、备份、还原或删除这些数据库，这些操作请通过 MongoDB Controllers for Kubernetes 完成。数据库的 YAML 可以在“设置”标签页修改。
 
 ## 创建并连接到应用
 
@@ -34,15 +35,22 @@ Dragonfly 的许可证为 `Apache-2.0 AND BUSL-1.1`。选用前阅读表单显�
 
 ### 填写数据库配置
 
-在项目中选择**新增** → 所需引擎，或点击**新建数据库**。
+在项目中选择**新建** → 所需引擎，或点击**新建数据库**。
 
-填写**名称**，选择**版本**、**实例数**、**每个实例的存储空间**、**规格**和存储类。名称最多 30 个字符，使用小写字母、数字和连字符，以字母开头。
+填写**名称**，选择**版本**、**副本数**、**每个副本的存储空间**和存储类。CPU 和内存使用引擎的 Zeabur Catalog 模板默认值，表单会写出每个副本预留多少，创建后再到**设置**调整。名称最多 30 个字符，使用小写字母、数字和连字符，以字母开头。
 
-单节点集群默认一个实例。多节点集群的 MongoDB、MySQL 默认三个，其余引擎默认一个。MongoDB、MySQL 可选 1、3、5，其他引擎按表单提供的数量选择。
+单节点集群默认一个副本。多节点集群的 MongoDB、MySQL 默认三个，其余引擎默认一个。MongoDB、MySQL 可选 1、3、5，其他引擎按表单提供的数量选择。
 
-只有一个实例时，故障后没有其他实例接管，数据也只存在一个卷上。需要容错时，除了实例数量，还要安排实例分布和存储位置。
+只有一个副本时，故障后没有其他副本接管，数据也只存在一个卷上。需要容错时，除了副本数量，还要安排副本分布和存储位置。
 
-![新增 PostgreSQL 的表单，已填写名称、版本、实例数和存储空间，并提醒只有一个实例](../images/shots/database-form.avif)
+没有改选**存储类**时，表单按副本数选择：
+
+- 两个或更多副本：每个副本已经有一份完整的数据，表单默认选**本地磁盘**，数据只放在副本所在的节点。装了 Longhorn 的集群用 `longhorn-local`，其他 K3s 集群用 `local-path`。这样 Longhorn 不会把每次写入再复制到其他节点。
+- 一个副本：用集群的默认存储类。默认是 Longhorn 时，数据另外存在其他节点上。
+
+本地磁盘上的副本只在那个节点运行。节点停机时，那个副本要等节点恢复才会再启动，其他副本继续运行。节点的磁盘损坏时，那个副本的数据也一起丢失。已经创建的数据库保持原来的存储类。
+
+![新增 PostgreSQL 的表单，已填写名称、版本、副本数和存储空间，并提醒只有一个副本](../images/shots/database-form.avif)
 
 </Step>
 <Step>
@@ -67,9 +75,9 @@ Dragonfly 的许可证为 `Apache-2.0 AND BUSL-1.1`。选用前阅读表单显�
 
 ### 检查并应用
 
-点击**检查变更**，确认引擎、名称、实例数和容量。如果同时连接到服务，也要检查哪些服务会更新连接。
+点击**检查变更**，确认引擎、名称、副本数和容量。如果同时连接到服务，也要检查哪些服务会更新连接。
 
-应用后打开数据库，等待**就绪**，再确认实例数量。刚创建时如果显示**未知**，到**事件**、**日志**查看 operator 和实例的状态。
+应用后打开数据库，等待**就绪**，再确认副本数量。刚创建时如果显示**未知**，到**事件**、**日志**查看 operator 和副本的状态。
 
 </Step>
 </Steps>
@@ -80,10 +88,12 @@ Dragonfly 的许可证为 `Apache-2.0 AND BUSL-1.1`。选用前阅读表单显�
 
 ## 配置 S3 备份
 
+PostgreSQL、MongoDB、MySQL、MariaDB 可以备份到 S3。Dragonfly 没有**备份**，数据存在卷上的快照里，启动时会加载最新的那份。
+
 1. 打开数据库的**备份** → **设置备份**。
 2. **S3 目的地**默认选择集群中添加的第一个目的地。要使用其他位置，改选另一个目的地，或选择**手动输入**，填写**端点**、**存储桶**、**区域**、**访问密钥 ID**、**私密访问密钥**。集群还没有目的地时，表单会提供添加目的地的入口。
 3. 有**文件夹**字段时，可指定存储位置，留空则使用数据库名称。MySQL 固定写入 `moco/<项目名称>/<数据库名称>`。
-4. 在**定时**中选择**每天 03:00（UTC）** 或**每周日 03:00（UTC）**。北京时间对应上午 11:00。
+4. 在**定时**中选择**每天**或**每周**，每周备份再选择**星期**，然后选择**时间**。星期和时间按浏览器的时区选择，下方会写出换算后的 UTC 时间。新备份默认每天 03:00（UTC）。Zeabur 开源版保存的是 UTC 时间，不会随夏令时调整。
 5. 按引擎设置保留方式，点击**检查变更**。检查页面会逐项列出定时时间和目标、保留天数、存放密钥的机密变量，以及数据库是否会重启。确认后点击**设置备份**。
 
 <Callout type="warn">
@@ -98,13 +108,20 @@ CloudNativePG（PostgreSQL）的备份文件以明文存入存储桶。请使用
 | MongoDB | 将表单中的天数换算成份数。每日备份保留相同份数，每周备份保留天数除以 7 后向上取整 | 有 | 已成功且包含还原信息的备份 |
 | MySQL | 保留所有备份，在 S3 存储桶中设置生命周期清理规则 | 无，按定时配置运行 | 已成功且包含还原信息的备份 |
 | MariaDB | **保留天数** | 有 | 已成功且包含还原信息的备份 |
-| Dragonfly | 保留所有快照，在 S3 存储桶中设置生命周期清理规则 | 无，按定时配置及停止时写入快照 | 最新快照 |
 
-<Callout type="warn">
-只有一个实例的 Dragonfly 在切换到 S3 快照配置时会重启。如果目标位置还没有快照，Dragonfly 会从空数据开始，原数据只保留在原卷的快照中。已有数据时，先安排数据迁移，再应用这项变更。
-</Callout>
+PostgreSQL、MongoDB、MariaDB 配置好备份后，点击页面上方的**立即备份**，检查页面会显示备份目的地。再次点击**立即备份**，到**备份记录**等待备份成功。第一条成功记录出现之前，还没有可还原的备份。
 
-PostgreSQL、MongoDB、MariaDB 配置好备份后，点击页面上方的**立即备份**，检查页面会显示备份目的地。再次点击**立即备份**，到**备份记录**等待备份成功。第一条成功记录出现之前，还没有可还原的备份。Dragonfly 的快照不会列在这个页面，需要到 S3 目标确认快照文件。
+## 更改或关闭备份
+
+备份开启后，**备份**的**目的地**区块有**编辑**和**关闭备份**。
+
+1. 点击**编辑**。表单会带入当前的端点、存储桶、文件夹、定时和保留天数，但不会显示访问密钥。
+2. 修改需要改的地方。要沿用密钥，**访问密钥 ID** 和**私密访问密钥**都留空；要替换，就两个都填，或选一个共享的 S3 目的地复制密钥。PostgreSQL 和 MySQL 的区域和密钥存在一起，**区域**留空就沿用。
+3. 点击**检查变更**，看过每一句说明后，点击**更改备份**。
+
+换到别的存储桶、文件夹或端点时，之前的备份会留在原处，要从那些备份还原需要用旧的设置。PostgreSQL 要等下一次定时备份完成，才能从新的目的地还原到某个时间点。
+
+**关闭备份**会停掉定时任务，数据库不再把备份发送到存储桶。密钥机密变量 `<name>-backups-s3` 会保留，存储桶里现有的备份也都还在。PostgreSQL 和 MariaDB 的定时只是暂停，所以**还原为新数据库**仍会列出备份。MySQL 的 BackupPolicy 会保留，MOCO 会删除备份用的 CronJob。要重新开启备份，在**设置备份**填写表单即可，表单会带入之前的设置，密钥留空就沿用已保存的密钥。
 
 ## 还原为新数据库并切换服务
 
@@ -115,7 +132,7 @@ PostgreSQL、MongoDB、MariaDB 配置好备份后，点击页面上方的**立�
 
 到原数据库的**备份**，点击**还原为新数据库**。选择**备份**，填写尚未使用的**新数据库名称**，再检查并应用。
 
-PostgreSQL、MongoDB、MySQL、MariaDB 只列出成功且包含还原信息的记录。Dragonfly 使用**最新的快照**。新数据库沿用原来的规格，数据停留在所选备份的时间点，原数据库和应用连接保持不变。
+PostgreSQL、MongoDB、MySQL、MariaDB 只列出成功且包含还原信息的记录。新数据库沿用原来的 CPU 和内存，数据停留在所选备份的时间点，原数据库和应用连接保持不变。
 
 </Step>
 <Step>
@@ -152,11 +169,22 @@ PostgreSQL、MongoDB、MySQL、MariaDB 只列出成功且包含还原信息的�
 | MongoDB | `mongodump --archive --gzip --oplog`，下载 `.archive.gz`。 |
 | MySQL | `mysqldump --single-transaction`，排除系统数据库，下载 gzip 压缩的 SQL。 |
 | MariaDB | `mariadb-dump --single-transaction`，排除系统数据库，下载 gzip 压缩的 SQL。 |
-| Dragonfly | 没有**导出**操作，使用快照备份。 |
+| Dragonfly | 没有**导出**操作，数据存在卷上的快照里。 |
 
 导出使用你的 `pods/exec` 权限在数据库容器中运行。MySQL 还需要读取数据库机密变量的权限。如果下载失败或中途停止，文件不完整，需要重新导出。
 
 下载的转储文件可交给相应的数据库工具处理。**还原为新数据库**使用 S3 备份记录，不提供上传转储文件的字段。
+
+## 从集群外连接
+
+数据库页面的**连接**列出的地址只能在集群内部使用。要从自己的电脑连接，例如用 `psql` 或桌面客户端，在你的电脑上运行**从集群外连接**下面的命令。这些命令使用 kubectl 和你的 kubeconfig，所有引擎都能用：
+
+```sh
+kubectl -n shop port-forward svc/orders-rw 15432:5432
+kubectl -n shop get secret orders-app -o go-template='{{.data.password | base64decode}}'
+```
+
+第一条命令通过 kube-apiserver 把本机的一个端口接到数据库，保持运行，按 Ctrl-C 断开。第二条命令打印密码。页面也列出 `127.0.0.1` 上的连接字符串。集群里什么都不改。你需要在项目里有 `create pods/portforward` 权限，也要能读取 Secret，开发者都有。要从自己的电脑登录，在 psql、DBeaver 中打开数据库，见[从自己的电脑或 CI 连接](./from-outside.mdx)。
 
 ## 确认结果
 
@@ -172,7 +200,7 @@ kubectl -n shop wait --for=condition=Ready mariadb/blogdb --timeout=10m
 kubectl -n shop wait --for=jsonpath='{.status.phase}'=Ready dragonfly/cache --timeout=10m
 ```
 
-Zeabur 创建的数据库对象、机密变量和备份配置都带有 `zeabur.com/database: <名称>`，用这个标签列出同一数据库的对象：
+Zeabur 开源版创建的数据库对象、机密变量和备份配置都带有 `zeabur.com/database: <名称>`，用这个标签列出同一数据库的对象：
 
 ```sh
 kubectl -n shop get secret,job -l zeabur.com/database=shopdb
@@ -192,7 +220,7 @@ PostgreSQL 的 Backup `PHASE` 为 `completed`，MongoDB 的备份 `STATUS` 为 `
 
 ## 用 kubectl 完成相同操作
 
-数据库由各引擎的 operator 管理，Zeabur 只写入 operator 读取的对象。移除 Zeabur 后，operator 仍会正常运行。下面的 YAML 都是表单使用默认值（一个实例、**小**规格）创建的内容，保存为文件后用 `kubectl -n shop apply -f <文件>` 应用。将 `<24 个字母和数字>` 替换为自行生成的密码，例如 `openssl rand -base64 18 | tr -d '/+='`。
+数据库由各引擎的 operator 管理，Zeabur 开源版只写入 operator 读取的对象。移除 Zeabur 开源版后，operator 仍会正常运行。下面的 YAML 都是表单使用默认值（一个副本）创建的内容，保存为文件后用 `kubectl -n shop apply -f <文件>` 应用。将 `<24 个字母和数字>` 替换为自行生成的密码，例如 `openssl rand -base64 18 | tr -d '/+='`。
 
 <Tabs items={["PostgreSQL", "MongoDB", "MySQL", "MariaDB", "Dragonfly"]}>
 <Tab value="PostgreSQL">
@@ -212,8 +240,9 @@ spec:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 512Mi
     limits:
+      cpu: "1"
       memory: 512Mi
 ```
 
@@ -244,8 +273,9 @@ spec:
       resources:
         requests:
           cpu: 100m
-          memory: 512Mi
+          memory: 1Gi
         limits:
+          cpu: "1"
           memory: 1Gi
       volumeSpec:
         persistentVolumeClaim:
@@ -265,7 +295,7 @@ spec:
     image: percona/percona-backup-mongodb:2.15.0
 ```
 
-只有一个或两个实例时，需要添加 `unsafeFlags.replsetSize: true`。MongoDB 7.0 改用 `percona/percona-server-mongodb:7.0.43-23`，不需要 `GLIBC_TUNABLES`。operator 将用户 `app` 的密码存放在 `catalog-custom-user-secret` 的 `app` 中，服务连接到 `catalog-rs0`，端口为 27017。
+只有一个或两个副本时，需要添加 `unsafeFlags.replsetSize: true`。MongoDB 7.0 改用 `percona/percona-server-mongodb:7.0.43-23`，不需要 `GLIBC_TUNABLES`。operator 将用户 `app` 的密码存放在 `catalog-custom-user-secret` 的 `app` 中，服务连接到 `catalog-rs0`，端口为 27017。
 
 </Tab>
 <Tab value="MySQL">
@@ -310,6 +340,7 @@ spec:
               cpu: 100m
               memory: 512Mi
             limits:
+              cpu: "1"
               memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
@@ -393,7 +424,7 @@ spec:
               drop: [ALL]
 ```
 
-MOCO 不会创建应用的数据库，因此需要额外的 Job，使用 MOCO 的 `moco-writable` 账号创建数据库 `app` 和用户 `app`。annotation `zeabur.com/app-database` 和 `zeabur.com/app-secret` 告诉 Zeabur 应用使用的数据库和密码机密变量。不添加这两个 annotation，MySQL 仍会正常运行，但界面的**连接到服务**找不到应用账号。服务连接到 `moco-shopdb-primary`，端口为 3306。
+MOCO 不会创建应用的数据库，因此需要额外的 Job，使用 MOCO 的 `moco-writable` 账号创建数据库 `app` 和用户 `app`。annotation `zeabur.com/app-database` 和 `zeabur.com/app-secret` 告诉 Zeabur 开源版应用使用的数据库和密码机密变量。不添加这两个 annotation，MySQL 仍会正常运行，但界面的**连接到服务**找不到应用账号。服务连接到 `moco-shopdb-primary`，端口为 3306。
 
 </Tab>
 <Tab value="MariaDB">
@@ -443,8 +474,9 @@ spec:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 512Mi
     limits:
+      cpu: "1"
       memory: 512Mi
   podSecurityContext:
     runAsNonRoot: true
@@ -460,7 +492,7 @@ spec:
       drop: [ALL]
 ```
 
-有两个或更多实例时，添加 `replication: {enabled: true}`，服务改为连接 `blogdb-primary`。只有一个实例时连接 `blogdb`，端口为 3306。
+有两个或更多副本时，添加 `replication: {enabled: true}`，服务改为连接 `blogdb-primary`。只有一个副本时连接 `blogdb`，端口为 3306。
 
 </Tab>
 <Tab value="Dragonfly">
@@ -488,9 +520,10 @@ spec:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 384Mi
     limits:
-      memory: 512Mi
+      cpu: "1"
+      memory: 384Mi
   authentication:
     passwordFromSecret:
       name: cache-auth
@@ -647,7 +680,6 @@ spec:
 | MongoDB | PerconaServerMongoDB 的 `spec.backup`：`storages.backups.s3` 填写存储桶和端点，`credentialsSecret` 指向密钥机密变量（`AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY`），`tasks` 中有一项 `scheduled`。立即备份对应 PerconaServerMongoDBBackup。 |
 | MySQL | ServiceAccount `<名称>-backup`、BackupPolicy `<名称>-backups`，MySQLCluster 的 `spec.backupPolicyName` 指向后者。 |
 | MariaDB | Backup `<名称>-scheduled`，`schedule.cron` 是定时表达式，`maxRetention` 是保留时间。 |
-| Dragonfly | 在 Dragonfly 的 `spec.args` 中添加 `--s3_endpoint`、`--s3_use_https`，`spec.env` 读取密钥，`spec.snapshot.dir` 改为 `s3://<存储桶>/<文件夹>`。 |
 
 要查看字段的完整内容，可以先在界面中配置一次，再用 `kubectl -n shop get <种类> <名称> -o yaml` 对照。
 
@@ -703,7 +735,7 @@ spec:
 
 ## 调整容量与处理失败
 
-- 要更改**实例数**、**规格**或**每个实例的存储空间**，到**设置**修改，再点击**检查变更**。存储空间只能扩容，且需要使用支持扩容的存储类。Dragonfly 的快照卷大小在创建时确定，设置表单不提供扩容选项。
+- 要更改**副本数**、CPU 和内存或**每个副本的存储空间**，到**设置**修改，再点击**检查变更**。存储空间只能扩容，且需要使用支持扩容的存储类。Dragonfly 的快照卷大小在创建时确定，设置表单不提供扩容选项。
 - 找不到数据库引擎时，到**组件**检查 operator。如果页面明确显示无权读取，向管理员申请相应权限。
 - 创建后一直显示**未知**或未就绪时，查看**事件**和**日志**，确认 operator、卷、节点资源和镜像均可用。
 - PostgreSQL 无法配置备份时，先确认 Barman Cloud 插件已安装且可读取。插件随 CloudNativePG 组件一起安装，**备份**标签页的**安装方式**会列出命令。

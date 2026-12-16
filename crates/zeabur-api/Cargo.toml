@@ -13,12 +13,16 @@ workspace = true
 [dependencies]
 zeabur-core.workspace = true
 zeabur-gaps.workspace = true
+zeabur-http.workspace = true
 zeabur-graph.workspace = true
 zeabur-kube.workspace = true
 zeabur-model = { workspace = true, features = ["openapi"] }
 zeabur-modules.workspace = true
 zeabur-plan = { workspace = true, features = ["openapi"] }
 zeabur-catalog.workspace = true
+# Plans and applies components (`cluster::components`).
+zeabur-catalog-engine.workspace = true
+zeabur-telemetry.workspace = true
 axum = { workspace = true, features = ["ws", "tracing"] }
 base64.workspace = true
 bytes.workspace = true
@@ -27,27 +31,40 @@ flate2.workspace = true
 form_urlencoded.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
-# The registry client of `images`: the HTTPS stack kube-rs already ships.
-hyper-rustls.workspace = true
+# The object store and S3 clients: the HTTPS stack kube-rs already ships.
+hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
+instant-xml.workspace = true
+json-patch.workspace = true
+# The kubeconfig of the tools pod.
+kube.workspace = true
 pastey.workspace = true
+rusty-s3.workspace = true
 rustls.workspace = true
-rustls-platform-verifier.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
 # Reads the vendored error-pages template.
 serde-saphyr.workspace = true
 secrecy.workspace = true
+zeabur-identity-api.workspace = true
 semver.workspace = true
 sha2.workspace = true
 tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true
+tower-http.workspace = true
 tracing.workspace = true
+url.workspace = true
 utoipa.workspace = true
 utoipa-axum.workspace = true
+
+[features]
+# `cluster::catalog::Fixture`: Zeabur Catalog's API from the files of zeabur-catalog's tests.
+fixture = ["zeabur-catalog/fixture"]
 
 [[example]]
 name = "demo"
@@ -55,18 +72,22 @@ name = "demo"
 test = true
 
 [dev-dependencies]
-# A fake GitHub's App key in the GitHub App tests.
+# Zeabur Catalog's API as files, for the tests and the demo.
+zeabur-api = { workspace = true, features = ["fixture"] }
+zeabur-catalog = { workspace = true, features = ["fixture"] }
+# A fake GitHub App key in the tests and the demo.
 aws-lc-rs.workspace = true
 zeabur-kube = { workspace = true, features = ["memory"] }
-zeabur-test-support = { workspace = true, features = ["sandbox", "tls"] }
+zeabur-test-support = { workspace = true, features = ["allocations", "sandbox", "scene", "tls"] }
 zeabur-ui = { workspace = true, features = ["interface"] }
 http-body-util.workspace = true
 tokio-tungstenite.workspace = true
 # YAML output of the OpenAPI document, for the committed copy only.
 serde-saphyr = { workspace = true, features = ["serialize"] }
 zeabur-core.workspace = true
-kube.workspace = true
 serde.workspace = true
 tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Paused time, for deadlines.
+tokio = { workspace = true, features = ["test-util"] }

@@ -6,77 +6,51 @@
 //! | Route | What it does |
 //! |---|---|
 //! | `GET /api/v1/cluster/tools` | the person's cluster tools pods and how they are doing; deletes those that are done with |
-//! | `POST /api/v1/cluster/tools/plan` | what starting one writes (the pod), and a token; writes nothing |
-//! | `POST /api/v1/cluster/tools/apply` | carries out that plan by its token |
+//! | `POST /api/v1/cluster/tools/plan` | what starting one writes (the pod); writes nothing |
+//! | `POST /api/v1/cluster/tools/apply` | starts it, or uses the one that still runs |
 //! | `GET /api/v1/cluster/tools/{name}/terminal` | a terminal in it, over a WebSocket |
 //! | `DELETE /api/v1/cluster/tools/{name}` | deletes it |
 //!
 //! Every route is refused unless kube-apiserver says the person may do everything everywhere. The
 //! pod goes in the terminal namespace with the projects' tools pods, and Zeabur's own service
-//! account creates it (see the `tools` module). `kubectl` starts in namespace `default`. As for
-//! node shells, a plan has no token while a binding lets anyone but cluster administrators and
-//! Zeabur's service account create pods in that namespace or run commands in its pods
-//! (`exposed`), and its apply is refused when one has appeared since. Everything else (the
-//! credential, the pod's lifetime) is the project tools pod's.
+//! account creates it (see the `tools` module). `kubectl` starts in namespace `default`. Everything
+//! else (the credential, the pod's lifetime) is the project tools pod's.
 
-use axum::Json;
-use axum::extract::{Path, State, WebSocketUpgrade};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 use utoipa::ToSchema;
-use zeabur_core::problem::{Denied, Kind, MEDIA_TYPE as PROBLEM, Problem};
-use zeabur_kube::k8s_openapi::jiff::Timestamp;
-use zeabur_kube::{Cluster, ObjectTarget, WriteBody};
+use zeabur_kube::{Cluster, WriteRequest};
 use zeabur_plan::terminal::ToolsScope;
 use zeabur_plan::{Plan, Warning, Write};
 
-use super::node_shells::{
-    ShellExposure, ShellWrite, ShellWriteAction, exposed_except, exposure_views, moved, plan_key,
-    require_admin, seal, send, yaml,
-};
+use super::node_shells::require_admin;
 use crate::access::Handoff;
-use crate::error::ApiError;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path, WebSocketUpgrade};
 use crate::handlers::{AppState, Credential, Person};
-use crate::plan_token::{self as token, LIFETIME_SECONDS, TokenError};
 use crate::pods::exec::Terminal;
 use crate::projects::writes::terminal::{Planner, list_pods, local_mode, tools_plan};
-use crate::projects::writes::token_problem;
 use crate::tools::{CLUSTER_ADMIN, Scope, ToolsStatus};
+use crate::writes::{ClusterWrite, WriteTarget};
 
-/// Sealed plans of this module start with this, so no other plan's token opens as one.
-const PREFIX: &str = "t1.";
 const WHAT: &str = "a kubectl terminal for the cluster";
 
 /// A plan that starts the person's cluster tools pod, or uses the one that still runs.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterToolsPlan {
-    /// Send this to `apply` to carry out exactly this plan; absent while `exposed` lists
-    /// bindings.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-    /// When the token stops working, RFC 3339.
-    pub expires_at: String,
     /// The namespace of the pod.
     pub namespace: String,
-    /// The pod it starts, or the one it uses.
+    /// The pod it uses, or the start of the name of the pod it starts; kube-apiserver adds the
+    /// rest.
     pub pod: String,
-    /// The writes, in order; none when it uses a running pod.
-    pub writes: Vec<ShellWrite>,
+    /// The writes, in order; none when it uses a running pod. Shown only: Zeabur's own service
+    /// account creates the pod, so `apply` makes it again from the request.
+    pub writes: Vec<ClusterWrite>,
     /// Who `kubectl` acts as and until when, or that a running pod is used.
     pub warnings: Vec<Warning>,
-    /// Bindings that let others into the pod, and so to the credential in it; the plan cannot be
-    /// applied while there is one.
-    pub exposed: Vec<ShellExposure>,
-}
-
-/// The token of a plan to apply.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct ClusterToolsApply {
-    /// The token `plan` returned.
-    pub token: String,
 }
 
 /// What an apply did.
@@ -88,75 +62,39 @@ pub struct ClusterToolsApplied {
     pub namespace: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Claims {
-    person: String,
-    groups: Vec<String>,
-    made_at: String,
-    pod: String,
-    expires_at: i64,
-}
-
 /// What a plan writes, worked out against the cluster as it is.
 struct Computed {
     namespace: String,
     plan: Plan,
     pod: String,
-    exposed: Vec<zeabur_plan::node_shell::Exposure>,
 }
 
 impl Computed {
-    /// Each write with what kube-apiserver would refuse it as; empty when a running pod is used.
-    fn writes(&self) -> Vec<(ObjectTarget, Value, Denied)> {
-        let mut writes = Vec::new();
-        let Some(pod) = self.plan.objects.first() else {
-            return writes;
+    /// The pod's creation; none when a running pod is used.
+    fn writes(&self) -> Vec<ClusterWrite> {
+        let Some(Write::Create { body }) = self.plan.objects.first().map(|o| &o.write) else {
+            return Vec::new();
         };
-        if let Write::Create { body } = &pod.write {
-            writes.push((
-                ObjectTarget {
-                    api_version: "v1".to_owned(),
-                    kind: "Pod".to_owned(),
-                    plural: "pods".to_owned(),
-                    namespace: self.namespace.clone(),
-                    name: self.pod.clone(),
-                },
-                body.clone(),
-                right(&self.namespace),
-            ));
-        }
-        writes
+        let target = WriteTarget {
+            api_version: "v1".to_owned(),
+            kind: "Pod".to_owned(),
+            plural: "pods".to_owned(),
+            namespace: self.namespace.clone(),
+            name: self.pod.clone(),
+        };
+        vec![ClusterWrite::create(target, body.clone(), body)]
     }
 }
 
-fn right(namespace: &str) -> Denied {
-    Denied {
-        verb: "create".to_owned(),
-        group: String::new(),
-        resource: "pods".to_owned(),
-        name: None,
-        namespace: Some(namespace.to_owned()),
-    }
-}
-
-/// `cluster` is the administrator's, which reads the bindings; `zeabur` is Zeabur's own service
-/// account, which reads the pods.
+/// `zeabur` is Zeabur's own service account, which reads the pods.
 async fn compute(
     state: &AppState,
-    cluster: &dyn Cluster,
     zeabur: &dyn Cluster,
     handoff: &Handoff,
     person: &str,
-    made_at: &str,
 ) -> Result<Computed, ApiError> {
     let settings = &state.settings.terminal;
     let namespace = settings.namespace.clone();
-    let trusted = zeabur
-        .whoami()
-        .await
-        .map_err(|e| ApiError::from(e.into_problem("Zeabur's own identity")))?;
-    let exposed = exposed_except(cluster, &namespace, Some(&trusted.username)).await?;
     let pods = list_pods(zeabur, &namespace).await?;
     let planner = Planner {
         settings,
@@ -164,14 +102,7 @@ async fn compute(
         handoff: Some(handoff),
         zeabur: Some(zeabur),
     };
-    let plan = tools_plan(
-        &planner,
-        handoff,
-        &namespace,
-        ToolsScope::Cluster,
-        &pods,
-        made_at,
-    );
+    let plan = tools_plan(&planner, handoff, &namespace, ToolsScope::Cluster, &pods);
     let pod = plan
         .objects
         .first()
@@ -190,8 +121,25 @@ async fn compute(
         namespace,
         plan,
         pod,
-        exposed,
     })
+}
+
+/// The person's cluster administrator check, their handoff credential, Zeabur's service account
+/// and the plan worked out with them.
+async fn computed(
+    state: &AppState,
+    cluster: &dyn Cluster,
+    handoff: Option<Handoff>,
+) -> Result<(std::sync::Arc<dyn Cluster>, Computed), ApiError> {
+    require_admin(cluster, WHAT, CLUSTER_ADMIN).await?;
+    let handoff = handoff.ok_or_else(local_mode)?;
+    let zeabur = crate::tools::zeabur(state)?;
+    let identity = cluster
+        .whoami()
+        .await
+        .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
+    let computed = compute(state, zeabur.as_ref(), &handoff, &identity.username).await?;
+    Ok((zeabur, computed))
 }
 
 /// The person's cluster tools pods, deleting those that are done with; cluster administrators
@@ -199,7 +147,7 @@ async fn compute(
 #[utoipa::path(get, path = "/api/v1/cluster/tools", tag = "cluster",
     operation_id = "getClusterTools",
     responses((status = 200, body = ToolsStatus),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+              Problems<403>))]
 pub(crate) async fn status(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -210,153 +158,65 @@ pub(crate) async fn status(
         .map(Json)
 }
 
-/// Works out what starting the person's cluster tools pod writes, and a token to apply it; writes
-/// nothing. Refused (`403`, `denied` naming `*` on `*`) unless the person may do everything
-/// everywhere; `400` on the person's own computer, where Zeabur holds no token to hand over;
-/// without a token while `exposed` lists bindings that let others into the pod.
+/// Works out what starting the person's cluster tools pod writes; writes nothing. Refused (`403`,
+/// `denied` naming `*` on `*`) unless the person may do everything everywhere; `400` on the
+/// person's own computer, where Zeabur holds no token to hand over.
 #[utoipa::path(post, path = "/api/v1/cluster/tools/plan", tag = "cluster",
     operation_id = "planClusterTools",
     responses((status = 200, body = ClusterToolsPlan),
-              (status = 400, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+              Problems<400>,
+              Problems<403>))]
 pub(crate) async fn plan(
     State(state): State<AppState>,
     Person(cluster): Person,
     Credential(handoff): Credential,
 ) -> Result<Json<ClusterToolsPlan>, ApiError> {
-    let sealing = plan_key(&state)?;
-    require_admin(cluster.as_ref(), WHAT, CLUSTER_ADMIN).await?;
-    let handoff = handoff.ok_or_else(local_mode)?;
-    let zeabur = crate::tools::zeabur(&state)?;
-    let identity = cluster
-        .whoami()
-        .await
-        .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
-    let now = (state.clock)();
-    let made_at = Timestamp::from_second(now.as_second())
-        .unwrap_or(Timestamp::UNIX_EPOCH)
-        .to_string();
-    let computed = compute(
-        &state,
-        cluster.as_ref(),
-        zeabur.as_ref(),
-        &handoff,
-        &identity.username,
-        &made_at,
-    )
-    .await?;
-    let expires_at = now.as_second().saturating_add(LIFETIME_SECONDS);
-    let claims = Claims {
-        person: identity.username,
-        groups: identity.groups,
-        made_at,
-        pod: computed.pod.clone(),
-        expires_at,
-    };
-    let writes = computed
-        .writes()
-        .into_iter()
-        .map(|(target, body, _)| ShellWrite {
-            action: ShellWriteAction::Create,
-            namespace: (!target.namespace.is_empty()).then(|| target.namespace.clone()),
-            kind: target.kind,
-            name: target.name,
-            yaml: yaml(&body),
-        })
-        .collect();
-    let token = if computed.exposed.is_empty() {
-        Some(seal(&sealing, PREFIX, &claims)?)
-    } else {
-        None
-    };
+    let (_, computed) = computed(&state, cluster.as_ref(), handoff).await?;
     Ok(Json(ClusterToolsPlan {
-        token,
-        expires_at: Timestamp::from_second(expires_at)
-            .unwrap_or(Timestamp::UNIX_EPOCH)
-            .to_string(),
+        writes: computed.writes(),
         namespace: computed.namespace,
         pod: computed.pod,
-        writes,
         warnings: computed.plan.warnings,
-        exposed: exposure_views(computed.exposed),
     }))
 }
 
-/// Carries out a plan by its token: checks it and the cluster again, dry-runs each write, then
-/// writes it.
+/// Starts the person's cluster tools pod, or uses the one that still runs: the plan is worked
+/// out again from the request, after the same check, and Zeabur's own service account dry-runs
+/// the pod, then creates it.
 #[utoipa::path(post, path = "/api/v1/cluster/tools/apply", tag = "cluster",
-    operation_id = "applyClusterTools", request_body = ClusterToolsApply,
+    operation_id = "applyClusterTools",
     responses((status = 200, body = ClusterToolsApplied),
-              (status = 400, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM),
-              (status = 422, body = Problem, content_type = PROBLEM)))]
+              Problems<400>,
+              Problems<403>,
+              Problems<409>,
+              Problems<422>))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "write bodies and JSON Patch operations are raw JSON"
+)]
 pub(crate) async fn apply(
     State(state): State<AppState>,
     Person(cluster): Person,
     Credential(handoff): Credential,
-    Json(request): Json<ClusterToolsApply>,
 ) -> Result<Json<ClusterToolsApplied>, ApiError> {
-    let sealing = plan_key(&state)?;
-    let claims: Claims = token::open_as(&sealing, PREFIX, &request.token).map_err(token_problem)?;
-    if (state.clock)().as_second() >= claims.expires_at {
-        return Err(token_problem(TokenError::Expired));
-    }
-    let identity = cluster
-        .whoami()
-        .await
-        .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
-    if (identity.username.as_str(), identity.groups.as_slice())
-        != (claims.person.as_str(), claims.groups.as_slice())
-    {
-        return Err(ApiError::from(Problem::new(
-            Kind::Forbidden,
-            "Someone else made this plan, or you made it with other group memberships.",
-        )));
-    }
-    require_admin(cluster.as_ref(), WHAT, CLUSTER_ADMIN).await?;
-    let handoff = handoff.ok_or_else(local_mode)?;
-    let zeabur = crate::tools::zeabur(&state)?;
-    let computed = compute(
-        &state,
-        cluster.as_ref(),
-        zeabur.as_ref(),
-        &handoff,
-        &claims.person,
-        &claims.made_at,
-    )
-    .await?;
-    if computed.pod != claims.pod {
-        return Err(moved("Your cluster tools pod"));
-    }
-    if !computed.exposed.is_empty() {
-        let names: Vec<String> = computed
-            .exposed
-            .iter()
-            .map(|e| format!("{} {}", e.kind, e.name))
-            .collect();
-        return Err(ApiError::from(Problem::new(
-            Kind::Conflict,
-            format!(
-                "Since the plan was made, {} let others into cluster kubectl terminals.",
-                names.join(", ")
-            ),
-        )));
-    }
-    for (target, body, refused) in computed.writes() {
-        for dry_run in [true, false] {
-            send(
-                zeabur.as_ref(),
-                target.clone(),
-                WriteBody::Create(body.clone()),
-                dry_run,
-                refused.clone(),
-            )
-            .await?;
+    let (zeabur, computed) = computed(&state, cluster.as_ref(), handoff).await?;
+    let requests: Vec<WriteRequest> = computed
+        .writes()
+        .iter()
+        .map(|w| crate::writes::request(&w.target.object(), &w.write))
+        .collect();
+    let written = match crate::writes::send(zeabur.as_ref(), &requests).await {
+        Ok(written) => written,
+        Err(refused) => {
+            return Err(crate::writes::problem(zeabur.as_ref(), &requests, refused).await);
         }
-    }
+    };
+    let pod = written
+        .iter()
+        .find_map(|w| w.object.as_ref()?.pointer("/metadata/name")?.as_str())
+        .map_or(computed.pod, str::to_owned);
     Ok(Json(ClusterToolsApplied {
-        pod: computed.pod,
+        pod,
         namespace: computed.namespace,
     }))
 }
@@ -366,9 +226,9 @@ pub(crate) async fn apply(
     operation_id = "deleteClusterTools",
     params(("name" = String, Path)),
     responses((status = 204, description = "Deleted"),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn delete(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -385,8 +245,8 @@ pub(crate) async fn delete(
     operation_id = "openClusterToolsTerminal",
     params(("name" = String, Path)),
     responses((status = 101, description = "Switched to the terminal's WebSocket"),
-              (status = 401, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+              Problems<401>,
+              Problems<403>))]
 pub(crate) async fn terminal(
     State(state): State<AppState>,
     terminal: Terminal,

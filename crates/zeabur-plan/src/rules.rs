@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zeabur_model::adapters::provenance::Tool;
+use zeabur_model::kernel::dns::is_hostname;
 
 /// A refusal, as a stable `snake_case` code (the fixtures' `error`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -20,6 +21,9 @@ impl Refusal {
         Self(code.to_owned())
     }
 }
+
+/// The label "Deploy an image" and "Deploy from Git" put on every object they create.
+pub const SERVICE_LABEL: &str = "app.kubernetes.io/name";
 
 // ── Environment variables ────────────────────────────────────────────────────────────────────
 
@@ -108,6 +112,10 @@ pub(crate) fn is_c_identifier(name: &str) -> bool {
 
 /// The `env` entry for a `set`.
 #[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub fn env_entry(change: &EnvEdit) -> Value {
     let mut entry = Map::new();
     entry.insert("name".to_owned(), Value::String(change.name.clone()));
@@ -138,11 +146,9 @@ pub fn env_entry(change: &EnvEdit) -> Value {
 
 /// Checks a hostname (`mutation.validateHostname`).
 ///
-/// DNS labels of letters, digits and inner hyphens, at most 63 characters each and 253 in all,
-/// optionally behind one `*.` wildcard: the form Ingress and Gateway API hostnames take
-/// [rfc1123] [gateway-hostname].
+/// A lower-case hostname ([`is_hostname`]), optionally behind one `*.` wildcard: the form Ingress
+/// and Gateway API hostnames take [gateway-hostname].
 ///
-/// [rfc1123]: https://www.rfc-editor.org/rfc/rfc1123#section-2
 /// [gateway-hostname]: https://gateway-api.sigs.k8s.io/reference/spec/#hostname
 ///
 /// # Errors
@@ -153,17 +159,7 @@ pub fn validate_hostname(hostname: &str) -> Result<(), Refusal> {
         return Err(Refusal::of("hostname_required"));
     }
     let name = hostname.strip_prefix("*.").unwrap_or(hostname);
-    let valid = name.len() <= 253
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
-    if valid {
+    if is_hostname(name) {
         Ok(())
     } else {
         Err(Refusal::of("invalid_hostname"))
@@ -231,6 +227,11 @@ pub struct FieldChange {
 /// Fields the server rewrites on every write and `status` are left out; a Secret's `data` and
 /// `stringData` values are compared as they are but shown as [`REDACTED`].
 #[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub fn diff(before: Option<&Value>, after: &Value) -> Vec<FieldChange> {
     let secret = after.get("kind").and_then(Value::as_str) == Some("Secret");
     let mut old = Vec::new();
@@ -306,6 +307,11 @@ fn is_noise(path: &str) -> bool {
         })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn flatten(path: &str, value: &Value, out: &mut Vec<(String, String)>) {
     if is_noise(path) {
         return;
@@ -339,6 +345,10 @@ fn flatten(path: &str, value: &Value, out: &mut Vec<(String, String)>) {
     }
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn scalar(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),

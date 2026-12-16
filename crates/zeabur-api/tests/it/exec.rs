@@ -25,8 +25,9 @@ mod tests {
     use zeabur_kube::k8s_openapi::jiff::Timestamp;
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{Cluster, NamespaceObjects, TerminalSize};
+    use zeabur_telemetry::Feature;
 
-    use crate::support::TestApi;
+    use crate::support::{TestApi, recorder, taken};
 
     type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -156,7 +157,9 @@ mod tests {
         output_until(&mut socket, "echo hello\r\n$ ").await;
 
         socket
-            .send(Message::text(r#"{"type":"resize","cols":120,"rows":40}"#))
+            .send(Message::text(
+                json!({"type":"resize","cols":120,"rows":40}).to_string(),
+            ))
             .await
             .unwrap();
         let resized = TerminalSize {
@@ -209,8 +212,8 @@ mod tests {
         assert_eq!(close_code(&mut socket).await.0, CloseCode::from(4001));
     }
 
-    #[tokio::test]
-    async fn signing_out_closes_an_open_terminal_at_once() {
+    /// A router whose session ends when `signed_out` turns `true` or closes.
+    fn signed_in(signed_out: tokio::sync::watch::Receiver<bool>) -> Router {
         struct Access {
             cluster: Arc<dyn Cluster>,
             signed_out: tokio::sync::watch::Receiver<bool>,
@@ -223,7 +226,6 @@ mod tests {
                 Some(self.signed_out.clone())
             }
         }
-        let (sign_out, signed_out) = tokio::sync::watch::channel(false);
         let access = Arc::new(Access {
             cluster: Arc::new(cluster()),
             signed_out,
@@ -232,9 +234,25 @@ mod tests {
             clock: now,
             ..Options::default()
         };
-        let mut socket = connect(zeabur_api::router_with(access, options), "").await;
+        zeabur_api::router_with(access, options)
+    }
+
+    #[tokio::test]
+    async fn signing_out_closes_an_open_terminal_at_once() {
+        let (sign_out, signed_out) = tokio::sync::watch::channel(false);
+        let mut socket = connect(signed_in(signed_out), "").await;
         assert_eq!(frame(&mut socket).await["type"], "ready");
         sign_out.send_replace(true);
+        assert_eq!(close_code(&mut socket).await.0, CloseCode::from(4002));
+    }
+
+    /// A session that ends any other way (a limit, a refused renewal) drops its sender.
+    #[tokio::test]
+    async fn a_session_that_ends_closes_an_open_terminal() {
+        let (session, signed_out) = tokio::sync::watch::channel(false);
+        let mut socket = connect(signed_in(signed_out), "").await;
+        assert_eq!(frame(&mut socket).await["type"], "ready");
+        drop(session);
         assert_eq!(close_code(&mut socket).await.0, CloseCode::from(4002));
     }
 
@@ -277,6 +295,28 @@ mod tests {
                    "name": "web-1", "namespace": "shop"})
         );
         assert_eq!(close_code(&mut socket).await.0, CloseCode::Normal);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_is_reported_when_it_is_ready_and_a_refused_one_is_not() {
+        let cluster = cluster();
+        let (used, seen) = recorder();
+        let app = || {
+            TestApi::new(&cluster)
+                .with_clock(now)
+                .with_used(Arc::clone(&used))
+                .router()
+        };
+        cluster.update(|s| {
+            s.refused_rights.insert("create pods/exec".to_owned());
+        });
+        let mut socket = connect(app(), "").await;
+        assert_eq!(frame(&mut socket).await["type"], "error");
+        assert_eq!(taken(&seen), []);
+        cluster.update(|s| s.refused_rights.clear());
+        let mut socket = connect(app(), "?container=web").await;
+        assert_eq!(frame(&mut socket).await["type"], "ready");
+        assert_eq!(taken(&seen), [Feature::TerminalOpened]);
     }
 
     #[tokio::test]

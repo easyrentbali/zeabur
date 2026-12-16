@@ -15,21 +15,22 @@
 
 use std::collections::BTreeMap;
 
-use axum::Json;
 use serde::Serialize;
 use utoipa::ToSchema;
 use zeabur_core::names::{LABEL_PROJECT, is_system_namespace};
-use zeabur_core::problem::{MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::Status;
 use zeabur_kube::ClusterError;
 use zeabur_kube::k8s_openapi::api::core::v1::Namespace;
-use zeabur_model::{Origin, ProjectDetails};
+use zeabur_kube::k8s_openapi::jiff::Timestamp;
+use zeabur_model::{ObjectReference, ProjectDetails, ResourceList};
 use zeabur_modules::Reading;
 
 use super::capacity::{self, Amount};
 use super::{WIDE_LIMIT, modules, optional, refused};
-use crate::error::{ApiError, list_read};
+use crate::error::{ApiError, Problems, list_read};
+use crate::extract::Json;
 use crate::handlers::Person;
-use crate::views::{MetricsState, PodScan, Resources, UnreadableView};
+use crate::views::{MetricsState, PodScan};
 
 /// How many pods set no limit, for each resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, ToSchema)]
@@ -46,7 +47,7 @@ pub struct Unlimited {
 #[serde(rename_all = "camelCase")]
 pub struct NamespaceUsage {
     /// Its Namespace.
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// The namespace.
     pub namespace: String,
     /// A project: the Namespace has the label `zeabur.com/project`. Absent when namespaces
@@ -61,15 +62,15 @@ pub struct NamespaceUsage {
     /// Its unfinished pods that were read.
     pub pods: u64,
     /// What those pods reserve.
-    pub requests: Resources,
+    pub requests: ResourceList,
     /// What those pods may use at most; a pod without a limit adds nothing.
-    pub limits: Resources,
+    pub limits: ResourceList,
     /// Pods that set no limit.
     pub unlimited: Unlimited,
     /// What its pods use now, with `pods` the number measured; absent unless `metrics` is
     /// `available`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Resources>,
+    pub usage: Option<ResourceList>,
 }
 
 /// Every namespace together.
@@ -77,12 +78,12 @@ pub struct NamespaceUsage {
 #[serde(rename_all = "camelCase")]
 pub struct UsageTotals {
     /// Reserved.
-    pub requests: Resources,
+    pub requests: ResourceList,
     /// Limits.
-    pub limits: Resources,
+    pub limits: ResourceList,
     /// In use; absent unless `metrics` is `available`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Resources>,
+    pub usage: Option<ResourceList>,
 }
 
 /// What each namespace reserves and uses.
@@ -101,14 +102,14 @@ pub struct ClusterUsage {
     pub pods_scanned: usize,
     /// Whether usage could be read.
     pub metrics: MetricsState,
-    /// When the newest sample was taken (RFC 3339).
+    /// When the newest sample was taken.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub timestamp: Option<String>,
+    pub sampled_at: Option<Timestamp>,
     /// The window CPU is averaged over, as metrics-server writes it (`15s`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<String>,
     /// What could not be read.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
 }
 
 #[derive(Default)]
@@ -121,28 +122,34 @@ struct Sum {
     sampled: u64,
 }
 
-const fn resources(amount: Amount, pods: Option<u64>) -> Resources {
-    Resources {
-        cpu_millicores: amount.cpu,
-        memory_bytes: amount.memory,
-        pods,
+fn resources(amount: Amount, pods: Option<u64>) -> ResourceList {
+    let list = ResourceList::amounts(amount.cpu, amount.memory);
+    match pods {
+        Some(pods) => list.with_pods(pods),
+        None => list,
     }
 }
 
 /// Adds each sample to its namespace; returns whether usage was read, and the newest sample's
 /// timestamp and window.
 fn add_usage(
-    metrics: Result<Reading<UnreadableView>, ClusterError>,
+    metrics: Result<Reading<Status>, ClusterError>,
     sums: &mut BTreeMap<String, Sum>,
-    unreadable: &mut Vec<UnreadableView>,
-) -> (MetricsState, Option<String>, Option<String>) {
+    unreadable: &mut Vec<Status>,
+) -> (MetricsState, Option<Timestamp>, Option<String>) {
     let mut timestamp = None;
     let mut window = None;
     let state = match metrics {
         Ok(Reading::Objects(objects)) => {
-            let samples = zeabur_modules::metrics_server::pod_usage(&objects);
-            if let Some(newest) = samples.iter().max_by(|a, b| a.timestamp.cmp(&b.timestamp)) {
-                timestamp.clone_from(&newest.timestamp);
+            let Ok(parsed) = zeabur_modules::try_parsed_all(&objects) else {
+                return (MetricsState::Unavailable, None, None);
+            };
+            let samples = zeabur_modules::metrics_server::pod_usage(&parsed);
+            if let Some(newest) = samples
+                .iter()
+                .max_by(|a, b| a.sampled_at.cmp(&b.sampled_at))
+            {
+                timestamp = newest.sampled_at;
                 window.clone_from(&newest.window);
             }
             for sample in samples {
@@ -157,7 +164,7 @@ fn add_usage(
             }
             MetricsState::Available
         }
-        Ok(Reading::NotInstalled) => MetricsState::NotInstalled,
+        Ok(Reading::NotInstalled(_)) => MetricsState::NotInstalled,
         Ok(Reading::Refused(refusal)) => {
             unreadable.push(refusal);
             MetricsState::Unreadable
@@ -191,13 +198,14 @@ fn projects_of(list: Vec<Namespace>) -> BTreeMap<String, Option<String>> {
 /// without the right to read it, `metrics` says so and usage is absent. Without `list` on
 /// namespaces, `adopted` is absent.
 #[utoipa::path(get, path = "/api/v1/cluster/usage", tag = "cluster", operation_id = "getClusterUsage",
-    responses((status = 200, body = ClusterUsage), (status = 403, body = Problem, content_type = PROBLEM)))]
+    responses((status = 200, body = ClusterUsage), Problems<403>))]
 pub(crate) async fn get(Person(cluster): Person) -> Result<Json<ClusterUsage>, ApiError> {
     let (pods, metrics, namespaces) = futures_util::join!(
         cluster.cluster_pods(WIDE_LIMIT),
-        modules::read(
+        modules::read_metrics(
             cluster.as_ref(),
-            &zeabur_modules::metrics_server::POD_METRICS
+            &zeabur_modules::metrics_server::POD_METRICS,
+            None
         ),
         cluster.namespaces()
     );
@@ -239,7 +247,7 @@ pub(crate) async fn get(Person(cluster): Person) -> Result<Json<ClusterUsage>, A
             totals.usage.add(sum.usage);
             totals.sampled += sum.sampled;
             NamespaceUsage {
-                origin: Origin::complete("v1", "Namespace", None, &namespace),
+                origin: ObjectReference::complete("v1", "Namespace", None, &namespace),
                 adopted: projects.as_ref().map(|p| p.contains_key(&namespace)),
                 system: is_system_namespace(&namespace),
                 display_name: projects
@@ -262,15 +270,11 @@ pub(crate) async fn get(Person(cluster): Person) -> Result<Json<ClusterUsage>, A
             limits: resources(totals.limits, None),
             usage: measured.then(|| resources(totals.usage, Some(totals.sampled))),
         },
-        pod_scan: if pods.truncated {
-            PodScan::Partial
-        } else {
-            PodScan::Complete
-        },
+        pod_scan: PodScan::of(Some(&pods)),
         pods_scanned: pods.pods.len(),
         metrics: state,
-        timestamp,
+        sampled_at: timestamp,
         window,
-        unreadable,
+        errors: unreadable,
     }))
 }

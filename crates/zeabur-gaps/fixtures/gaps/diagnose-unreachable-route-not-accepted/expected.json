@@ -1,6 +1,7 @@
 [
   {
     "kind": "unreachable",
+    "remedy": "setNetworking",
     "container": null,
     "cause": {
       "key": "diagnosis.unreachable.cause.routeNotAccepted",
@@ -25,6 +26,6 @@
         "value": null
       }
     ],
-    "lastSeen": "2026-10-15T11:40:00Z"
+    "lastSeenAt": "2026-10-15T11:40:00Z"
   }
 ]

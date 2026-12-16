@@ -1,6 +1,7 @@
 //! Notification channels: not installed is an answer, a refused read is not "not installed", a
 //! channel's URL stays in its Secret and out of every answer, and a channel is added, changed,
-//! edited, tested and removed through plans.
+//! edited, tested and removed through plans. Out-of-date rules are an update of VictoriaMetrics
+//! on the capabilities list only when Zeabur installed it; otherwise this page updates them.
 
 #[cfg(test)]
 mod tests {
@@ -9,8 +10,10 @@ mod tests {
     use serde_json::{Value, json};
     use zeabur_kube::ServedResource;
     use zeabur_kube::memory::{MemoryCluster, State};
+    use zeabur_telemetry::Feature;
 
     use crate::common::{app, send};
+    use crate::support::{TestApi, recorder, taken};
 
     const HOOK: &str = "https://hooks.slack.com/services/T0/B0/very-secret";
     const BASE: &str = "/api/v1/projects/shop/notifications";
@@ -44,16 +47,27 @@ mod tests {
             app,
             "POST",
             &format!("{base}/apply"),
-            Some(&json!({"token": planned["token"]})),
+            Some(&json!({"request": request, "writes": planned["writes"]})),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{done}");
         (planned, done)
     }
 
+    /// The YAML a plan shows, which never holds a secret.
+    fn shown(planned: &Value) -> String {
+        planned["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|w| [&w["beforeYaml"], &w["afterYaml"]])
+            .filter_map(Value::as_str)
+            .collect()
+    }
+
     fn add() -> Value {
-        json!({"op": "add", "name": "ops", "events": ["deploy-failed", "crash-loop"],
-               "settings": {"kind": "slack", "webhookUrl": HOOK}})
+        json!({"op": "add", "name": "ops", "events": ["out-of-memory", "crash-loop"],
+               "settings": {"type": "slack", "webhookUrl": HOOK}})
     }
 
     #[tokio::test]
@@ -61,7 +75,8 @@ mod tests {
         let app = app(&MemoryCluster::new(State::default()));
         let (status, found) = send(&app, "GET", BASE, None).await;
         assert_eq!(status, StatusCode::OK, "{found}");
-        assert_eq!(found["state"], "not-installed");
+        assert_eq!(crate::read_error(&found), "NotFound");
+        assert_eq!(found["component"]["id"], "victoria-metrics");
         let (status, _) = send(&app, "POST", &format!("{BASE}/plan"), Some(&add())).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
@@ -75,8 +90,8 @@ mod tests {
         });
         let (status, found) = send(&app(&cluster), "GET", BASE, None).await;
         assert_eq!(status, StatusCode::OK, "{found}");
-        assert_eq!(found["state"], "refused");
-        assert_eq!(found["unreadable"].as_array().unwrap().len(), 1);
+        assert_eq!(crate::read_error(&found), "Forbidden");
+        assert_eq!(found["errors"][0]["reason"], "Forbidden");
     }
 
     #[tokio::test]
@@ -84,7 +99,7 @@ mod tests {
         let cluster = alerting();
         let app = app(&cluster);
         let (planned, done) = applied(&app, BASE, &add()).await;
-        assert!(!planned.to_string().contains("very-secret"), "{planned}");
+        assert!(!shown(&planned).contains("very-secret"), "{planned}");
         assert!(!done.to_string().contains("very-secret"), "{done}");
         assert_eq!(
             done["written"],
@@ -101,13 +116,17 @@ mod tests {
         let (status, found) = send(&app, "GET", BASE, None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!found.to_string().contains("very-secret"), "{found}");
-        assert_eq!(found["state"], "installed");
+        assert_eq!(crate::read_error(&found), "");
         let channel = &found["channels"][0];
         assert_eq!(channel["name"], "ops");
         assert_eq!(channel["kind"], "slack");
         assert_eq!(channel["target"], Value::Null);
         assert_eq!(channel["status"], "waiting");
-        assert_eq!(channel["events"], json!(["crash-loop", "deploy-failed"]));
+        assert_eq!(channel["events"], json!(["crash-loop", "out-of-memory"]));
+        assert_eq!(
+            found["verdict"],
+            json!({"outcome": "waiting", "count": 1, "health": "idle"})
+        );
 
         let (planned, _) = applied(
             &app,
@@ -115,43 +134,49 @@ mod tests {
             &json!({"op": "events", "name": "ops", "events": ["build-failed"]}),
         )
         .await;
-        assert_eq!(planned["writes"][0]["action"], "patch");
+        assert_eq!(planned["writes"][0]["write"]["type"], "patch");
         let (_, found) = send(&app, "GET", BASE, None).await;
         assert_eq!(found["channels"][0]["events"], json!(["build-failed"]));
 
         let (planned, _) = applied(
             &app,
             BASE,
-            &json!({"op": "edit", "name": "ops", "events": ["deploy-failed"],
-                    "settings": {"kind": "slack", "webhookUrl": ""}}),
+            &json!({"op": "edit", "name": "ops", "events": ["crash-loop"],
+                    "settings": {"type": "slack", "webhookUrl": ""}}),
         )
         .await;
         assert_eq!(planned["writes"].as_array().unwrap().len(), 1, "{planned}");
-        assert_eq!(planned["writes"][0]["kind"], "VMAlertmanagerConfig");
+        assert_eq!(
+            planned["writes"][0]["target"]["kind"],
+            "VMAlertmanagerConfig"
+        );
         let (planned, _) = applied(
             &app,
             BASE,
-            &json!({"op": "edit", "name": "ops", "events": ["deploy-failed"],
-                    "settings": {"kind": "slack", "webhookUrl": "https://hooks.slack.com/services/new-secret"}}),
+            &json!({"op": "edit", "name": "ops", "events": ["crash-loop"],
+                    "settings": {"type": "slack", "webhookUrl": "https://hooks.slack.com/services/new-secret"}}),
         )
         .await;
-        assert_eq!(planned["writes"][0]["kind"], "Secret", "{planned}");
-        assert_eq!(planned["writes"][0]["action"], "patch");
-        assert!(!planned.to_string().contains("new-secret"), "{planned}");
+        assert_eq!(
+            planned["writes"][0]["target"]["kind"], "Secret",
+            "{planned}"
+        );
+        assert_eq!(planned["writes"][0]["write"]["type"], "patch");
+        assert!(!shown(&planned).contains("new-secret"), "{planned}");
         let (status, _) = send(
             &app,
             "POST",
             &format!("{BASE}/plan"),
             Some(
-                &json!({"op": "edit", "name": "ops", "events": ["deploy-failed"],
-                         "settings": {"kind": "discord", "webhookUrl": HOOK}}),
+                &json!({"op": "edit", "name": "ops", "events": ["crash-loop"],
+                         "settings": {"type": "discord", "webhookUrl": HOOK}}),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "the kind stays");
 
         let (planned, _) = applied(&app, BASE, &json!({"op": "test", "name": "ops"})).await;
-        let job = planned["writes"][0]["name"].as_str().unwrap();
+        let job = planned["writes"][0]["target"]["name"].as_str().unwrap();
         assert!(job.starts_with("zeabur-notify-test-ops-"), "{job}");
         assert!(
             planned["writes"][0]["afterYaml"]
@@ -170,6 +195,7 @@ mod tests {
         );
         let (_, found) = send(&app, "GET", BASE, None).await;
         assert_eq!(found["channels"], json!([]));
+        assert_eq!(found["verdict"]["outcome"], "none");
     }
 
     #[tokio::test]
@@ -177,13 +203,8 @@ mod tests {
         let cluster = alerting();
         let app = app(&cluster);
         applied(&app, BASE, &add()).await;
-        let (_, planned) = send(
-            &app,
-            "POST",
-            &format!("{BASE}/plan"),
-            Some(&json!({"op": "remove", "name": "ops"})),
-        )
-        .await;
+        let remove = json!({"op": "remove", "name": "ops"});
+        let (_, planned) = send(&app, "POST", &format!("{BASE}/plan"), Some(&remove)).await;
         applied(
             &app,
             BASE,
@@ -194,10 +215,40 @@ mod tests {
             &app,
             "POST",
             &format!("{BASE}/apply"),
-            Some(&json!({"token": planned["token"]})),
+            Some(&json!({"request": remove, "writes": planned["writes"]})),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    }
+
+    #[tokio::test]
+    async fn an_apply_refuses_a_write_a_channel_is_not_made_of() {
+        let cluster = alerting();
+        let app = app(&cluster);
+        let (_, planned) = send(&app, "POST", &format!("{BASE}/plan"), Some(&add())).await;
+        let mut writes = planned["writes"].clone();
+        writes[0]["target"]["namespace"] = json!("other");
+        writes[0]["write"]["body"]["metadata"]["namespace"] = json!("other");
+        let (status, problem) = send(
+            &app,
+            "POST",
+            &format!("{BASE}/apply"),
+            Some(&json!({"request": add(), "writes": writes})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        let mut writes = planned["writes"].clone();
+        writes[1]["target"] = json!({"apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role", "plural": "roles", "namespace": "shop", "name": "zeabur-notify-ops"});
+        let (status, problem) = send(
+            &app,
+            "POST",
+            &format!("{BASE}/apply"),
+            Some(&json!({"request": add(), "writes": writes})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+        assert_eq!(cluster.inspect(|s| s.secret_values.len()).unwrap(), 0);
     }
 
     #[tokio::test]
@@ -206,7 +257,7 @@ mod tests {
         let (status, found) = send(&app, "GET", "/api/v1/cluster/notifications", None).await;
         assert_eq!(status, StatusCode::OK, "{found}");
         assert_eq!(found["namespace"], "observability");
-        assert_eq!(found["rulesInstalled"], false);
+        assert_eq!(found["rules"], "missing");
         assert!(
             found["events"]
                 .as_array()
@@ -219,10 +270,164 @@ mod tests {
             &format!("{BASE}/plan"),
             Some(
                 &json!({"op": "add", "name": "ops", "events": ["node-not-ready"],
-                         "settings": {"kind": "slack", "webhookUrl": HOOK}}),
+                         "settings": {"type": "slack", "webhookUrl": HOOK}}),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn the_cluster_writes_zeaburs_rules_again_when_they_are_missing_or_outdated() {
+        const CLUSTER: &str = "/api/v1/cluster/notifications";
+        let cluster = alerting();
+        let app = app(&cluster);
+        let rules = |app: &Router| {
+            let app = app.clone();
+            async move { send(&app, "GET", CLUSTER, None).await.1["rules"].clone() }
+        };
+        assert_eq!(rules(&app).await, "missing");
+        let (planned, _) = applied(&app, CLUSTER, &json!({"op": "rules"})).await;
+        assert_eq!(planned["writes"][0]["target"]["kind"], "VMRule");
+        assert_eq!(planned["writes"][0]["write"]["type"], "apply");
+        assert_eq!(planned["writes"][0]["beforeYaml"], Value::Null);
+        assert_eq!(rules(&app).await, "current");
+
+        cluster.update(|s| {
+            for object in &mut s.dynamic {
+                if object.metadata.name.as_deref() == Some("zeabur-notifications") {
+                    object.metadata.annotations.get_or_insert_default().insert(
+                        "catalog.zeabur.com/source-digest".to_owned(),
+                        "older".to_owned(),
+                    );
+                }
+            }
+        });
+        assert_eq!(rules(&app).await, "outdated");
+        let (planned, _) = applied(&app, CLUSTER, &json!({"op": "rules"})).await;
+        assert!(planned["writes"][0]["beforeYaml"].is_string(), "{planned}");
+        assert_eq!(rules(&app).await, "current");
+
+        let (status, _) = send(
+            &app,
+            "POST",
+            &format!("{BASE}/plan"),
+            Some(&json!({"op": "rules"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn outdated_rules_are_an_update_on_the_list_only_when_zeabur_installed_victoria_metrics()
+    {
+        const CLUSTER: &str = "/api/v1/cluster/notifications";
+        let cluster = alerting();
+        let app = app(&cluster);
+        let outdated = |app: &Router| {
+            let app = app.clone();
+            async move {
+                let (status, list) = send(&app, "GET", "/api/v1/cluster/capabilities", None).await;
+                assert_eq!(status, StatusCode::OK, "{list}");
+                list["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|c| c["installations"].as_array().unwrap())
+                    .find(|i| i["component"] == "victoria-metrics")
+                    .unwrap()
+                    .get("outdated")
+                    .cloned()
+            }
+        };
+        // VictoriaMetrics installed with Helm, by hand; the rules from this page, by an older
+        // Zeabur.
+        cluster.update(|s| {
+            s.facts
+                .crds
+                .insert("vmsingles.operator.victoriametrics.com".to_owned());
+            s.facts.workload_labels.push((
+                "Deployment".to_owned(),
+                [(
+                    "helm.sh/chart".to_owned(),
+                    "victoria-metrics-k8s-stack-0.96.0".to_owned(),
+                )]
+                .into(),
+            ));
+        });
+        applied(&app, CLUSTER, &json!({"op": "rules"})).await;
+        cluster.update(|s| {
+            for object in &mut s.dynamic {
+                if object.metadata.name.as_deref() == Some("zeabur-notifications") {
+                    object.metadata.annotations.get_or_insert_default().insert(
+                        "catalog.zeabur.com/source-digest".to_owned(),
+                        "older".to_owned(),
+                    );
+                }
+            }
+        });
+        assert_eq!(outdated(&app).await, None);
+        let (_, found) = send(&app, "GET", CLUSTER, None).await;
+        assert_eq!(found["rules"], "outdated");
+
+        // The same rules with VictoriaMetrics from a HelmChart Zeabur wrote.
+        cluster.update(|s| {
+            s.facts.workload_labels.clear();
+            s.facts.k3s_helm_chart_labels.insert(
+                "kube-system/vm".to_owned(),
+                [
+                    ("app.kubernetes.io/managed-by", "zeabur"),
+                    ("catalog.zeabur.com/component", "victoria-metrics"),
+                    ("catalog.zeabur.com/release", "k8s-stack"),
+                ]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into(),
+            );
+        });
+        assert_eq!(outdated(&app).await, Some(json!(true)));
+    }
+
+    #[tokio::test]
+    async fn adding_or_changing_a_channel_is_sent_and_a_test_a_removal_or_a_refused_apply_is_not() {
+        let cluster = alerting();
+        let (used, seen) = recorder();
+        let app = TestApi::new(&cluster).with_used(used).router();
+        applied(&app, BASE, &add()).await;
+        assert_eq!(taken(&seen), [Feature::NotificationsConfigured]);
+        applied(
+            &app,
+            BASE,
+            &json!({"op": "events", "name": "ops", "events": ["build-failed"]}),
+        )
+        .await;
+        let stale_request = json!({"op": "events", "name": "ops", "events": ["crash-loop"]});
+        let (_, stale) = send(&app, "POST", &format!("{BASE}/plan"), Some(&stale_request)).await;
+        applied(&app, BASE, &json!({"op": "test", "name": "ops"})).await;
+        applied(&app, BASE, &json!({"op": "remove", "name": "ops"})).await;
+        let (status, _) = send(
+            &app,
+            "POST",
+            &format!("{BASE}/apply"),
+            Some(&json!({"request": stale_request, "writes": stale["writes"]})),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK);
+        assert_eq!(
+            taken(&seen),
+            [
+                Feature::NotificationsConfigured,
+                Feature::NotificationsConfigured
+            ]
+        );
+
+        let cluster_base = "/api/v1/cluster/notifications";
+        applied(
+            &app,
+            cluster_base,
+            &json!({"op": "add", "name": "ops", "events": ["node-not-ready"],
+                    "settings": {"type": "slack", "webhookUrl": HOOK}}),
+        )
+        .await;
+        assert_eq!(taken(&seen).last(), Some(&Feature::NotificationsConfigured));
     }
 }

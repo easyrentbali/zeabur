@@ -1,13 +1,13 @@
 ---
 name: zeabur-spec-work
 description: Implement or change a security- or protocol-relevant behaviour in Zeabur (Kubernetes API semantics, server-side apply, RBAC, OAuth/OIDC with Zeabur Identity, HTTP caching) the way the codebase expects — from the specification text, with citations and adversarial tests. Use for any such feature or fix.
+metadata:
+  internal: true
 ---
 
 # Specification-driven work
 
-Follow `zeabur-oss-spec-work` (install: `npx skills add zeabur-oss/skills --skill
-zeabur-oss-spec-work`; `skills-lock.json` pins it): read the source, cite it in rustdoc, fail
-closed, test the attack. In Zeabur also:
+Read the specification, cite it in rustdoc, fail closed, and test the attack. In Zeabur also:
 
 1. **Plans.** A plan is applied only against the resource versions it was computed from;
    anything changed in between is refused. Test tampered plan tokens, replays and concurrent

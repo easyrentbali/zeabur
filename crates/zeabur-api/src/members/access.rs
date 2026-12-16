@@ -14,25 +14,41 @@
 //! rights it grants or `bind` on the role [k8s-escalation]: in practice an admin with admin
 //! rights in use.
 //!
+//! An API token gets the same bindings as a member ([`Holder::Token`]), named
+//! `zeabur-api-token-<name>`, labelled [`TOKEN_LABEL`], for its ServiceAccount in
+//! [`API_TOKENS_NAMESPACE`]. A token is never an admin: admins sign in with passkeys only.
+//!
+//! A holder who is a Developer in at least one project also gets a `RoleBinding` named
+//! `zeabur-registry-<binding>` in the build registry's namespace to [`REGISTRY_ROLE`], so
+//! `zeaburctl up` can forward a port to the registry. Images are not separated by project:
+//! nodes pull without credentials, and a Developer can already run another project's image. A
+//! push still needs the token a `Build` issues for its own repository.
+//!
 //! [k8s-roleref]: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#clusterrolebinding-example
 //! [k8s-escalation]: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#restrictions-on-role-binding-creation-or-update
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use utoipa::ToSchema;
-use zeabur_kube::{Cluster, ClusterError, DynamicObject, ObjectTarget, ResourceRef};
+use zeabur_core::names::{API_TOKENS_NAMESPACE, admin_only_namespace};
+use zeabur_kube::k8s_openapi::api::rbac::v1::{ClusterRoleBinding, RoleBinding, RoleRef, Subject};
+use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use zeabur_kube::{Cluster, ClusterError, ResourceRef};
 
 use super::USER_PREFIX;
 use crate::error::{ApiError, list_read, read_problem};
 
 /// Label naming the member a binding is for.
 pub const MEMBER_LABEL: &str = "zeabur.com/member";
+/// Label naming the API token a binding is for.
+pub const TOKEN_LABEL: &str = zeabur_plan::api_token::LABEL;
 /// The `ClusterRole` every member gets.
 pub const BASELINE_ROLE: &str = "zeabur-member";
+/// The `ClusterRole` that lets a Developer forward a port to the build registry, bound in its
+/// namespace only.
+pub const REGISTRY_ROLE: &str = "zeabur-registry-client";
 pub(crate) const RBAC_GROUP: &str = "rbac.authorization.k8s.io";
-const RBAC_VERSION: &str = "rbac.authorization.k8s.io/v1";
 const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 
 /// What a member may do in one project.
@@ -47,6 +63,11 @@ pub enum ProjectRole {
 }
 
 impl ProjectRole {
+    /// The roles a member can be given, in the order to offer them.
+    pub const ALL: [Self; 2] = [Self::Developer, Self::Viewer];
+    /// The role a new member gets in a project unless another is chosen.
+    pub const DEFAULT: Self = Self::Developer;
+
     /// The chart's `ClusterRole`.
     #[must_use]
     pub const fn cluster_role(self) -> &'static str {
@@ -57,7 +78,7 @@ impl ProjectRole {
     }
 
     fn of_cluster_role(name: &str) -> Option<Self> {
-        [Self::Developer, Self::Viewer]
+        Self::ALL
             .into_iter()
             .find(|role| role.cluster_role() == name)
     }
@@ -73,48 +94,128 @@ pub struct ProjectGrant {
     pub role: ProjectRole,
 }
 
-/// The name of every binding Zeabur makes for `username`.
+/// Who Zeabur binds roles to.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Holder {
+    /// A member, by user name: the user `zeabur:<username>`.
+    Member(String),
+    /// An API token, by name: its ServiceAccount in [`API_TOKENS_NAMESPACE`].
+    Token(String),
+}
+
+impl Holder {
+    /// A member.
+    #[must_use]
+    pub fn member(username: &str) -> Self {
+        Self::Member(username.to_owned())
+    }
+
+    /// An API token.
+    #[must_use]
+    pub fn token(name: &str) -> Self {
+        Self::Token(name.to_owned())
+    }
+
+    /// The name of every binding Zeabur makes for this holder.
+    #[must_use]
+    pub fn binding_name(&self) -> String {
+        match self {
+            Self::Member(username) => format!("zeabur-member-{username}"),
+            Self::Token(name) => format!("zeabur-api-token-{name}"),
+        }
+    }
+
+    /// The name of the holder's binding in the build registry's namespace. Its prefix is not one
+    /// of [`Self::binding_name`]'s, so it is never read as a project binding.
+    #[must_use]
+    pub fn registry_binding_name(&self) -> String {
+        format!("zeabur-registry-{}", self.binding_name())
+    }
+
+    fn metadata(&self, name: String, namespace: Option<&str>) -> ObjectMeta {
+        let (label, value) = match self {
+            Self::Member(username) => (MEMBER_LABEL, username),
+            Self::Token(name) => (TOKEN_LABEL, name),
+        };
+        ObjectMeta {
+            name: Some(name),
+            namespace: namespace.map(str::to_owned),
+            labels: Some(BTreeMap::from([
+                (MANAGED_BY.to_owned(), "zeabur".to_owned()),
+                (label.to_owned(), value.clone()),
+            ])),
+            ..ObjectMeta::default()
+        }
+    }
+
+    pub(crate) fn subjects(&self) -> Vec<Subject> {
+        let subject = match self {
+            Self::Member(username) => Subject {
+                api_group: Some(RBAC_GROUP.to_owned()),
+                kind: "User".to_owned(),
+                name: format!("{USER_PREFIX}{username}"),
+                namespace: None,
+            },
+            Self::Token(name) => Subject {
+                api_group: None,
+                kind: "ServiceAccount".to_owned(),
+                name: name.clone(),
+                namespace: Some(API_TOKENS_NAMESPACE.to_owned()),
+            },
+        };
+        vec![subject]
+    }
+}
+
+fn role_ref(name: &str) -> RoleRef {
+    RoleRef {
+        api_group: RBAC_GROUP.to_owned(),
+        kind: "ClusterRole".to_owned(),
+        name: name.to_owned(),
+    }
+}
+
+/// The `RoleBinding` that gives `holder` `role` in `project`.
 #[must_use]
-pub fn binding_name(username: &str) -> String {
-    format!("zeabur-member-{username}")
+pub fn role_binding(project: &str, holder: &Holder, role: ProjectRole) -> RoleBinding {
+    RoleBinding {
+        metadata: holder.metadata(holder.binding_name(), Some(project)),
+        role_ref: role_ref(role.cluster_role()),
+        subjects: Some(holder.subjects()),
+    }
 }
 
-fn labels(username: &str) -> Value {
-    json!({MANAGED_BY: "zeabur", MEMBER_LABEL: username})
-}
-
-fn subjects(username: &str) -> Value {
-    json!([{"apiGroup": RBAC_GROUP, "kind": "User", "name": format!("{USER_PREFIX}{username}")}])
-}
-
-/// The `RoleBinding` that gives `username` `role` in `project`.
+/// The `ClusterRoleBinding` that gives `holder` the baseline.
 #[must_use]
-pub fn role_binding(project: &str, username: &str, role: ProjectRole) -> Value {
-    json!({
-        "apiVersion": RBAC_VERSION,
-        "kind": "RoleBinding",
-        "metadata": {"name": binding_name(username), "namespace": project, "labels": labels(username)},
-        "roleRef": {"apiGroup": RBAC_GROUP, "kind": "ClusterRole", "name": role.cluster_role()},
-        "subjects": subjects(username),
-    })
+pub fn baseline_binding(holder: &Holder) -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        metadata: holder.metadata(holder.binding_name(), None),
+        role_ref: role_ref(BASELINE_ROLE),
+        subjects: Some(holder.subjects()),
+    }
 }
 
-/// The `ClusterRoleBinding` that gives `username` the baseline.
+/// The `RoleBinding` that lets `holder` forward a port to the build registry in `namespace`.
 #[must_use]
-pub fn baseline_binding(username: &str) -> Value {
-    json!({
-        "apiVersion": RBAC_VERSION,
-        "kind": "ClusterRoleBinding",
-        "metadata": {"name": binding_name(username), "labels": labels(username)},
-        "roleRef": {"apiGroup": RBAC_GROUP, "kind": "ClusterRole", "name": BASELINE_ROLE},
-        "subjects": subjects(username),
-    })
+pub fn registry_binding(namespace: &str, holder: &Holder) -> RoleBinding {
+    RoleBinding {
+        metadata: holder.metadata(holder.registry_binding_name(), Some(namespace)),
+        role_ref: role_ref(REGISTRY_ROLE),
+        subjects: Some(holder.subjects()),
+    }
+}
+
+/// Whether a holder with `wanted` reaches the build registry: a Developer in any project.
+pub(crate) fn reaches_registry(wanted: &[ProjectGrant]) -> bool {
+    wanted
+        .iter()
+        .any(|grant| grant.role == ProjectRole::Developer)
 }
 
 /// A project binding Zeabur made, as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Binding {
-    pub(crate) username: String,
+    pub(crate) holder: Holder,
     pub(crate) project: String,
     /// `None`: it names another role (edited by hand), so it is replaced like a changed one.
     pub(crate) role: Option<ProjectRole>,
@@ -122,35 +223,36 @@ pub(crate) struct Binding {
 }
 
 fn rolebindings() -> ResourceRef {
-    ResourceRef::new(RBAC_GROUP, "v1", "rolebindings", "RoleBinding")
+    ResourceRef::of::<RoleBinding>()
 }
 
 /// The bindings among `objects` that Zeabur made for a member: labelled and named as it names
 /// them, so a binding someone else labels is not taken for one.
-pub(crate) fn bindings_of(objects: Vec<DynamicObject>) -> Vec<Binding> {
+pub(crate) fn bindings_of(objects: Vec<RoleBinding>) -> Vec<Binding> {
     let mut bindings: Vec<Binding> = objects
         .into_iter()
         .filter_map(|object| {
-            let username = object.metadata.labels.as_ref()?.get(MEMBER_LABEL)?.clone();
-            if object.metadata.name.as_deref() != Some(binding_name(&username).as_str()) {
+            let labels = object.metadata.labels.as_ref()?;
+            let holder = if let Some(username) = labels.get(MEMBER_LABEL) {
+                Holder::member(username)
+            } else {
+                Holder::token(labels.get(TOKEN_LABEL)?)
+            };
+            if object.metadata.name.as_deref() != Some(holder.binding_name().as_str()) {
                 return None;
             }
-            let role = object
-                .data
-                .pointer("/roleRef")
-                .filter(|r| r.get("kind").and_then(Value::as_str) == Some("ClusterRole"))
-                .and_then(|r| r.get("name"))
-                .and_then(Value::as_str)
-                .and_then(ProjectRole::of_cluster_role);
+            let role = Some(&object.role_ref)
+                .filter(|r| r.kind == "ClusterRole")
+                .and_then(|r| ProjectRole::of_cluster_role(&r.name));
             Some(Binding {
                 project: object.metadata.namespace?,
                 uid: object.metadata.uid,
-                username,
+                holder,
                 role,
             })
         })
         .collect();
-    bindings.sort_by(|a, b| (&a.username, &a.project).cmp(&(&b.username, &b.project)));
+    bindings.sort_by(|a, b| (&a.holder, &a.project).cmp(&(&b.holder, &b.project)));
     bindings
 }
 
@@ -159,7 +261,14 @@ pub(crate) async fn read(cluster: &dyn Cluster) -> Result<Option<Vec<Binding>>, 
     Ok(cluster
         .list_objects(&rolebindings(), None)
         .await?
-        .map(bindings_of))
+        .map(|objects| {
+            bindings_of(
+                objects
+                    .into_iter()
+                    .filter_map(|o| o.try_parse().ok())
+                    .collect(),
+            )
+        }))
 }
 
 /// The refusal key of the read, as `unreadable` names it.
@@ -171,9 +280,9 @@ pub(crate) fn key() -> String {
 pub(crate) fn grants_by_member(bindings: &[Binding]) -> BTreeMap<String, Vec<ProjectGrant>> {
     let mut grants: BTreeMap<String, Vec<ProjectGrant>> = BTreeMap::new();
     for binding in bindings {
-        if let Some(role) = binding.role {
+        if let (Holder::Member(username), Some(role)) = (&binding.holder, binding.role) {
             grants
-                .entry(binding.username.clone())
+                .entry(username.clone())
                 .or_default()
                 .push(ProjectGrant {
                     project: binding.project.clone(),
@@ -184,6 +293,20 @@ pub(crate) fn grants_by_member(bindings: &[Binding]) -> BTreeMap<String, Vec<Pro
     grants
 }
 
+/// `holder`'s projects, from `bindings`; a binding to another role is left out.
+pub(crate) fn grants_of(bindings: &[Binding], holder: &Holder) -> Vec<ProjectGrant> {
+    bindings
+        .iter()
+        .filter(|binding| binding.holder == *holder)
+        .filter_map(|binding| {
+            Some(ProjectGrant {
+                project: binding.project.clone(),
+                role: binding.role?,
+            })
+        })
+        .collect()
+}
+
 /// One write towards a member's wanted projects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -191,42 +314,39 @@ pub(crate) enum Step {
     Create(ProjectGrant),
 }
 
-/// The writes that take `username`'s `current` bindings to `wanted`: deletions first, so a
-/// failure half-way leaves fewer rights, never more.
-pub(crate) fn steps(username: &str, current: &[Binding], wanted: &[ProjectGrant]) -> Vec<Step> {
-    let mine: Vec<&Binding> = current.iter().filter(|b| b.username == username).collect();
-    let mut deletes = Vec::new();
-    let mut creates = Vec::new();
-    for binding in &mine {
-        let keep = wanted
-            .iter()
-            .any(|w| w.project == binding.project && Some(w.role) == binding.role);
-        if !keep {
-            deletes.push(Step::Delete((*binding).clone()));
-        }
-    }
-    for grant in wanted {
-        let held = mine
-            .iter()
-            .any(|b| b.project == grant.project && b.role == Some(grant.role));
-        if !held {
-            creates.push(Step::Create(grant.clone()));
-        }
-    }
-    deletes.extend(creates);
-    deletes
+/// The writes that take `holder`'s `current` bindings to `wanted`: deletions first, so a failure
+/// half-way leaves fewer rights, never more.
+pub(crate) fn steps(holder: &Holder, current: &[Binding], wanted: &[ProjectGrant]) -> Vec<Step> {
+    let mine: Vec<&Binding> = current.iter().filter(|b| b.holder == *holder).collect();
+    let deletes = mine
+        .iter()
+        .filter(|binding| {
+            !wanted
+                .iter()
+                .any(|w| w.project == binding.project && Some(w.role) == binding.role)
+        })
+        .map(|binding| Step::Delete((*binding).clone()));
+    let creates = wanted
+        .iter()
+        .filter(|grant| {
+            !mine
+                .iter()
+                .any(|b| b.project == grant.project && b.role == Some(grant.role))
+        })
+        .map(|grant| Step::Create(grant.clone()));
+    deletes.chain(creates).collect()
 }
 
 /// The wanted projects, checked: each a namespace name, each once.
 pub(crate) fn check(projects: &[ProjectGrant]) -> Result<Vec<ProjectGrant>, String> {
     let mut seen = BTreeMap::new();
     for grant in projects {
-        if !zeabur_plan::checks::is_dns_label(&grant.project) {
+        if !zeabur_core::dns::is_dns_label(&grant.project) {
             return Err(format!("{:?} is not a project's name.", grant.project));
         }
-        if grant.project == zeabur_core::names::NODE_SHELL_NAMESPACE {
+        if let Some(holds) = admin_only_namespace(&grant.project) {
             return Err(format!(
-                "{} holds node shells, which only cluster administrators may use.",
+                "{} holds {holds}, which only cluster administrators may use.",
                 grant.project
             ));
         }
@@ -240,52 +360,50 @@ pub(crate) fn check(projects: &[ProjectGrant]) -> Result<Vec<ProjectGrant>, Stri
         .collect())
 }
 
-pub(crate) fn target(kind: &str, namespace: &str, name: &str) -> ObjectTarget {
-    ObjectTarget {
-        api_version: RBAC_VERSION.to_owned(),
-        kind: kind.to_owned(),
-        plural: format!("{}s", kind.to_lowercase()),
-        namespace: namespace.to_owned(),
-        name: name.to_owned(),
-    }
-}
-
-/// Reads `username`'s project bindings, or the problem that names the read refused.
+/// Reads `holder`'s project bindings, or the problem that names the read refused.
 pub(crate) async fn bindings_for(
     cluster: &dyn Cluster,
-    username: &str,
+    holder: &Holder,
 ) -> Result<Vec<Binding>, ApiError> {
     let bindings = read(cluster).await.map_err(|error| {
+        let whose = match holder {
+            Holder::Member(username) => username.clone(),
+            Holder::Token(name) => format!("API token {name}"),
+        };
         read_problem(
             error,
-            &format!("the RoleBindings of {username}"),
+            &format!("the RoleBindings of {whose}"),
             list_read(RBAC_GROUP, "rolebindings", None),
         )
     })?;
     Ok(bindings
         .unwrap_or_default()
         .into_iter()
-        .filter(|b| b.username == username)
+        .filter(|b| b.holder == *holder)
         .collect())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use serde_json::json;
     use zeabur_core::names::{
         ANNOTATION_DESCRIPTION, ANNOTATION_DISPLAY_NAME, ANNOTATION_ICON, LABEL_PROJECT,
         MANAGE_VERB,
     };
-    use zeabur_kube::{AccessRule, AccessRules};
 
     use super::*;
 
     fn binding(username: &str, project: &str, role: Option<ProjectRole>) -> Binding {
         Binding {
-            username: username.to_owned(),
+            holder: Holder::member(username),
             project: project.to_owned(),
             role,
             uid: Some(format!("uid-{project}")),
         }
+    }
+
+    fn value(object: impl Serialize) -> serde_json::Value {
+        serde_json::to_value(object).unwrap()
     }
 
     fn grant(project: &str, role: ProjectRole) -> ProjectGrant {
@@ -297,24 +415,56 @@ pub(crate) mod tests {
 
     #[test]
     fn a_binding_names_the_user_as_kubernetes_sees_them_and_carries_the_member_label() {
-        let object = role_binding("shop", "ada", ProjectRole::Viewer);
+        let object = value(role_binding(
+            "shop",
+            &Holder::member("ada"),
+            ProjectRole::Viewer,
+        ));
         assert_eq!(object["metadata"]["name"], "zeabur-member-ada");
         assert_eq!(object["metadata"]["namespace"], "shop");
         assert_eq!(object["metadata"]["labels"][MEMBER_LABEL], "ada");
         assert_eq!(object["roleRef"]["name"], "zeabur-project-viewer");
         assert_eq!(object["subjects"][0]["kind"], "User");
         assert_eq!(object["subjects"][0]["name"], "zeabur:ada");
-        let baseline = baseline_binding("ada");
+        let baseline = value(baseline_binding(&Holder::member("ada")));
         assert_eq!(baseline["kind"], "ClusterRoleBinding");
         assert_eq!(baseline["metadata"].get("namespace"), None);
         assert_eq!(baseline["roleRef"]["name"], BASELINE_ROLE);
     }
 
     #[test]
+    fn a_token_binding_names_its_service_account_in_the_token_namespace() {
+        let token = Holder::token("ci");
+        let object = value(role_binding("shop", &token, ProjectRole::Developer));
+        assert_eq!(object["metadata"]["name"], "zeabur-api-token-ci");
+        assert_eq!(object["metadata"]["labels"][TOKEN_LABEL], "ci");
+        assert_eq!(object["metadata"]["labels"].get(MEMBER_LABEL), None);
+        assert_eq!(
+            object["subjects"],
+            json!([{"kind": "ServiceAccount", "name": "ci", "namespace": API_TOKENS_NAMESPACE}])
+        );
+        assert_eq!(
+            value(baseline_binding(&token))["roleRef"]["name"],
+            BASELINE_ROLE
+        );
+        let read = bindings_of(vec![serde_json::from_value(object).unwrap()]);
+        assert_eq!(read[0].holder, token);
+        assert_eq!(read[0].role, Some(ProjectRole::Developer));
+        assert!(
+            grants_by_member(&read).is_empty(),
+            "a token is not a member"
+        );
+        assert_eq!(
+            grants_of(&read, &token),
+            [grant("shop", ProjectRole::Developer)]
+        );
+    }
+
+    #[test]
     fn only_bindings_named_and_labelled_as_zeabur_makes_them_are_read() {
-        let object = |name: &str, label: &str, role: &str| -> DynamicObject {
+        let object = |name: &str, label: &str, role: &str| -> RoleBinding {
             serde_json::from_value(json!({
-                "apiVersion": RBAC_VERSION, "kind": "RoleBinding",
+                "apiVersion": ResourceRef::of::<RoleBinding>().api_version(), "kind": "RoleBinding",
                 "metadata": {"name": name, "namespace": "shop", "labels": {MEMBER_LABEL: label}},
                 "roleRef": {"apiGroup": RBAC_GROUP, "kind": "ClusterRole", "name": role},
                 "subjects": [],
@@ -328,9 +478,12 @@ pub(crate) mod tests {
         ]);
         assert_eq!(
             read.iter()
-                .map(|b| (b.username.as_str(), b.role))
+                .map(|b| (b.holder.clone(), b.role))
                 .collect::<Vec<_>>(),
-            [("ada", Some(ProjectRole::Developer)), ("bob", None)]
+            [
+                (Holder::member("ada"), Some(ProjectRole::Developer)),
+                (Holder::member("bob"), None)
+            ]
         );
         let grants = grants_by_member(&read);
         assert_eq!(grants["ada"], [grant("shop", ProjectRole::Developer)]);
@@ -351,7 +504,7 @@ pub(crate) mod tests {
             grant("shop", ProjectRole::Developer),
         ];
         assert_eq!(
-            steps("ada", &current, &wanted),
+            steps(&Holder::member("ada"), &current, &wanted),
             [
                 Step::Delete(binding("ada", "shop", Some(ProjectRole::Viewer))),
                 Step::Delete(binding("ada", "old", Some(ProjectRole::Viewer))),
@@ -360,20 +513,21 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(
-            steps("ada", &current, &[]),
+            steps(&Holder::member("ada"), &current, &[]),
             [
                 Step::Delete(binding("ada", "shop", Some(ProjectRole::Viewer))),
                 Step::Delete(binding("ada", "blog", Some(ProjectRole::Developer))),
                 Step::Delete(binding("ada", "old", Some(ProjectRole::Viewer))),
             ]
         );
-        assert_eq!(steps("cy", &current, &[]), []);
+        assert_eq!(steps(&Holder::member("cy"), &current, &[]), []);
     }
 
     #[test]
     fn projects_are_names_each_given_once() {
         assert!(check(&[grant("Shop", ProjectRole::Viewer)]).is_err());
         assert!(check(&[grant("zeabur-node-shell", ProjectRole::Viewer)]).is_err());
+        assert!(check(&[grant(API_TOKENS_NAMESPACE, ProjectRole::Viewer)]).is_err());
         assert!(
             check(&[
                 grant("shop", ProjectRole::Viewer),
@@ -394,7 +548,7 @@ pub(crate) mod tests {
 
     #[derive(Clone, Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct Rule {
+    pub(crate) struct Rule {
         api_groups: Vec<String>,
         resources: Vec<String>,
         verbs: Vec<String>,
@@ -412,9 +566,8 @@ pub(crate) mod tests {
         serde_saphyr::from_str(file).unwrap()
     }
 
-    /// The roles Zeabur binds, as `SelfSubjectRulesReview` would report them once Kubernetes has
-    /// aggregated them.
-    pub(crate) fn roles() -> BTreeMap<String, AccessRules> {
+    /// The roles Zeabur binds, with their rules once Kubernetes has aggregated them.
+    pub(crate) fn roles() -> BTreeMap<String, Vec<Rule>> {
         let mut sets = rule_sets();
         let gathered = gathered();
         for name in gathered.values().flatten() {
@@ -430,32 +583,16 @@ pub(crate) mod tests {
         sets.retain(|name, _| !gathered.values().flatten().any(|n| n == name));
         bound.extend(sets);
         bound
-            .into_iter()
-            .map(|(name, listed)| {
-                let rules = listed
-                    .into_iter()
-                    .map(|r| AccessRule {
-                        verbs: r.verbs,
-                        groups: r.api_groups,
-                        resources: r.resources,
-                        names: Vec::new(),
-                    })
-                    .collect();
-                (
-                    name,
-                    AccessRules {
-                        rules,
-                        incomplete: false,
-                    },
-                )
-            })
-            .collect()
     }
 
-    fn allows(rules: &AccessRules, verb: &str, resource: &str) -> bool {
+    /// Whether the chart's `rules` name `verb` on `resource` (`plural.group`). This reads the
+    /// chart's own files; what a person may do is kube-apiserver's answer.
+    fn allows(rules: &[Rule], verb: &str, resource: &str) -> bool {
         let (resource, group) = resource.split_once('.').unwrap_or((resource, ""));
-        rules.allows(verb, &ResourceRef::new(group, "v1", resource, ""), "")
-            == zeabur_kube::Access::Allowed
+        let has = |values: &[String], wanted: &str| values.iter().any(|v| v == "*" || v == wanted);
+        rules.iter().any(|r| {
+            has(&r.verbs, verb) && has(&r.api_groups, group) && has(&r.resources, resource)
+        })
     }
 
     /// What a project page lists (`namespace_objects`, events, releases).
@@ -486,12 +623,18 @@ pub(crate) mod tests {
             [
                 BASELINE_ROLE,
                 ProjectRole::Developer.cluster_role(),
-                ProjectRole::Viewer.cluster_role()
+                ProjectRole::Viewer.cluster_role(),
+                REGISTRY_ROLE,
             ]
         );
         for (name, role) in &roles {
-            for rule in &role.rules {
-                for value in rule.verbs.iter().chain(&rule.groups).chain(&rule.resources) {
+            for rule in role {
+                for value in rule
+                    .verbs
+                    .iter()
+                    .chain(&rule.api_groups)
+                    .chain(&rule.resources)
+                {
                     assert_ne!(value, "*", "{name}");
                 }
             }
@@ -553,7 +696,8 @@ pub(crate) mod tests {
             "s3policybindings.seaweed.seaweedfs.com",
         ];
         let restores = "restores.k8s.mariadb.com";
-        for resource in changed.iter().chain([&restores]) {
+        let shown = "mongodbcommunity.mongodbcommunity.mongodb.com";
+        for resource in changed.iter().chain([&restores, &shown]) {
             for verb in ["get", "list", "watch"] {
                 assert!(allows(viewer, verb, resource), "viewer {verb} {resource}");
                 assert!(
@@ -575,6 +719,13 @@ pub(crate) mod tests {
             for role in [developer, viewer] {
                 assert!(!allows(role, verb, restores), "{verb} {restores}");
             }
+            let edits = matches!(verb, "update" | "patch");
+            assert_eq!(
+                allows(developer, verb, shown),
+                edits,
+                "developer {verb} {shown}"
+            );
+            assert!(!allows(viewer, verb, shown), "viewer {verb} {shown}");
         }
     }
 
@@ -617,6 +768,33 @@ pub(crate) mod tests {
         }
         for role in [developer, viewer] {
             assert!(!allows(role, "create", "prebackuppods.k8up.io"));
+        }
+    }
+
+    /// The registry role holds what a port-forward to a Service needs, as `zeaburctl up` does
+    /// it, and nothing that reads the namespace's objects.
+    #[test]
+    fn the_registry_role_forwards_a_port_and_reads_nothing_else() {
+        let role = &roles()[REGISTRY_ROLE];
+        for (verb, resource) in [
+            ("get", "services"),
+            ("list", "endpointslices.discovery.k8s.io"),
+            ("get", "pods/portforward"),
+            ("create", "pods/portforward"),
+        ] {
+            assert!(allows(role, verb, resource), "{verb} {resource}");
+        }
+        for (verb, resource) in [
+            ("list", "services"),
+            ("get", "pods"),
+            ("list", "pods"),
+            ("get", "secrets"),
+            ("get", "configmaps"),
+            ("create", "pods/exec"),
+            ("create", "pods"),
+            ("delete", "pods"),
+        ] {
+            assert!(!allows(role, verb, resource), "{verb} {resource}");
         }
     }
 
@@ -667,15 +845,18 @@ pub(crate) mod tests {
             ("create", "pods/exec"),
             ("get", "pods/exec"),
             ("create", "pods/attach"),
+            ("get", "pods/portforward"),
             ("create", "pods/portforward"),
             ("patch", "pods/ephemeralcontainers"),
         ];
         for (name, role) in &roles {
             let developer = name == ProjectRole::Developer.cluster_role();
             for (verb, resource) in sensitive {
+                // The registry role is bound in the registry's namespace only (see the module).
+                let registry = name == REGISTRY_ROLE && resource == "pods/portforward";
                 assert_eq!(
                     allows(role, verb, resource),
-                    developer,
+                    developer || registry,
                     "{name} {verb} {resource}"
                 );
             }

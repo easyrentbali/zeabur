@@ -24,10 +24,10 @@ const postgres = {
   connection: {
     host: "pg-main-rw.shop.svc",
     port: 5432,
-    secret: "pg-main-app",
+    secretName: "pg-main-app",
     passwordKey: "password",
   },
-  app: { username: "app", database: "app", secret: "pg-main-app", passwordKey: "password" },
+  app: { username: "app", database: "app", secretName: "pg-main-app", passwordKey: "password" },
 } as Database
 
 const mongo = {
@@ -36,11 +36,16 @@ const mongo = {
   connection: {
     host: "mongo-rs0.shop.svc",
     port: 27017,
-    secret: "mongo-secrets",
+    secretName: "mongo-secrets",
     passwordKey: "MONGODB_DATABASE_ADMIN_PASSWORD",
     options: "replicaSet=rs0",
   },
-  app: { username: "app", database: "app", secret: "mongo-custom-user-secret", passwordKey: "app" },
+  app: {
+    username: "app",
+    database: "app",
+    secretName: "mongo-custom-user-secret",
+    passwordKey: "app",
+  },
 } as Database
 
 type Env = Service["containers"][number]["env"][number]
@@ -239,7 +244,7 @@ describe("connecting a database to a service", () => {
     expect(connected(web(env), postgres)).toBe(false)
   })
 
-  test("only services the person may patch, not the database's own or another tool's", () => {
+  test("only services, not the database's own or another tool's", () => {
     const service = (name: string, extra: Partial<Service> = {}) =>
       ({ kind: "Deployment", name, provenance: { warnBeforeEdit: false }, ...extra }) as Service
     const all = [
@@ -250,12 +255,7 @@ describe("connecting a database to a service", () => {
         provenance: { warnBeforeEdit: true, tool: "Helm" } as Service["provenance"],
       }),
     ]
-    const names = (rights: Parameters<typeof candidates>[1]) =>
-      candidates(all, rights).map((s) => s.name)
-    expect(names([{ kind: "Deployment", all: "allowed", names: [] }])).toEqual(["web", "api"])
-    expect(names([{ kind: "Deployment", all: "denied", names: ["api"] }])).toEqual(["api"])
-    expect(names([{ kind: "Deployment", all: "unknown", names: [] }])).toEqual(["web", "api"])
-    expect(names([])).toEqual([])
+    expect(candidates(all).map((s) => s.name)).toEqual(["web", "api"])
   })
 
   test("a database created in the same plan is connected by the names its operator gives", () => {

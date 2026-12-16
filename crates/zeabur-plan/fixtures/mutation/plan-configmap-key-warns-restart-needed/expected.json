@@ -1,14 +1,26 @@
 {
+  "impact": [
+    {
+      "kind": "Deployment",
+      "name": "web"
+    }
+  ],
   "objects": [
     {
+      "changes": [
+        {
+          "after": "maintenance",
+          "before": "production",
+          "path": "data.MODE"
+        }
+      ],
       "target": {
         "apiVersion": "v1",
         "kind": "ConfigMap",
-        "plural": "configmaps",
-        "name": "settings"
+        "name": "settings",
+        "plural": "configmaps"
       },
       "write": {
-        "type": "patch",
         "operations": [
           {
             "op": "test",
@@ -16,30 +28,18 @@
             "value": "7"
           },
           {
-            "op": "add",
+            "op": "replace",
             "path": "/data/MODE",
             "value": "maintenance"
           }
-        ]
-      },
-      "changes": [
-        {
-          "path": "data.MODE",
-          "before": "production",
-          "after": "maintenance"
-        }
-      ]
-    }
-  ],
-  "impact": [
-    {
-      "kind": "Deployment",
-      "name": "web"
+        ],
+        "type": "patch"
+      }
     }
   ],
   "warnings": [
     {
-      "code": "restartNeeded",
+      "type": "restartNeeded",
       "workloads": [
         {
           "kind": "Deployment",

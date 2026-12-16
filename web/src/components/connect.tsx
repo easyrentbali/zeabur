@@ -2,8 +2,8 @@ import { useQuery } from "@tanstack/react-query"
 import { useId, useState } from "react"
 import PlugsConnectedIcon from "~icons/ph/plugs-connected"
 
-import { databasesQuery, namespaceQuery, projectQuery } from "@/api/queries"
-import { FormField } from "@/components/form-field"
+import { databasesQuery, projectQuery } from "@/api/queries"
+import { FormField, TrimmedInput } from "@/components/form-field"
 import { GateTip, useGate } from "@/components/gate"
 import { PlanDrawer } from "@/components/plan/plan-drawer"
 import { usePlanStep, type PlanAsk } from "@/components/plan/planner"
@@ -23,7 +23,6 @@ import {
 import type { Service } from "@/model/service"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Checkbox } from "@zeabur-oss/design-system/components/checkbox"
-import { Input } from "@zeabur-oss/design-system/components/input"
 import { Label } from "@zeabur-oss/design-system/components/label"
 import { Select } from "@zeabur-oss/design-system/components/select"
 
@@ -57,9 +56,7 @@ const nameProblemText = (t: Translate, problem: NameProblem) =>
 
 /** Services the person may change, for connecting a database. */
 export function useTargets(project: string): Service[] {
-  const services = useQuery(projectQuery(project)).data?.services ?? []
-  const rights = useQuery(namespaceQuery(project)).data?.workloadPatch ?? []
-  return candidates(services, rights)
+  return candidates(useQuery(projectQuery(project)).data?.services ?? [])
 }
 
 const pickedOf = (targets: Service[], choice: Choice) =>
@@ -88,7 +85,7 @@ function connectAsk(
 
 /** The services to connect, and the variables each gets. */
 function connectNote(t: Translate, database: Connectable, name: string, extras: boolean) {
-  const secret = database.app?.secret ?? ""
+  const secret = database.app?.secretName ?? ""
   if (database.engine === "postgresql") return t("connect.note.postgresql", secret)
   if (database.engine === "s3") return t("connect.note.s3", secret)
   return t("connect.note.url", secret, name, namesOf(database, name, extras).password ?? "")
@@ -213,13 +210,13 @@ export function ConnectFields({
               (tried || choice.name !== undefined) && problem ? [nameProblemText(t, problem)] : []
             }
           >
-            <Input
+            <TrimmedInput
               size="sm"
               mono
               value={name}
               autoComplete="off"
               spellCheck={false}
-              onChange={(event) => onChange({ ...choice, name: event.target.value.trim() })}
+              onValue={(name) => onChange({ ...choice, name })}
             />
           </FormField>
           <EngineOption database={database} choice={choice} onChange={onChange} />

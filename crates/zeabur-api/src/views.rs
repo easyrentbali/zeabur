@@ -9,54 +9,57 @@
 //! - **A list returns `{items}`** with every item, wrapped so that fields can be added next to
 //!   them. Event lists return the newest `limit` and count every match in `totalSize` (see the
 //!   `query` module).
-//! - **Every value names the object it came from** with one type, [`Origin`]: the projection's
-//!   values, events, logs, ConfigMaps, Secrets and projects alike. Responses that stand alone carry
-//!   a complete reference (`apiVersion`, `kind`, `namespace`, `name`).
+//! - **Every value names the object it came from** with one type, [`ObjectReference`]: the
+//!   projection's values, events, logs, ConfigMaps, Secrets and projects alike. Responses that
+//!   stand alone carry a complete reference (`apiVersion`, `kind`, `namespace`, `name`).
 //!
-//! Every top-level node also has an `id` in the shape of its API path
-//! ([`zeabur_model::id`]), and times are absolute RFC 3339 strings, never relative ("3m ago"),
-//! so that a client can compare and sort them.
+//! Every top-level node also has an `id` in the shape of its API path ([`zeabur_model::id`]), and
+//! times are absolute RFC 3339 strings, never relative ("3m ago"), so that a client can compare and
+//! sort them.
 //!
 //! [aip-131]: https://google.aip.dev/131
 //! [aip-132]: https://google.aip.dev/132
 
 use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use zeabur_core::problem::KubernetesStatus;
-use zeabur_kube::Unreadable;
+use zeabur_core::problem::Status;
+use zeabur_kube::k8s_openapi::jiff::Timestamp;
+use zeabur_model::readiness::{Condition, Readiness};
 use zeabur_model::{
-    Endpoint, Health, Origin, Project, ProjectDetails, ProjectHealth, Route, Service, WorkloadKind,
+    AccessReview, Endpoint, Health, ObjectReference, Project, ProjectDetails, ProjectHealth,
+    ResourceList, Route, Service, WorkloadKind,
 };
 
-/// A kind the person could not read, and kube-apiserver's answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct UnreadableView {
-    /// The resource (`secrets`, `deployments.apps`, …).
-    pub resource: String,
-    /// kube-apiserver's answer.
-    pub kubernetes: KubernetesStatus,
-}
-
-impl From<Unreadable> for UnreadableView {
-    fn from(u: Unreadable) -> Self {
-        Self {
-            resource: u.resource,
-            kubernetes: u.status,
-        }
+/// kube-apiserver's refusal of a list of `resource` in `group`, naming the resource in `details`
+/// as `NewForbidden` does when the answer did not.
+pub(crate) fn refused(group: &str, resource: &str, status: Status) -> Status {
+    zeabur_kube::Unreadable {
+        resource: if group.is_empty() {
+            resource.to_owned()
+        } else {
+            format!("{resource}.{group}")
+        },
+        status,
     }
+    .into_status()
 }
 
 /// Who the cluster says the person is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WhoAmI {
     /// User name.
     pub username: String,
+    /// The name to show: the display name, else `username` without the Zeabur Identity prefix.
+    pub display_name: String,
     /// Groups.
     pub groups: Vec<String>,
+    /// Signed in with Zeabur Identity, whose roles the interface can name.
+    pub member: bool,
+    /// In Zeabur Identity's admins group.
+    pub admin: bool,
 }
 
 /// The cluster.
@@ -78,7 +81,43 @@ pub struct Cluster {
     /// Where a service deployed from Git keeps its images.
     pub builds: crate::settings::BuildSettings,
     /// What you may change in the cluster itself.
-    pub can: crate::projects::rights::ClusterRights,
+    pub can: ClusterRights,
+}
+
+/// What the person may change in the cluster itself, one cluster-wide `SelfSubjectAccessReview`
+/// per action. A binding in one namespace, even of `cluster-admin`, allows none of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClusterRights {
+    /// Change nodes (labels, taints, cordon): `patch` on nodes.
+    pub change_nodes: AccessReview,
+    /// Remove nodes: `delete` on nodes.
+    pub delete_nodes: AccessReview,
+    /// Set up Velero backups: `create` on `schedules.velero.io` in every namespace. The backups
+    /// page asks again in Velero's own namespace.
+    pub change_backups: AccessReview,
+}
+
+impl ClusterRights {
+    /// Asks `cluster` for each right.
+    pub async fn read(cluster: &dyn zeabur_kube::Cluster) -> Self {
+        let review = |verb: &str, group: &str, resource: &str| {
+            zeabur_core::problem::Denied::new(verb, group, resource, None, None)
+        };
+        let nodes = review("patch", "", "nodes");
+        let delete_nodes = review("delete", "", "nodes");
+        let schedules = review("create", "velero.io", "schedules");
+        let (nodes, delete_nodes, schedules) = futures_util::join!(
+            cluster.review_access(&nodes),
+            cluster.review_access(&delete_nodes),
+            cluster.review_access(&schedules)
+        );
+        Self {
+            change_nodes: nodes.into(),
+            delete_nodes: delete_nodes.into(),
+            change_backups: schedules.into(),
+        }
+    }
 }
 
 /// Zeabur itself: its version, and what the interface needs to say how to upgrade it.
@@ -87,7 +126,7 @@ pub struct Cluster {
 pub struct ZeaburVersion {
     /// Zeabur's version, such as `0.1.1`; in local mode, `zeaburctl`'s.
     pub version: String,
-    /// Whether the interface compares it with GitHub's releases (`GET /cluster/zeabur/update`).
+    /// Whether the interface compares it with GitHub's releases (`GET /cluster/zeabur/upgrade`).
     pub update_check: bool,
     /// How Zeabur was installed; absent when the person may not read what tells.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,7 +137,7 @@ pub struct ZeaburVersion {
 /// server read them last.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct ZeaburUpdate {
+pub struct ZeaburUpgrade {
     /// Absent when none is out, or while the update check is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub newer: Option<ZeaburNewer>,
@@ -113,6 +152,11 @@ pub struct ZeaburNewer {
     /// The newer normal releases that fix vulnerabilities, newest first: the running version has
     /// them.
     pub security: Vec<ZeaburRelease>,
+    /// Red while a release fixes vulnerabilities the running version has, else amber.
+    pub health: Health,
+    /// The commands that upgrade to `latest`, where the way Zeabur was installed has them; empty
+    /// otherwise.
+    pub upgrade: Vec<String>,
 }
 
 /// A published release.
@@ -133,8 +177,6 @@ pub struct ZeaburRelease {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum InstallMethod {
-    /// zeabur-installer, through its `HelmChart` in `kube-system`.
-    Installer,
     /// A Helm release.
     Helm,
     /// An Argo CD Application.
@@ -178,7 +220,7 @@ pub struct FailingCheck {
 #[serde(rename_all = "camelCase")]
 pub struct LeaderLease {
     /// The Lease.
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// `kube-scheduler` or `kube-controller-manager`.
     pub component: String,
     /// The leading replica, as it names itself.
@@ -186,7 +228,7 @@ pub struct LeaderLease {
     pub holder: Option<String>,
     /// When the leader last renewed the lease.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub renewed: Option<String>,
+    pub renewed_at: Option<Timestamp>,
     /// How long the lease holds without a renewal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_seconds: Option<i32>,
@@ -194,14 +236,27 @@ pub struct LeaderLease {
     pub current: bool,
 }
 
+/// How reading an adopted project's workloads for the list went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkloadsRead {
+    /// Read: `health` and `services` say what is in it.
+    Read,
+    /// kube-apiserver refused it (`403`): the person may see the project's name but not what is
+    /// in it.
+    Refused,
+    /// Any other error, such as a timeout or a `5xx`: not read this time.
+    Failed,
+}
+
 /// A project in the list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSummary {
     /// `projects/<name>`.
     pub id: String,
     /// The namespace.
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// The project's name: its namespace's name.
     pub name: String,
     /// Whether the namespace carries Zeabur's project label. Any namespace can be opened; adopting
@@ -222,14 +277,21 @@ pub struct ProjectSummary {
     /// workloads cannot be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceSummary>>,
+    /// How reading its workloads for `health` went. Only for adopted projects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read: Option<WorkloadsRead>,
     /// Its namespace is being deleted (`Terminating`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleting: bool,
+    /// Whether the person may adopt it, as `canAdopt` of the namespace. Only for namespaces that
+    /// are not projects yet, not deleted and not kept by Kubernetes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_adopt: Option<AccessReview>,
 }
 
 /// One service of a project in the list: which it is, how healthy and why, without its
 /// containers, variables or configuration (those are in the project document).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSummary {
     /// `projects/<project>/services/<kind>/<name>`.
@@ -255,35 +317,37 @@ pub struct ServiceSummary {
 }
 
 /// The projects (namespaces) the person may list.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectList {
     /// Adopted projects first, then the other namespaces, each sorted by name.
     pub items: Vec<ProjectSummary>,
     /// Whether the person may create a project (`create` on `namespaces`, cluster-wide).
-    pub can_create: crate::projects::namespace::Permission,
+    pub can_create: AccessReview,
 }
 
 /// A project: its services, the resources they use and how they relate, read as the person.
 ///
 /// The one document a client needs for a project: the service, variables and objects views are
 /// cut from it rather than read again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDocument {
     /// `projects/<name>`.
     pub id: String,
+    /// How many of its services are in each state, and the worst.
+    pub health: ProjectHealth,
     /// The projection.
     #[serde(flatten)]
     pub project: Project,
     /// Kinds the person could not list; the projection is missing what they hide.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
     /// What the integrations add, by module; a module whose API is not served adds nothing.
     pub extensions: ProjectExtensions,
 }
 
 /// What integrations add to a project document, one member per module.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectExtensions {
     /// Who may reach each service, from the project's NetworkPolicy objects. Whether the
@@ -295,10 +359,10 @@ pub struct ProjectExtensions {
 /// One service of a project, as the project document holds it, with the details of its own
 /// endpoints and routes.
 ///
-/// In both documents `endpoints` and `routes` hold the details and a service's
-/// `endpointNames` and `routeNames` name its own; here they are only the service's, so the
-/// document stays the size of one workload.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+/// In both documents `endpoints` and `routes` hold the details and a service's `endpointNames` and
+/// `routeNames` name its own; here they are only the service's, so the document stays the size of
+/// one workload.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceDocument {
     /// The service.
@@ -309,7 +373,7 @@ pub struct ServiceDocument {
     /// The Ingresses routing to them, in the order of `routeNames`.
     pub routes: Vec<Route>,
     /// Kinds the person could not list.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
 }
 
 /// One event about an object.
@@ -319,10 +383,10 @@ pub struct EventView {
     /// `projects/<project>/events/<name>`.
     pub id: String,
     /// The Event object itself.
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// The object the event is about.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub regarding: Option<Origin>,
+    pub regarding: Option<ObjectReference>,
     /// `Normal` or `Warning`.
     pub r#type: String,
     /// Machine-readable reason (`BackOff`, `Pulled`, …).
@@ -331,19 +395,51 @@ pub struct EventView {
     pub note: String,
     /// How many times it happened.
     pub count: i32,
-    /// When it last happened (RFC 3339).
+    /// When it last happened.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_seen: Option<String>,
+    pub last_seen_at: Option<Timestamp>,
     /// The component that reported it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reporter: Option<String>,
+    /// What a `Warning` says went wrong; absent for a `Normal` event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<WarningKind>,
+}
+
+/// What a `Warning` event says went wrong, from its reason. An open set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum WarningKind {
+    /// A container keeps crashing.
+    CrashLoop,
+    /// An image cannot be pulled.
+    ImagePull,
+    /// A pod waits for a node.
+    Unschedulable,
+    /// Anything else.
+    Other,
+}
+
+impl WarningKind {
+    /// The kind of a warning with `reason` and `note`. The kubelet gives `BackOff` to a pull and
+    /// to a restart alike, so its note tells which.
+    #[must_use]
+    pub fn of(reason: &str, note: &str) -> Self {
+        match reason {
+            "BackOff" if note.to_ascii_lowercase().contains("image") => Self::ImagePull,
+            "BackOff" | "CrashLoopBackOff" => Self::CrashLoop,
+            "Failed" | "ErrImagePull" | "ImagePullBackOff" | "InspectFailed" => Self::ImagePull,
+            "FailedScheduling" => Self::Unschedulable,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Events of a project, the newest `limit` of them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EventList {
-    /// Newest first (by `lastSeen`, events without one last), then by name.
+    /// Newest first (by `lastSeenAt`, events without one last), then by name.
     pub items: Vec<EventView>,
     /// How many events matched, also those past `limit`.
     pub total_size: usize,
@@ -354,7 +450,7 @@ pub struct EventList {
 #[serde(rename_all = "camelCase")]
 pub struct LogSnapshot {
     /// The pod (and container, as `fieldPath`).
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// The lines, oldest first.
     pub lines: Vec<String>,
 }
@@ -366,7 +462,7 @@ pub struct ConfigMapView {
     /// `projects/<project>/resources/configmap/<name>`.
     pub id: String,
     /// The ConfigMap.
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// Its text values.
     pub data: BTreeMap<String, String>,
     /// Keys holding binary data (not shown).
@@ -382,7 +478,7 @@ pub struct ConfigMapList {
 }
 
 /// One value of a revealed Secret.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretValue {
     /// The value: text as is, binary data as base64.
@@ -392,56 +488,25 @@ pub struct SecretValue {
 }
 
 /// A Secret's values, shown because the person asked.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RevealedSecret {
     /// The Secret.
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// Its values by key.
     pub values: BTreeMap<String, SecretValue>,
 }
 
 /// Which capabilities the cluster has.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityList {
     /// Zeabur Catalog's commit.
     pub catalogue_commit: String,
     /// Each capability, sorted by name: existing (with evidence) or not (with what to install).
     pub items: Vec<zeabur_catalog::Capability>,
-    /// Whether zeabur-installer set up the cluster, by its record, the ConfigMap
-    /// `kube-system/zeabur-installer`, read as the person. `None` when it cannot be read.
-    pub installer: Option<bool>,
-}
-
-/// CPU, memory and pods in plain units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Resources {
-    /// CPU in millicores (1000 is one core).
-    pub cpu_millicores: u64,
-    /// Memory in bytes.
-    pub memory_bytes: u64,
-    /// Pods; only where a count of pods applies.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pods: Option<u64>,
-}
-
-/// A node condition that is not as it should be: `Ready` not `True`, or a pressure that is
-/// `True`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct NodeCondition {
-    /// `Ready`, `MemoryPressure`, `DiskPressure`, `PIDPressure` or `NetworkUnavailable`.
-    pub r#type: String,
-    /// `True`, `False` or `Unknown`.
-    pub status: String,
-    /// The kubelet's reason.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    /// The kubelet's message.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
+    /// How many capabilities exist.
+    pub installed: usize,
 }
 
 /// A node taint.
@@ -458,13 +523,13 @@ pub struct Taint {
 }
 
 /// A node: its roles, health, versions and capacity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeView {
     /// `cluster/nodes/<name>`.
     pub id: String,
     /// The Node.
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// Its name.
     pub name: String,
     /// The human-readable `erb.easyrentbali.com/display-name` annotation, when set.
@@ -473,10 +538,10 @@ pub struct NodeView {
     /// Its roles (`control-plane`, `etcd`, …), from `node-role.kubernetes.io/<role>` labels;
     /// empty for a plain worker.
     pub roles: Vec<String>,
-    /// The `Ready` condition: `True`, `False` or `Unknown`.
-    pub ready: String,
-    /// Conditions that are not as they should be.
-    pub problems: Vec<NodeCondition>,
+    /// Its kstatus readiness.
+    pub readiness: Readiness,
+    /// Its `status.conditions`, as the kubelet writes them.
+    pub conditions: Vec<Condition>,
     /// Cordoned: new pods are not scheduled here (`spec.unschedulable`).
     pub cordoned: bool,
     /// Its taints.
@@ -492,37 +557,64 @@ pub struct NodeView {
     /// The container runtime (`containerd://2.1.4-k3s1`).
     pub container_runtime: String,
     /// What pods may use: capacity less what is reserved for the system.
-    pub allocatable: Resources,
+    pub allocatable: ResourceList,
     /// The machine's capacity.
-    pub capacity: Resources,
+    pub capacity: ResourceList,
     /// What the pods placed here request, with their count; absent when pods cannot be listed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub requests: Option<Resources>,
+    pub requests: Option<ResourceList>,
     /// What the pods placed here may use at most (containers without a limit add nothing);
     /// absent when pods cannot be listed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub limits: Option<Resources>,
+    pub limits: Option<ResourceList>,
     /// The pods placed here that maintenance would move (all but a DaemonSet's, static pods'
-    /// mirrors, finished pods and those in `pinnedPods`); absent when pods cannot be listed.
+    /// mirrors, finished pods and those in `pinnedPods`); absent when pods, or the
+    /// PersistentVolumes their claims use, cannot be listed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub movable_pods: Option<u64>,
-    /// How many of those are being deleted; absent when pods cannot be listed.
+    /// How many of those are being deleted; absent when `movablePods` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leaving_pods: Option<u64>,
     /// Pods maintenance leaves here because a volume they use is only on this node, not counted
-    /// in `movablePods`; 0 as well when PersistentVolumes cannot be listed.
+    /// in `movablePods`; absent when `movablePods` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned_pods: Option<u64>,
     /// What it uses now, from metrics-server (approximate, for autoscaling); absent without it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Resources>,
+    pub usage: Option<ResourceList>,
+    /// Its memory by who uses it, from metrics-server; absent without node and pod metrics, or
+    /// when pods or namespaces cannot be listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemorySplit>,
     /// The kubelet's filesystem (`nodefs`), where pods' logs, writable layers and `emptyDir`
     /// volumes live, from the metrics store; absent when the store has no value for this node.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskUsage>,
-    /// When it joined the cluster (RFC 3339).
+    /// When it joined the cluster.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub created: Option<String>,
+    pub created_at: Option<Timestamp>,
+    /// What is wrong with it, worst first.
+    pub issues: Vec<crate::cluster::node_health::NodeIssue>,
+}
+
+/// A node's memory by who uses it (see `cluster::memory_split`). The parts add up to the
+/// node's capacity.
+#[expect(
+    clippy::struct_field_names,
+    reason = "the API names every byte count with its unit"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MemorySplit {
+    /// The operating system, the kubelet and the container runtime: what the node uses less
+    /// what its pods use.
+    pub system_bytes: u64,
+    /// Pods outside projects: Zeabur, its components and Kubernetes' own.
+    pub components_bytes: u64,
+    /// Pods in projects.
+    pub services_bytes: u64,
+    /// Capacity less what the node uses.
+    pub free_bytes: u64,
 }
 
 /// A filesystem's size and use.
@@ -559,20 +651,20 @@ pub enum DiskState {
 }
 
 /// The cluster's totals over every node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeTotals {
     /// Allocatable.
-    pub allocatable: Resources,
+    pub allocatable: ResourceList,
     /// Requested; absent when pods cannot be listed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub requests: Option<Resources>,
+    pub requests: Option<ResourceList>,
     /// Limits; absent when pods cannot be listed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub limits: Option<Resources>,
+    pub limits: Option<ResourceList>,
     /// In use; absent without metrics-server.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<Resources>,
+    pub usage: Option<ResourceList>,
     /// The nodes' root filesystems together; absent when none could be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskUsage>,
@@ -590,6 +682,17 @@ pub enum PodScan {
     Unreadable,
 }
 
+impl PodScan {
+    /// How much of the pods `pods` holds; `None` when they could not be listed.
+    pub(crate) const fn of(pods: Option<&zeabur_kube::ClusterPods>) -> Self {
+        match pods {
+            None => Self::Unreadable,
+            Some(p) if p.truncated => Self::Partial,
+            Some(_) => Self::Complete,
+        }
+    }
+}
+
 /// Whether usage could be read. An open set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -605,7 +708,7 @@ pub enum MetricsState {
 }
 
 /// The nodes, with the cluster's totals.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeList {
     /// Sorted by name.
@@ -623,11 +726,21 @@ pub struct NodeList {
     /// Whether the nodes' disks could be read.
     pub disk: DiskState,
     /// What could not be read.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
+    /// The thresholds the nodes are judged by.
+    pub thresholds: crate::cluster::node_health::NodeThresholds,
+    /// Each kind of issue over every node that has it, worst first.
+    pub attention: Vec<crate::cluster::node_health::NodeIssueGroup>,
+    /// The nodes' names, worst first.
+    pub worst_first: Vec<String>,
+    /// The node the totals would hide: the worst one, when there is more than one node and its
+    /// worst issue takes services down.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worst: Option<String>,
 }
 
 /// The cluster's own version and what it calls for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Upgrades {
     /// `cluster/upgrades`.
@@ -643,12 +756,15 @@ pub struct Upgrades {
     /// That minor's support window, from Zeabur's bundled table.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<zeabur_catalog::versions::Release>,
-    /// When the bundled table was copied from the Kubernetes schedule (`YYYY-MM-DD`).
-    pub data_as_of: String,
+    /// When the bundled table was copied from the Kubernetes schedule.
+    pub data_copied_on: zeabur_kube::k8s_openapi::jiff::civil::Date,
     /// Every state that applies, most severe first. An open set.
     pub states: Vec<zeabur_catalog::versions::UpgradeState>,
-    /// The most severe state's severity.
-    pub severity: zeabur_catalog::versions::Severity,
+    /// The one state the cluster's header and Home show: the most severe that shows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<zeabur_catalog::versions::UpgradeFinding>,
+    /// The states someone has to act on, red and amber, most severe first.
+    pub attention: Vec<zeabur_catalog::versions::UpgradeFinding>,
     /// A newer build of the same minor, from system-upgrade-controller's Plans; absent when no
     /// Plan resolved a newer version.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -661,14 +777,14 @@ pub struct Upgrades {
     /// Nodes system-upgrade-controller is upgrading now.
     pub upgrading: Vec<String>,
     /// What could not be read (nodes, Plans); the rest is still right.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
     /// What the integrations add, by module; a module whose component is not installed adds
     /// nothing.
     pub extensions: UpgradeExtensions,
 }
 
 /// What integrations add to the cluster's upgrades, one member per module.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpgradeExtensions {
     /// system-upgrade-controller's Plans.
@@ -680,11 +796,30 @@ pub struct UpgradeExtensions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterEventList {
-    /// Newest first (by `lastSeen`, events without one last), then by namespace and name.
+    /// Newest first (by `lastSeenAt`, events without one last), then by namespace and name.
     pub items: Vec<EventView>,
     /// How many events matched, also those past `limit`.
     pub total_size: usize,
     /// `true` when the cluster holds more events than Zeabur read (5,000): older ones may be
     /// missing.
     pub partial: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WarningKind;
+
+    #[test]
+    fn a_warning_folds_by_its_reason_and_a_back_off_by_its_note() {
+        let pull = "Back-off pulling image \"x\"";
+        assert_eq!(WarningKind::of("BackOff", pull), WarningKind::ImagePull);
+        let restart = "Back-off restarting failed container";
+        assert_eq!(WarningKind::of("BackOff", restart), WarningKind::CrashLoop);
+        assert_eq!(WarningKind::of("ErrImagePull", ""), WarningKind::ImagePull);
+        assert_eq!(
+            WarningKind::of("FailedScheduling", ""),
+            WarningKind::Unschedulable
+        );
+        assert_eq!(WarningKind::of("FailedMount", ""), WarningKind::Other);
+    }
 }

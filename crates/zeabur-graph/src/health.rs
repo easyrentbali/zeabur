@@ -11,19 +11,24 @@
 //!    a Deployment's update is under way or stuck and some replica is ready, the word is
 //!    `RolloutStuck`: the release before still serves, but the failing pod does not recover on its
 //!    own.
-//! 2. Otherwise the workload's [`Phase`] decides: `Failed` and `Degraded` (no replica ready) fail,
-//!    `Progressing` progresses (a Deployment past its progress deadline with a ready replica warns,
-//!    as `RolloutStuck`), and `Paused`, `Suspended`, `Completed` and `Unknown` are idle.
+//! 2. Otherwise the workload's [`Stage`] decides: `Failed` and `Degraded` (no replica ready) fail,
+//!    `Progressing` progresses, and `Paused`, `Suspended`, `Completed` and `Unknown` are idle. A
+//!    [stalled](crate::stalled) Deployment with a ready replica warns, as `RolloutStuck`; a stalled
+//!    StatefulSet or DaemonSet fails, as `NotReady`.
 //! 3. A `Running` workload is idle when it is a CronJob or scaled to zero, fails when no replica is
 //!    ready, warns when fewer replicas are ready than wanted, and is ok otherwise.
+//!
+//! A pod that is being deleted is a replica a release replaces and does not make its service fail.
 //!
 //! A pod fails by rule 1, is idle once it succeeded, ok when ready, and warns otherwise.
 
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use zeabur_model::{
-    ContainerStatusSummary, Health, Phase, PodSummary, ServiceStatus, StatusWord, WorkloadKind,
+    ContainerStatusSummary, Health, PodCause, PodSummary, ServiceStatus, StatusWord, WorkloadKind,
     WorkloadSummary,
 };
+
+use crate::workload::Stage;
 
 /// Waiting and termination reasons that mean a container keeps failing, as the kubelet reports
 /// them in container statuses.
@@ -91,12 +96,11 @@ pub fn crash_looping(status: &ContainerStatusSummary, now: Option<Timestamp>) ->
     let Some(last) = &status.last_termination else {
         return false;
     };
-    let parse = |time: &Option<String>| time.as_deref().and_then(|t| t.parse::<Timestamp>().ok());
-    let last_run_short = match (parse(&last.started), parse(&last.finished)) {
+    let last_run_short = match (last.started_at, last.finished_at) {
         (Some(started), Some(finished)) => finished.duration_since(started) < BACKOFF_RESET,
         _ => true,
     };
-    let current_run_short = match (parse(&status.started_at), now) {
+    let current_run_short = match (status.started_at, now) {
         (Some(since), Some(now)) => now.duration_since(since) < BACKOFF_RESET,
         (Some(_), None) => false,
         (None, _) => true,
@@ -118,10 +122,12 @@ pub fn pod_health(pod: &PodSummary, now: Option<Timestamp>) -> Health {
     }
 }
 
-/// The status of a service made of `workload` and its `pods`, read at `now` (see [`failing`]).
+/// The status of a service made of `workload` at `stage` and its `pods`, read at `now` (see
+/// [`failing`]).
 #[must_use]
 pub fn status(
     workload: &WorkloadSummary,
+    stage: Stage,
     pods: &[PodSummary],
     now: Option<Timestamp>,
 ) -> ServiceStatus {
@@ -129,35 +135,50 @@ pub fn status(
         health,
         word,
         reason: None,
+        cause: None,
     };
+    let task = matches!(workload.kind, WorkloadKind::Job | WorkloadKind::CronJob);
     let serving = workload.kind == WorkloadKind::Deployment
-        && matches!(workload.phase, Phase::Progressing | Phase::Failed)
+        && matches!(stage, Stage::Progressing | Stage::Failed)
         && workload.replicas.is_some_and(|r| r.ready > 0);
-    if let Some(pod) = pods.iter().find(|pod| failing(pod, now)) {
+    if let Some(pod) = pods
+        .iter()
+        .find(|pod| !pod.terminating && failing(pod, now))
+    {
         let word = if serving {
             StatusWord::RolloutStuck
         } else {
             StatusWord::Failing
         };
+        let reason = pod.reason.clone().or_else(|| {
+            pod.container_statuses
+                .iter()
+                .filter(|status| crash_looping(status, now))
+                .find_map(|status| status.last_termination.as_ref()?.reason.clone())
+        });
         return ServiceStatus {
-            reason: pod.reason.clone().or_else(|| {
-                pod.container_statuses
-                    .iter()
-                    .filter(|status| crash_looping(status, now))
-                    .find_map(|status| status.last_termination.as_ref()?.reason.clone())
-            }),
+            cause: PodCause::of(reason.as_deref(), task),
+            reason,
             ..of(Health::Fail, word)
         };
     }
-    match workload.phase {
-        Phase::Failed if serving => of(Health::Warn, StatusWord::RolloutStuck),
-        Phase::Failed => of(Health::Fail, StatusWord::Failed),
-        Phase::Degraded => of(Health::Fail, StatusWord::Degraded),
-        Phase::Progressing => of(Health::Progress, StatusWord::RollingOut),
-        Phase::Paused | Phase::Suspended => of(Health::Idle, StatusWord::Paused),
-        Phase::Completed => of(Health::Idle, StatusWord::Completed),
-        Phase::Unknown => of(Health::Idle, StatusWord::Unknown),
-        Phase::Running => match (workload.kind, workload.replicas) {
+    match stage {
+        Stage::Failed if serving => of(Health::Warn, StatusWord::RolloutStuck),
+        Stage::Failed
+            if matches!(
+                workload.kind,
+                WorkloadKind::StatefulSet | WorkloadKind::DaemonSet
+            ) =>
+        {
+            of(Health::Fail, StatusWord::NotReady)
+        }
+        Stage::Failed => of(Health::Fail, StatusWord::Failed),
+        Stage::Degraded => of(Health::Fail, StatusWord::Degraded),
+        Stage::Progressing => of(Health::Progress, StatusWord::RollingOut),
+        Stage::Paused | Stage::Suspended => of(Health::Idle, StatusWord::Paused),
+        Stage::Completed => of(Health::Idle, StatusWord::Completed),
+        Stage::Unknown => of(Health::Idle, StatusWord::Unknown),
+        Stage::Running => match (workload.kind, workload.replicas) {
             (WorkloadKind::CronJob, _) => of(Health::Idle, StatusWord::Scheduled),
             (_, Some(replicas)) if replicas.desired == 0 => {
                 of(Health::Idle, StatusWord::ScaledToZero)
@@ -179,44 +200,50 @@ pub fn status(
 
 #[cfg(test)]
 mod tests {
+    use zeabur_model::readiness::{Readiness, Reason, Status};
     use zeabur_model::{
-        Classification, ContainerTermination, ContainerWaiting, Origin, Provenance, Replicas,
+        Classification, ContainerTermination, ContainerWaiting, ObjectReference, Provenance,
+        Replicas,
     };
 
     use super::*;
 
     struct Service {
         workload: WorkloadSummary,
+        stage: Stage,
         pods: Vec<PodSummary>,
     }
 
     fn health(service: &Service) -> Health {
-        status(&service.workload, &service.pods, None).health
+        status(&service.workload, service.stage, &service.pods, None).health
     }
 
-    fn service(kind: WorkloadKind, phase: Phase, replicas: Option<(i32, i32)>) -> Service {
+    fn service(kind: WorkloadKind, stage: Stage, replicas: Option<(i32, i32)>) -> Service {
         Service {
             workload: WorkloadSummary {
                 kind,
                 name: "y".to_owned(),
                 namespace: "p".to_owned(),
-                classification: Classification {
-                    group: "default".to_owned(),
-                    display_name: None,
-                    managed_by: None,
+                classification: Classification::default(),
+                readiness: Readiness {
+                    status: Status::Current,
+                    reason: Reason::Available,
                 },
-                phase,
+                conditions: Vec::new(),
                 replicas: replicas.map(|(ready, desired)| Replicas { ready, desired }),
                 image: None,
-                created: None,
+                created_at: None,
+                documentation: None,
                 schedule: None,
                 provenance: Provenance {
                     tool: None,
                     managed_by: None,
                     warn_before_edit: false,
                 },
-                origin: Origin::object(kind.as_str(), "y"),
+                origin: ObjectReference::object(kind.as_str(), "y"),
+                owner_references: Vec::new(),
             },
+            stage,
             pods: Vec::new(),
         }
     }
@@ -231,10 +258,12 @@ mod tests {
             health: Health::Warn,
             containers: vec!["y".to_owned()],
             reason: reason.map(str::to_owned),
-            created: None,
+            cause: None,
+            created_at: None,
             node: None,
+            terminating: false,
             container_statuses: Vec::new(),
-            origin: Origin::object("Pod", "y-1"),
+            origin: ObjectReference::object("Pod", "y-1"),
         }
     }
 
@@ -242,29 +271,29 @@ mod tests {
     fn the_rule_gives_each_case_its_health() {
         use Health::{Fail, Idle, Ok, Progress, Warn};
         use WorkloadKind::{CronJob, Deployment};
-        let running = |r| service(Deployment, Phase::Running, r);
+        let running = |r| service(Deployment, Stage::Running, r);
         assert_eq!(health(&running(Some((2, 2)))), Ok);
         assert_eq!(health(&running(Some((1, 2)))), Warn);
         assert_eq!(health(&running(Some((0, 0)))), Idle);
-        assert_eq!(health(&service(CronJob, Phase::Running, None)), Idle);
+        assert_eq!(health(&service(CronJob, Stage::Running, None)), Idle);
         assert_eq!(
-            health(&service(Deployment, Phase::Progressing, None)),
+            health(&service(Deployment, Stage::Progressing, None)),
             Progress
         );
         assert_eq!(health(&running(Some((0, 2)))), Fail);
-        assert_eq!(health(&service(Deployment, Phase::Degraded, None)), Fail);
-        assert_eq!(health(&service(Deployment, Phase::Failed, None)), Fail);
+        assert_eq!(health(&service(Deployment, Stage::Degraded, None)), Fail);
+        assert_eq!(health(&service(Deployment, Stage::Failed, None)), Fail);
         assert_eq!(
-            health(&service(Deployment, Phase::Failed, Some((0, 1)))),
+            health(&service(Deployment, Stage::Failed, Some((0, 1)))),
             Fail
         );
-        for phase in [
-            Phase::Paused,
-            Phase::Suspended,
-            Phase::Completed,
-            Phase::Unknown,
+        for stage in [
+            Stage::Paused,
+            Stage::Suspended,
+            Stage::Completed,
+            Stage::Unknown,
         ] {
-            assert_eq!(health(&service(Deployment, phase, None)), Idle);
+            assert_eq!(health(&service(Deployment, stage, None)), Idle);
         }
 
         let mut crashing = running(Some((2, 2)));
@@ -283,45 +312,55 @@ mod tests {
 
     #[test]
     fn words_and_reasons_follow_the_health() {
-        let mut crashing = service(WorkloadKind::Deployment, Phase::Running, Some((1, 2)));
+        let mut crashing = service(WorkloadKind::Deployment, Stage::Running, Some((1, 2)));
         assert_eq!(
-            status(&crashing.workload, &crashing.pods, None).word,
+            status(&crashing.workload, crashing.stage, &crashing.pods, None).word,
             StatusWord::Degraded
         );
         crashing.pods = vec![pod("Running", false, 3, Some("CrashLoopBackOff"))];
-        let failing = status(&crashing.workload, &crashing.pods, None);
+        let failing = status(&crashing.workload, crashing.stage, &crashing.pods, None);
         assert_eq!(failing.word, StatusWord::Failing);
         assert_eq!(failing.reason.as_deref(), Some("CrashLoopBackOff"));
-        let cron = service(WorkloadKind::CronJob, Phase::Running, None);
+        let cron = service(WorkloadKind::CronJob, Stage::Running, None);
         assert_eq!(
-            status(&cron.workload, &cron.pods, None).word,
+            status(&cron.workload, cron.stage, &cron.pods, None).word,
             StatusWord::Scheduled
         );
-        let zero = service(WorkloadKind::Deployment, Phase::Running, Some((0, 0)));
+        let zero = service(WorkloadKind::Deployment, Stage::Running, Some((0, 0)));
         assert_eq!(
-            status(&zero.workload, &zero.pods, None).word,
+            status(&zero.workload, zero.stage, &zero.pods, None).word,
             StatusWord::ScaledToZero
         );
     }
 
     #[test]
+    fn a_stalled_stateful_set_or_daemon_set_fails_as_not_ready_even_with_a_ready_replica() {
+        for kind in [WorkloadKind::StatefulSet, WorkloadKind::DaemonSet] {
+            let stalled = service(kind, Stage::Failed, Some((2, 3)));
+            let read = status(&stalled.workload, stalled.stage, &stalled.pods, None);
+            assert_eq!(read.health, Health::Fail, "{kind:?}");
+            assert_eq!(read.word, StatusWord::NotReady, "{kind:?}");
+        }
+    }
+
+    #[test]
     fn a_stuck_update_warns_while_the_release_before_serves_but_a_crash_loop_fails() {
-        let stuck = service(WorkloadKind::Deployment, Phase::Failed, Some((1, 1)));
-        let read = status(&stuck.workload, &stuck.pods, None);
+        let stuck = service(WorkloadKind::Deployment, Stage::Failed, Some((1, 1)));
+        let read = status(&stuck.workload, stuck.stage, &stuck.pods, None);
         assert_eq!(read.health, Health::Warn);
         assert_eq!(read.word, StatusWord::RolloutStuck);
 
-        let mut crashing = service(WorkloadKind::Deployment, Phase::Progressing, Some((1, 1)));
+        let mut crashing = service(WorkloadKind::Deployment, Stage::Progressing, Some((1, 1)));
         crashing.pods = vec![pod("Running", false, 3, Some("CrashLoopBackOff"))];
-        let read = status(&crashing.workload, &crashing.pods, None);
+        let read = status(&crashing.workload, crashing.stage, &crashing.pods, None);
         assert_eq!(read.health, Health::Fail);
         assert_eq!(read.word, StatusWord::RolloutStuck);
         assert_eq!(read.reason.as_deref(), Some("CrashLoopBackOff"));
 
-        let mut down = service(WorkloadKind::Deployment, Phase::Progressing, Some((0, 1)));
+        let mut down = service(WorkloadKind::Deployment, Stage::Progressing, Some((0, 1)));
         down.pods = vec![pod("Running", false, 3, Some("CrashLoopBackOff"))];
         assert_eq!(
-            status(&down.workload, &down.pods, None).word,
+            status(&down.workload, down.stage, &down.pods, None).word,
             StatusWord::Failing
         );
     }
@@ -360,13 +399,13 @@ mod tests {
             ready: true,
             restarts,
             waiting: None,
-            started_at: Some(since.to_string()),
+            started_at: Some(since),
             terminated: None,
             last_termination: Some(ContainerTermination {
                 reason: Some("Error".to_owned()),
                 exit_code: 1,
-                started: Some(finished.checked_sub(previous).unwrap().to_string()),
-                finished: Some(finished.to_string()),
+                started_at: Some(finished.checked_sub(previous).unwrap()),
+                finished_at: Some(finished),
                 message: None,
             }),
         }];
@@ -394,10 +433,15 @@ mod tests {
         let (pod, _) = ready_after_run(5, secs(5), secs(35));
         assert_eq!(pod_health(&pod, None), Health::Ok);
 
-        let mut crashing = service(WorkloadKind::Deployment, Phase::Running, Some((1, 1)));
+        let mut crashing = service(WorkloadKind::Deployment, Stage::Running, Some((1, 1)));
         let (pod, now) = ready_after_run(5, secs(5), secs(35));
         crashing.pods = vec![pod];
-        let failing = status(&crashing.workload, &crashing.pods, Some(now));
+        let failing = status(
+            &crashing.workload,
+            crashing.stage,
+            &crashing.pods,
+            Some(now),
+        );
         assert_eq!(failing.health, Health::Fail);
         assert_eq!(failing.word, StatusWord::Failing);
         assert_eq!(failing.reason.as_deref(), Some("Error"));
@@ -425,8 +469,8 @@ mod tests {
         status.terminated = Some(ContainerTermination {
             reason: Some("Completed".to_owned()),
             exit_code: 0,
-            started: Some(now.to_string()),
-            finished: Some(now.to_string()),
+            started_at: Some(now),
+            finished_at: Some(now),
             message: None,
         });
         assert_eq!(pod_health(&pod, Some(now)), Health::Ok);

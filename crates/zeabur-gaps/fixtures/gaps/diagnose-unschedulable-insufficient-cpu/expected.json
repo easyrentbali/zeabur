@@ -1,6 +1,7 @@
 [
   {
     "kind": "unschedulable",
+    "remedy": "setRequests",
     "container": null,
     "pods": [
       "api-1"
@@ -27,7 +28,7 @@
         "fieldPath": "status.conditions[type=PodScheduled]"
       }
     ],
-    "lastSeen": "2026-10-15T11:50:00Z",
-    "fault": {"origin": "cluster", "fixer": "clusterAdmin"}
+    "lastSeenAt": "2026-10-15T11:50:00Z",
+    "fault": {"layer": "cluster", "fixer": "clusterAdmin"}
   }
 ]

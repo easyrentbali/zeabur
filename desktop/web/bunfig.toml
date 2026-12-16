@@ -1,0 +1,3 @@
+[test]
+# `~icons/ph/<name>` imports, built as in vite.config.ts.
+preload = ["./scripts/test-icons.ts"]

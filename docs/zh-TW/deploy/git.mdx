@@ -1,7 +1,6 @@
 ---
 title: 從 Git 建置並部署服務
 description: 連接 Git 儲存庫、完成第一次建置，並選擇新映像檔何時上線。
-source: "57a598cda189"
 ---
 
 在專案選擇**新增** → **從 Git 部署**，填入儲存庫與應用程式的連接埠，再**檢查變更**。套用後，Zeabur Builder 開始建置。第一個映像檔完成並部署後，服務才會啟動。
@@ -9,9 +8,10 @@ source: "57a598cda189"
 ## 開始前
 
 - 已有專案，以及在專案建立服務、Kubernetes Service 和 Build 的權限。使用私有儲存庫或建置變數時，也需要建立機密變數的權限。
-- 叢集已安裝 Zeabur Builder 和 Keel。從元件目錄安裝 Zeabur Builder 時，zot 會一起安裝。缺少元件時，**新增**選單會在**從 Git 部署**下方寫出缺哪些，點下去會一次列出全部的安裝指令，見[檢視與安裝叢集元件](../cluster/components.mdx)。
-- 建置好的映像檔推到 Zeabur chart 的 `builds.registry`，預設是和 Zeabur Builder 一起裝的 Zot（`zot.zot.svc:5000`）。改用 Harbor 或外部 registry 時，管理員在 chart 設定 `builds.registry`，並讓 Builder 與節點能存取這個 registry。
-- 用安裝程式裝的 Zot 只讓 Builder、建置用的副本和節點連進來。專案裡其他的副本連不到 Zot，所以被入侵的應用程式拉不到別的專案的映像檔。
+- 叢集已安裝 Zeabur Builder 和 Keel。從元件目錄安裝 Zeabur Builder 時，zot 會一起安裝。缺少元件時，**新增**選單會在**從 Git 部署**下方寫出缺哪些，點下去會在**叢集** → **元件**打開第一個元件的安裝對話框，見[檢視與安裝叢集元件](../cluster/components.mdx)。
+- 建置好的映像檔推到 Zeabur 開源版 chart 的 `builds.registry`，預設是和 Zeabur Builder 一起裝的 Zot（`zot.zot.svc:5000`）。改用 Harbor 或外部 registry 時，管理員在 chart 設定 `builds.registry`，並讓 Builder 與節點能存取這個 registry。
+- 建置要有空閒記憶體。Zeabur Builder 跑一次建置時約用 600 MiB 記憶體：Zeabur Catalog 量到的 Pod 閒置用量，加上 catalog 給一次建置的記憶體。**叢集** → **元件**的 Zeabur Builder 卡片顯示你這個版本的 Zeabur 開源版所帶 catalog 的數字，沒有進位。Next.js 這類大型建置會用得更多，最多到一次建置預設的上限 1 GiB，見[建置節點](https://oss.zeabur.com/zh-TW/docs/builder/builds/build-nodes/)。實測 2 GiB 記憶體的伺服器跑著 Zeabur 開源版、Zeabur Builder 和一次小型建置時，還剩約 600 到 700 MiB。這麼小的伺服器上，建置量大的應用程式請改用[現成映像檔](./image.mdx)部署。要從 Git 建置，每台伺服器至少要有 4 GiB 記憶體；經常建置或跑 CI/CD 時，8 GiB 比較寬裕。
+- 隨 Zeabur Builder 裝的 Zot 只讓 Builder、建置用的副本和節點連進來。專案裡其他的副本連不到 Zot，所以被入侵的應用程式拉不到別的專案的映像檔。
 - 準備應用程式實際監聽的連接埠。要公開網站，另備可指向叢集入口的網域。
 
 ## 建立服務
@@ -29,7 +29,7 @@ source: "57a598cda189"
   - App 還沒安裝到放儲存庫的帳號：在 GitHub 選帳號和儲存庫安裝，回到這個分頁後畫面會自動更新。
   - App 已經安裝，但還沒開放給這個專案：檢查變更後按**套用**，就把這個帳號開放給目前的專案。帳號不只一個時，先從選單挑帳號。
 
-  套用後，表單換成 GitHub 儲存庫清單。這些步驟要能修改 `builder-system` 的 Secret 和 ConfigMap，一般只有叢集管理員可以；其他成員會看到「請叢集管理員把 GitHub 開放給這個專案」。
+  套用後，表單換成 GitHub 儲存庫清單。這些步驟要能修改 `builder-system` 的 Secret 和 ConfigMap，一般只有叢集管理員可以。其他成員會看到「請叢集管理員把 GitHub 開放給這個專案」。
 
 不用 GitHub 時，來源選 **Git 網址**，在**儲存庫**填入 HTTPS 或 SSH 網址，例如 `https://gitlab.com/acme/web`。填的是已開放給專案的 GitHub 儲存庫網址時，一樣透過 GitHub App 讀取。
 
@@ -41,6 +41,7 @@ source: "57a598cda189"
 
 - **Railpack**：讓建置器判斷應用程式語言。
 - **Dockerfile**：使用儲存庫裡的 Dockerfile。
+- **Agent**：由模型讀取儲存庫並寫出 Dockerfile。叢集的 Zeabur Builder 設定好 Agent 後才會出現，見[用 Agent 建置](#用-agent-建置)。
 
 在**更多設定**的**根目錄**指定要建置的資料夾，例如 `apps/web`。選擇 Dockerfile 時，**Dockerfile** 欄位的路徑從這個根目錄算起，留空使用 `Dockerfile`。
 
@@ -51,7 +52,7 @@ source: "57a598cda189"
 
 ### 設定執行方式
 
-確認**名稱**，並填入**連接埠**。例如程式監聽 `8080`，這裡就填 `8080`。Zeabur 也會加入 `PORT=8080`。已自行設定 `PORT` 時，以你的值為準。
+確認**名稱**，並填入**連接埠**。例如程式監聽 `8080`，這裡就填 `8080`。Zeabur 開源版也會加入 `PORT=8080`。已自行設定 `PORT` 時，以你的值為準。
 
 背景服務不接受連線時，把**連接埠**留空。要讓網站對外開放，開啟**公開網域**並確認網域。DNS 與 HTTPS 的設定見[加入公開網域](../configure/domains.mdx)。
 
@@ -59,8 +60,7 @@ source: "57a598cda189"
 
 - **環境變數**：容器執行時讀取，每行一個 `KEY=value`。
 - **建置變數**：只有建置階段使用，例如下載私有套件的權杖。值以 BuildKit secret 傳入，不會留在映像檔裡。Dockerfile 用 `RUN --mount=type=secret,id=KEY` 讀取。
-- **規格**：服務執行時的 CPU 和記憶體。
-- **安全性**：Railpack 映像檔以 UID 1000 執行，預設選**嚴格**；Dockerfile 預設選**相容**。建立前仍能切換。用 Dockerfile 建置並選擇嚴格時，以數字 UID 指定非 root 使用者，例如 `USER 1000`。
+- **安全性**：Railpack 映像檔以 UID 1000 執行，預設選**嚴格**；Dockerfile 預設選**相容**。Agent 預設選**相容**，因為儲存庫可能有自己的 Dockerfile，Agent 會直接用它建置。上傳的資料夾或 ZIP 檔沒有 Dockerfile 時，預設選**嚴格**：模型寫的 Dockerfile 若讓映像檔以 root 執行，Zeabur Builder 不會採用。建立前仍能切換。用 Dockerfile 建置並選擇嚴格時，以數字 UID 指定非 root 使用者，例如 `USER 1000`。
 
 </Step>
 <Step>
@@ -74,16 +74,16 @@ source: "57a598cda189"
 | 選項 | 操作 |
 | --- | --- |
 | **公開儲存庫** | 不加認證資訊。 |
-| **部署金鑰** | 按**建立部署金鑰**，複製**公開金鑰**，用旁邊的連結加入該儲存庫的部署金鑰，保留唯讀權限。 |
+| **部署金鑰** | 套用時 Zeabur 開源版才產生金鑰。套用後從表單複製**公開金鑰**，用旁邊的連結加入該儲存庫的部署金鑰，保留唯讀權限。儲存庫加上金鑰後，服務就會開始建置。 |
 | **存取權杖** | 填入能讀取儲存庫的**帳號**與**權杖**，透過 HTTPS 存取。GitHub 預填 `x-access-token`，GitLab 預填 `oauth2`。 |
 
-部署金鑰適用任何能用 SSH 連線的 Git 主機。Zeabur 內建 GitHub 和 GitLab 的主機金鑰，其他主機要先貼上主機金鑰：
+部署金鑰適用任何能用 SSH 連線的 Git 主機。Zeabur 開源版內建 GitHub 和 GitLab 的主機金鑰，其他主機要先貼上主機金鑰：
 
 1. 在你的電腦執行表單列出的指令，例如 `ssh-keyscan -t ed25519,ecdsa -p 2222 git.example.com`。SSH 連接埠是 22 時沒有 `-p`。
-2. 把輸出貼到**主機金鑰（known_hosts）**，按**建立部署金鑰**。Zeabur Builder 只接受 Ed25519 和 ECDSA 金鑰。
-3. 表單會列出每把主機金鑰的指紋，例如 `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`。和 Git 主機管理員公布的指紋對照，或請管理員在主機上執行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`。指紋一樣，再把公開金鑰加到儲存庫。
+2. 把輸出貼到**主機金鑰（known_hosts）**，按**檢查主機金鑰**。Zeabur Builder 只接受 Ed25519 和 ECDSA 金鑰。
+3. 表單會列出每把主機金鑰的指紋，例如 `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`。和 Git 主機管理員公布的指紋對照，或請管理員在主機上執行 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`。指紋一樣才繼續。
 
-儲存庫網址填 HTTPS 時，Zeabur 改用 `git@主機:路徑.git` 連線。SSH 不在 22 埠，或使用者不是 `git` 時，直接填 SSH 網址，例如 `ssh://git@git.example.com:2222/acme/site.git`。
+儲存庫網址填 HTTPS 時，Zeabur 開源版改用 `git@主機:路徑.git` 連線。SSH 不在 22 埠，或使用者不是 `git` 時，直接填 SSH 網址，例如 `ssh://git@git.example.com:2222/acme/site.git`。
 
 </Step>
 <Step>
@@ -92,7 +92,7 @@ source: "57a598cda189"
 
 按**檢查變更**，核對服務名稱、公開網域、機密變數與 Build。
 
-套用後，開啟服務的**建置**分頁，查看建置狀態與各次建置的**日誌**。第一次建置完成前，服務的映像檔標籤是 `pending`，還沒有可執行的版本。建置結束十分鐘後，建置用的副本和日誌會一起刪除。
+套用後，開啟服務的**建置**分頁，查看建置狀態與各次建置的**步驟**：每個步驟花了多久、是否使用快取、哪一步失敗；展開步驟可以看它的輸出，**原始日誌**則是完整記錄。第一次建置完成前，服務的映像檔標籤是 `pending`，還沒有可執行的版本。建置結束十分鐘後，建置用的副本和日誌會一起刪除，之後只剩步驟清單，不含輸出。
 
 </Step>
 </Steps>
@@ -119,9 +119,21 @@ Zeabur Builder 每分鐘檢查一次分支。有新的提交時，Builder 會建
 
 服務**建置**分頁的**新建置完成後自動部署**預設開啟，控制的是建置完成後要不要馬上上線。
 
-要馬上建置一次，在**建置**按**重新建置**，檢查變更後套用。Builder 會用分支最新的提交。想先確認建置結果再上線，就關閉**新建置完成後自動部署**，建置成功後按**部署最新版**，檢查並套用映像檔變更。
+要馬上建置一次，在**建置**按**重新建置**，檢查變更後套用。Zeabur Builder 會用分支最新的提交。想先確認建置結果再上線，就關閉**新建置完成後自動部署**，建置成功後按**部署最新版**，檢查並套用映像檔變更。
 
 要改建置資料夾、Dockerfile 或建置變數，到服務**設定**的**建置**修改，下一次建置開始生效。
+
+## 用 Agent 建置
+
+儲存庫沒有 Dockerfile、Railpack 也建置不了時，改用 **Agent**。第一次建置會請模型讀取儲存庫、寫出 Dockerfile，再用它建置。Zeabur Builder 會儲存這份 Dockerfile，之後的建置直接沿用，不再呼叫模型。儲存庫本身有 Dockerfile 時，建置會直接用它，也不呼叫模型。
+
+叢集管理員在 Zeabur Builder 設定好 Agent（用哪個模型、建置怎麼登入模型）後，**建置方式**才會出現 **Agent**。每個專案也需要這份登入資料，例如 Agent 設定中指定、存放模型金鑰的 Secret。缺少時建置會停下，**建置**分頁會說明缺了什麼。設定方式見 [Zeabur Builder 文件](https://oss.zeabur.com/docs/builder/)。
+
+**建置**分頁的 **Agent 規劃**顯示最新一次規劃：Dockerfile 是不是模型寫的、找到的語言和連接埠、應用程式讀取的變數，以及用掉的模型 token。Zeabur OSS 只顯示 token 數，不換算費用，費用請依模型供應商的價格計算。模型沒寫出 Dockerfile 時，這裡會說明原因和要改什麼，例如根目錄。
+
+想讓每次建置都請模型重寫 Dockerfile，例如應用程式的目錄結構改了，就開啟**每次建置都重新規劃**。開啟後每次建置都會用到 token；關閉則沿用已儲存的 Dockerfile。
+
+要讓現有服務改用 Agent，在服務**設定** → **建置**按**變更儲存庫**，在**建置方式**選 **Agent**。
 
 ## 用 kubectl 做同樣的事
 
@@ -228,11 +240,12 @@ metadata:
 spec:
   builderRef: railpack
   source:
+    type: git
     git:
       url: https://github.com/acme/web.git
       ref: main
-    credentialsRef:
-      name: web-git
+      credentialsRef:
+        name: web-git
   output:
     image: zot.zot.svc:5000/shop/web
   env:
@@ -246,10 +259,10 @@ spec:
       url: http://keel.keel.svc.cluster.local:9300/v1/webhooks/native
 ```
 
-- `web-git` 只在私有儲存庫用存取權杖時需要，Build 用 `spec.source.credentialsRef` 指向它，標籤 `builder.zeabur.com/git-credentials: "true"` 讓 Zeabur Builder 讀得到。公開儲存庫拿掉這個機密變數和 `credentialsRef`。
+- `web-git` 只在私有儲存庫用存取權杖時需要，Build 用 `spec.source.git.credentialsRef` 指向它，標籤 `builder.zeabur.com/git-credentials: "true"` 讓 Zeabur Builder 讀得到。公開儲存庫拿掉這個機密變數和 `credentialsRef`。
 - `web-build-env` 和 Build 的 `spec.env` 只在有建置變數時需要。
 - Deployment 先用不存在的 `:pending` tag，第一次建置完成後由 Keel 換掉。`keel.sh/policy: force` 就是**新建置完成後自動部署**。
-- 用 Dockerfile 建置時，`builderRef` 改成 `dockerfile`，需要時在 `spec.source.git` 加 `contextDir` 和 `dockerfile`。`ref` 留空時，表單寫 `HEAD`，追蹤預設分支。
+- 用 Dockerfile 建置時，`builderRef` 改成 `dockerfile`，需要時在 `spec.source` 加 `contextDir` 和 `dockerfile`。`ref` 留空時，表單寫 `HEAD`，追蹤預設分支。
 
 改用部署金鑰時，自己產生金鑰，把公開金鑰加到儲存庫，再把私密金鑰和 `known_hosts` 放進 `kubernetes.io/ssh-auth` 機密變數。Build 的 `url` 改成 SSH 網址，例如 `git@github.com:acme/web.git`：
 
@@ -270,17 +283,23 @@ kubectl -n shop label secret web-git app.kubernetes.io/name=web builder.zeabur.c
 | 開啟**新建置完成後自動部署** | `kubectl -n shop annotate deployment web keel.sh/policy=force` |
 | **部署最新版** | `kubectl -n shop set image deployment/web web="$(kubectl -n shop get build web -o jsonpath='{.status.latestImage}')"` |
 
-移除 Zeabur 之後，Zeabur Builder 和 Keel 仍會繼續建置和部署，這兩個元件不需要 Zeabur。
+移除 Zeabur 開源版之後，Zeabur Builder 和 Keel 仍會繼續建置和部署，這兩個元件不需要 Zeabur 開源版。
 
 ## 建置或部署停住時
 
 | 畫面上的情況 | 接著做 |
 | --- | --- |
-| **從 Git 部署**下方寫著**需要先安裝…** | 點這行字，照視窗列出的指令一次裝好。改用別的 registry 時，管理員在 Zeabur chart 設定 `builds.registry`，改用 Zeabur Builder 自己的 Helm chart 安裝，見 [Zeabur Builder 文件](https://oss.zeabur.com/docs/builder/)。 |
+| **從 Git 部署**下方寫著**需要先安裝…** | 點這行字，照視窗列出的指令一次裝好。改用別的 registry 時，管理員在 Zeabur 開源版 chart 設定 `builds.registry`，改用 Zeabur Builder 自己的 Helm chart 安裝，見 [Zeabur Builder 文件](https://oss.zeabur.com/docs/builder/)。 |
 | 儲存庫存取遭拒 | 使用部署金鑰時，在**建置**按**顯示部署金鑰**，確認已加到正確的儲存庫。使用權杖時，檢查讀取範圍與有效期限。修正後**重新建置**。 |
 | 找不到分支或建置器 | 依建置頁的原因檢查儲存庫分支，以及叢集內對應的 Railpack 或 Dockerfile 建置器。 |
 | 建置成功，服務仍使用舊映像檔 | 檢查**新建置完成後自動部署**和 Keel 狀態，或按**部署最新版**手動套用。 |
 | 容器啟動後沒有回應 | 查看服務**日誌**，確認程式監聽的連接埠與表單相同，再查看**網路**的連線檢查。 |
+
+## 應用程式監聽別的連接埠時
+
+容器啟動一分鐘後，服務的連接埠還是沒有回應時，**概覽**會說應用程式沒有監聽這個連接埠。請讓應用程式讀取 `PORT`，或把服務改成應用程式實際監聽的連接埠。只監聽 `127.0.0.1` 的應用程式，容器外連不到，請改成監聽 `0.0.0.0`。
+
+映像檔用 `EXPOSE` 宣告了連接埠，但服務用的是別的連接埠時，這則提示也會出現**改用連接埠 …**。按下後會一起改容器連接埠、健康檢查、`PORT`，以及私有位址轉送流量的連接埠，套用前會先讓你看過變更。Railpack 建置的映像檔不宣告連接埠，所以只會看到第一個提示。
 
 ## 刪除服務
 

@@ -1,25 +1,23 @@
 ---
 title: 發行檔與驗證
-description: 依作業系統選擇 Zeabur 發行檔，驗證 checksum、簽章與建置來源後再執行。
-source: "3896a0a6cfe9"
+description: 依作業系統選擇 Zeabur 開源版發行檔，驗證 checksum、簽章與建置來源後再執行。
 ---
 
-在 [GitHub Releases](https://github.com/zeabur-oss/zeabur/releases) 選好版本，下載對應的 archive、`SHA256SUMS` 和簽章。驗證時把簽署者限定為 zeabur-oss 共用的 release workflow，且是為本 repository 該版本 tag 執行的那一次，通過了才解壓縮、執行。
+在 [GitHub Releases](https://github.com/zeabur-oss/zeabur/releases) 選好版本，下載對應的 archive、`SHA256SUMS` 和簽章。驗證時把簽署者限定為 Zeabur 開源版的 release workflow，且是為本 repository 該版本 tag 執行的那一次，通過了才解壓縮、執行。
 
 ## 檔案與平台
 
 | 成品 | 位置或檔名 | 平台 |
 |---|---|---|
-| `zeaburctl` | `zeaburctl-v<version>-<os>-<arch>.tar.gz` | Linux `amd64`、`arm64`，macOS `arm64` |
+| `zeaburctl` | `zeaburctl-v<version>-<os>-<arch>.tar.gz`，Windows 版是 `.zip` | Linux `amd64`、`arm64`，macOS `arm64`，Windows `amd64` |
 | `zeabur` 伺服器 | `zeabur-v<version>-linux-<arch>.tar.gz` | Linux `amd64`、`arm64` |
-| `zeabur-installer` | `zeabur-installer-v<version>-linux-<arch>.tar.gz` | Linux `amd64`、`arm64` |
 | 多平台容器映像檔 | `ghcr.io/zeabur-oss/zeabur:<version>` | Linux `amd64`、`arm64` |
 | Zeabur Proxy 容器映像檔 | `ghcr.io/zeabur-oss/proxy:<version>` | Linux `amd64`、`arm64` |
 | Helm chart | `oci://ghcr.io/zeabur-oss/charts/zeabur`，也提供 `zeabur-<version>.tgz` | 安裝到 Kubernetes 叢集 |
 | 成品 digest | `digests.txt` | 每個映像檔的 image index、各平台映像檔與 chart |
 | 檔案 checksum 與簽章 | `SHA256SUMS`、`SHA256SUMS.sigstore.json` | 同一份 release 的 assets |
 
-每個 archive 裡有執行檔和 `LICENSE`。macOS 只有 Apple silicon（`arm64`）版本，沒有 Intel Mac 版本。`zeabur` 和 installer 只在 Linux 執行，macOS 上只需要 `zeaburctl`。Windows 請在 WSL 裡用 Linux 版的 `zeaburctl`。
+每個 archive 裡有執行檔和 `LICENSE`。macOS 只有 Apple silicon（`arm64`）版本，沒有 Intel Mac 版本。`zeabur` 只在 Linux 執行，macOS 和 Windows 上只需要 `zeaburctl`。v0.3.4 以前的版本沒有 Windows 版本，Windows 請在 WSL 裡用 Linux 版 `zeaburctl`。
 
 發行時，chart 的 `image.digest` 和 `proxy.image.digest` 會釘在這次發布的 image index 上，用 chart 預設值安裝就會拿到同一批映像檔。Image tag 和 chart version 沒有開頭的 `v`，GitHub release tag 和 archive 檔名有。
 
@@ -31,7 +29,7 @@ source: "3896a0a6cfe9"
 version=0.1.1
 platform=darwin-arm64
 binary=zeaburctl
-signer='^https://github\.com/zeabur-oss/\.github/\.github/workflows/release\.yml@'
+signer='^https://github\.com/zeabur-oss/(zeabur|\.github)/\.github/workflows/release\.yml@'
 
 gh release download "v$version" --repo zeabur-oss/zeabur \
   --dir "zeabur-$version" \
@@ -40,9 +38,9 @@ gh release download "v$version" --repo zeabur-oss/zeabur \
   --pattern "$binary-v$version-$platform.tar.gz"
 ```
 
-`platform` 可以換成 `linux-amd64` 或 `linux-arm64`。下載 installer 時，把 `binary` 改成 `zeabur-installer`，並選 Linux 平台。
+`platform` 可以換成 `linux-amd64` 或 `linux-arm64`。Windows 請在 Git Bash 裡執行這些步驟，設定 `platform=windows-amd64`，把 `.tar.gz` 改成 `.zip`，最後在檔案總管裡解壓縮。
 
-zeabur-oss 的每個版本都由 [zeabur-oss/.github](https://github.com/zeabur-oss/.github) 裡共用的 release workflow 建置與簽署，所以簽署者是那個 workflow（下面的 `signer`），憑證上另外記著這次執行是為了哪個 repository、哪個 tag。進入下載目錄，依序驗證 checksum 清單的簽署者、檔案內容和建置來源：
+每個版本都由本 repository 的 release workflow（`.github/workflows/release.yml`）建置與簽署，所以簽署者是那個 workflow（下面的 `signer`）。v0.2.0 以前的版本由 [zeabur-oss/.github](https://github.com/zeabur-oss/.github) 裡共用的 release workflow 簽署，`signer` 也接受這個 workflow。憑證上另外記著這次執行是為了哪個 repository、哪個 tag。進入下載目錄，依序驗證 checksum 清單的簽署者、檔案內容和建置來源：
 
 ```sh
 cd "zeabur-$version"
@@ -59,7 +57,7 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 gh attestation verify "$binary-v$version-$platform.tar.gz" \
   --repo zeabur-oss/zeabur \
-  --signer-workflow zeabur-oss/.github/.github/workflows/release.yml \
+  --cert-identity-regex "$signer" \
   --source-ref "refs/tags/v$version"
 ```
 
@@ -72,17 +70,33 @@ tar -xzf "$binary-v$version-$platform.tar.gz" "$binary"
 
 checksum 不符時，重新下載那個檔案。簽署者、issuer 或 attestation 不符時，不要執行檔案，先核對 release、檔名、workflow 身分、repository 和 tag，也不要為了通過而放寬驗證參數。
 
-用 macOS 瀏覽器下載的檔案會帶 quarantine 標記。驗證通過後，對解出的檔案執行：
+macOS 版本以 Developer ID 簽署，並經過 Apple 公證，所以用瀏覽器下載、帶有 quarantine 標記的檔案，macOS 也會讓它執行。要確認的話，執行：
 
 ```sh
-xattr -d com.apple.quarantine zeaburctl
+spctl --assess -vvv --type open --context context:primary-signature ./zeaburctl
 ```
 
-用 `gh release download` 下載就不會有這個標記。macOS 版本有 Sigstore 簽章，但沒有經過 Apple notarization。
+輸出必須是下面兩種之一，不是的話請不要開啟這個檔案。
+
+v0.2.0 起用 Zeabur 開源版的憑證簽署：
+
+```text
+./zeaburctl: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: ZEABUR PTE. LTD. (6T873K59LQ)
+```
+
+v0.2.0 之前用 Yi-Jyun Pan 的帳號簽署：
+
+```text
+./zeaburctl: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: Yi-Jyun Pan (SG37523V73)
+```
 
 ## 驗證映像檔與 chart
 
-發行說明只寫這版改了什麼，不列 digest。`digests.txt` 每行一筆，列出各平台映像檔、image index 和 chart 的完整 registry 參照，Zeabur Proxy 的那幾行以 `proxy` 開頭：
+發行說明只寫這版改了什麼，不列 digest。`digests.txt` 每行一筆，列出各平台映像檔、image index 和 chart 的完整 registry 參照，Zeabur Proxy 的那幾行以 `proxy` 開頭。`debug` 和 `tools` 兩行是 Zeabur 開源版為除錯容器和終端機使用的其他專案映像檔，Zeabur 開源版不為它們簽章，cosign 只驗證其餘的映像檔：
 
 ```text
 linux/amd64  ghcr.io/zeabur-oss/zeabur@sha256:...
@@ -91,6 +105,8 @@ index  ghcr.io/zeabur-oss/zeabur@sha256:...
 proxy linux/amd64  ghcr.io/zeabur-oss/proxy@sha256:...
 proxy linux/arm64  ghcr.io/zeabur-oss/proxy@sha256:...
 proxy index  ghcr.io/zeabur-oss/proxy@sha256:...
+debug index  docker.io/library/busybox:...@sha256:...
+tools index  docker.io/alpine/k8s:...@sha256:...
 chart  ghcr.io/zeabur-oss/charts/zeabur@sha256:...
 ```
 
@@ -119,10 +135,20 @@ cosign verify \
 
 角括號換成 `digests.txt` 裡的值。在既有叢集安裝 chart 的步驟見[在既有叢集安裝](../install/existing-cluster.mdx)。
 
+## 把映像檔複製到自己的 registry
+
+要把映像檔複製到私有 registry，或依名稱放行，就以 `digests.txt` 為清單。清單列出 Zeabur 開源版與 chart 會用到的映像檔，包含 `debug` 和 `tools`。印出各映像檔的 image index：
+
+```sh
+awk '$(NF-1) == "index" { print $NF }' digests.txt
+```
+
+用你慣用的工具逐一複製，並保留 digest，chart 和簽章才對得上。Zeabur Catalog 元件的映像檔不在這個檔案裡。
+
 ## 發行流程
 
-維護者推送 `v<version>` tag 後，release workflow（本 repository 的 `release.yml`，會呼叫 `zeabur-oss/.github` 裡共用的那一個）建置 Linux 和 macOS 版本、做 smoke test、發布映像檔和 chart，再以 Sigstore keyless 簽署映像檔、chart 和 checksum 清單，並為三者產生建置來源 attestation。
+維護者推送 `v<version>` tag 後，release workflow（本 repository 的 `release.yml`）建置 Linux、macOS 和 Windows 版本與 Zeabur Desktop、做 smoke test、發布映像檔和 chart，再以 Sigstore keyless 簽署映像檔、chart 和 checksum 清單，並為三者產生建置來源 attestation。
 
-Workflow 最後建立 GitHub release 草稿，維護者檢查後才公開。Releases 頁面上看得到的版本，才有可下載的檔案。
+Workflow 最後把檔案加到 GitHub release 草稿，維護者檢查後才公開。Releases 頁面上看得到的版本，才有可下載的檔案。
 
-下載和驗證都不會動到叢集，用完的下載目錄可以直接刪掉。要移除已安裝的 Zeabur，見[移除流程](../leave/uninstall.mdx)。
+下載和驗證都不會動到叢集，用完的下載目錄可以直接刪掉。要移除已安裝的 Zeabur 開源版，見[移除流程](../leave/uninstall.mdx)。

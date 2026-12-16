@@ -53,6 +53,17 @@ spec:
               memory: 128Mi
 status:
   availableReplicas: 2
+  conditions:
+    - lastTransitionTime: now-2d
+      message: Deployment has minimum availability.
+      reason: MinimumReplicasAvailable
+      status: "True"
+      type: Available
+    - lastTransitionTime: now-2d
+      message: ReplicaSet has successfully progressed.
+      reason: NewReplicaSetAvailable
+      status: "True"
+      type: Progressing
   observedGeneration: 3
   readyReplicas: 2
   replicas: 2
@@ -229,6 +240,17 @@ spec:
               memory: 128Mi
 status:
   availableReplicas: 1
+  conditions:
+    - lastTransitionTime: now-2d
+      message: Deployment has minimum availability.
+      reason: MinimumReplicasAvailable
+      status: "True"
+      type: Available
+    - lastTransitionTime: now-2d
+      message: ReplicaSet has successfully progressed.
+      reason: NewReplicaSetAvailable
+      status: "True"
+      type: Progressing
   observedGeneration: 3
   readyReplicas: 1
   replicas: 1
@@ -297,8 +319,10 @@ spec:
           requests:
             storage: 20Gi
 status:
+  currentReplicas: 1
   readyReplicas: 1
   replicas: 1
+  updatedReplicas: 1
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -345,8 +369,10 @@ spec:
           requests:
             storage: 2Gi
 status:
+  currentReplicas: 1
   readyReplicas: 1
   replicas: 1
+  updatedReplicas: 1
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -546,9 +572,15 @@ status:
   containerStatuses:
     - image: example
       imageID: ""
+      lastState:
+        terminated:
+          exitCode: 137
+          finishedAt: now-3h12m
+          reason: OOMKilled
+          startedAt: now-12h12m
       name: worker
       ready: true
-      restartCount: 0
+      restartCount: 2
       state:
         running: {}
   phase: Running
@@ -655,6 +687,12 @@ metadata:
     cnpg.io/instanceRole: primary
   name: orders-1
   namespace: shop
+  ownerReferences:
+    - apiVersion: postgresql.cnpg.io/v1
+      controller: true
+      kind: Cluster
+      name: orders
+      uid: 20000000-0000-0000-0000-000000000001
 spec:
   containers:
     - image: example
@@ -680,6 +718,12 @@ metadata:
     app.kubernetes.io/instance: sessions
   name: sessions-rs0-0
   namespace: shop
+  ownerReferences:
+    - apiVersion: psmdb.percona.com/v1
+      controller: true
+      kind: PerconaServerMongoDB
+      name: sessions
+      uid: 20000000-0000-0000-0000-000000000002
 spec:
   containers:
     - image: example
@@ -705,6 +749,12 @@ metadata:
     app.kubernetes.io/instance: sessions
   name: sessions-rs0-1
   namespace: shop
+  ownerReferences:
+    - apiVersion: psmdb.percona.com/v1
+      controller: true
+      kind: PerconaServerMongoDB
+      name: sessions
+      uid: 20000000-0000-0000-0000-000000000002
 spec:
   containers:
     - image: example
@@ -730,6 +780,12 @@ metadata:
     app.kubernetes.io/instance: sessions
   name: sessions-rs0-2
   namespace: shop
+  ownerReferences:
+    - apiVersion: psmdb.percona.com/v1
+      controller: true
+      kind: PerconaServerMongoDB
+      name: sessions
+      uid: 20000000-0000-0000-0000-000000000002
 spec:
   containers:
     - image: example
@@ -866,10 +922,30 @@ data:
   APP_URL: https://shop.example.com
   TZ: Asia/Taipei
 metadata:
-  labels:
-    zeabur.com/shared-variables: "true"
   name: shared-config
   namespace: shop
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: orders-1
+  namespace: shop
+  ownerReferences:
+    - apiVersion: postgresql.cnpg.io/v1
+      controller: true
+      kind: Cluster
+      name: orders
+      uid: 20000000-0000-0000-0000-000000000001
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+status:
+  capacity:
+    storage: 5Gi
+  phase: Bound
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -1056,8 +1132,6 @@ data:
 apiVersion: v1
 kind: Secret
 metadata:
-  labels:
-    zeabur.com/shared-variables: "true"
   name: shared-keys
   namespace: shop
 type: Opaque

@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { useNavigate } from "@tanstack/react-router"
+import { Link } from "@tanstack/react-router"
 import { useState } from "react"
 import CaretUpDownIcon from "~icons/ph/caret-up-down"
 import CheckIcon from "~icons/ph/check"
@@ -15,8 +15,7 @@ import {
 } from "@zeabur-oss/design-system/components/popover"
 import { useT } from "@/i18n"
 import { cn } from "@/lib/utils"
-import { projectTitle } from "@/model/project"
-import { countsHealth } from "@/model/service"
+import { projectTitle, readable } from "@/model/project"
 
 const triggerClass = "inline-flex shrink-0 items-center justify-center"
 
@@ -25,12 +24,11 @@ const optionClass =
 
 export function ProjectSwitcher({ current }: { current: string }) {
   const t = useT()
-  const navigate = useNavigate()
   const projects = useQuery(projectsQuery)
   const [open, setOpen] = useState(false)
   const [filter, setFilter] = useState("")
   // Projects first, then namespaces, by name; system namespaces only when one is open.
-  const items = (projects.data?.items ?? [])
+  const items = readable(projects.data?.items ?? [])
     .filter((p) => !p.system || p.name === current)
     .filter((p) =>
       [p.name, p.displayName ?? ""].some((n) => n.toLowerCase().includes(filter.toLowerCase())),
@@ -55,12 +53,10 @@ export function ProjectSwitcher({ current }: { current: string }) {
         <ul className="flex max-h-72 flex-col overflow-y-auto py-1">
           {items.map((p) => (
             <li key={p.name}>
-              <button
-                type="button"
-                onClick={() => {
-                  setOpen(false)
-                  void navigate({ to: "/projects/$project", params: { project: p.name } })
-                }}
+              <Link
+                to="/projects/$project"
+                params={{ project: p.name }}
+                onClick={() => setOpen(false)}
                 className={cn(optionClass, "h-8")}
               >
                 <ProjectGlyph icon={p.icon} className="size-3.5" />
@@ -69,7 +65,7 @@ export function ProjectSwitcher({ current }: { current: string }) {
                 </span>
                 {p.adopted ? (
                   p.health && p.health.services > 0 ? (
-                    <StatusDot health={countsHealth(p.health)} className="shrink-0" />
+                    <StatusDot health={p.health.worst} className="shrink-0" />
                   ) : null
                 ) : (
                   <span className="type-meta text-muted-foreground">
@@ -79,7 +75,7 @@ export function ProjectSwitcher({ current }: { current: string }) {
                 {p.name === current ? (
                   <CheckIcon className="ml-auto size-3.5" aria-hidden="true" />
                 ) : null}
-              </button>
+              </Link>
             </li>
           ))}
         </ul>

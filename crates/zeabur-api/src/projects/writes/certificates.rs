@@ -3,8 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use axum::Json;
-use axum::extract::Path;
 use rustls::client::verify_server_name;
 use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::PemObject as _;
@@ -12,9 +10,13 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::ParsedCertificate;
 use rustls::sign::CertifiedKey;
 use serde::Serialize;
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
 use serde_json::Value;
 use utoipa::ToSchema;
-use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem, ProblemAt};
+use zeabur_core::problem::{Kind, Problem, ProblemAt};
 use zeabur_graph::Snapshot;
 use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_kube::{Cluster, ClusterError, ClusterExt as _, ResourceRef};
@@ -24,7 +26,8 @@ use zeabur_plan::{
     IssuerRead, PlanRequest, RouteKind,
 };
 
-use crate::error::ApiError;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path};
 use crate::handlers::Person;
 
 const CLUSTER_ISSUER: &str = "cert-manager.io/cluster-issuer";
@@ -94,9 +97,20 @@ pub(super) async fn issuers(
             .await
         {
             Ok(Some(found)) => {
-                serde_json::to_value(found).map_or(IssuerRead::Unreadable, |v| IssuerRead::Found {
-                    wildcards: cert_manager::issues_wildcards(&v),
-                })
+                let issuer = cert_manager::issuer(&found);
+                // A spec that does not read cannot say whether it issues wildcards.
+                if issuer
+                    .errors
+                    .iter()
+                    .flat_map(zeabur_model::Status::causes)
+                    .any(|c| c.field == "spec")
+                {
+                    IssuerRead::Unreadable
+                } else {
+                    IssuerRead::Found {
+                        wildcards: issuer.wildcards,
+                    }
+                }
             }
             Ok(None) => IssuerRead::Missing,
             Err(_) => IssuerRead::Unreadable,
@@ -109,6 +123,10 @@ pub(super) async fn issuers(
 /// The cert-manager Certificate each own certificate replaces: the one named after the
 /// Secret the hostname's tls entry names now. Absent or unreadable ones are left out; the plan
 /// then deletes nothing.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
 pub(super) async fn issued(
     cluster: &dyn Cluster,
     project: &str,
@@ -169,7 +187,12 @@ pub(super) fn checked(
     request: &PlanRequest,
     now: &str,
 ) -> Result<BTreeMap<String, CheckedCertificate>, ApiError> {
-    let now: Timestamp = now.parse().unwrap_or(Timestamp::UNIX_EPOCH);
+    let now: Timestamp = now.parse().map_err(|_time| {
+        ApiError::from(Problem::new(
+            Kind::Internal,
+            "The plan's time is not an RFC 3339 time, so Zeabur could not check its certificates.",
+        ))
+    })?;
     let mut out = BTreeMap::new();
     for (at, hostname, certificate) in choices(request) {
         let Some(CertificateSource::Own { certificate, key }) = certificate else {
@@ -263,7 +286,7 @@ pub(crate) fn check(
             )
         })?;
     Ok(CheckedCertificate {
-        not_after: not_after.to_string(),
+        not_after,
         certificate: pem_text(certificate),
         key: pem_text(key),
     })
@@ -349,21 +372,21 @@ fn time(tag: u8, value: &[u8]) -> Option<Timestamp> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CertificateDates {
     /// The Secret.
-    pub(crate) secret: String,
-    /// From when the certificate is valid, RFC 3339.
-    pub(crate) not_before: String,
-    /// When it expires, RFC 3339.
-    pub(crate) not_after: String,
+    pub(crate) secret_name: String,
+    /// From when the certificate is valid.
+    pub(crate) not_before: Timestamp,
+    /// When it expires.
+    pub(crate) not_after: Timestamp,
 }
 
 /// The dates of the certificate a domain's tls entry names, read as the person.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/certificates/{secret}", tag = "projects",
     operation_id = "getCertificateDates",
-    params(("project" = String, Path), ("secret" = String, Path, description = "A kubernetes.io/tls Secret")),
+    params(("project" = crate::rules::ProjectName, Path), ("secret" = String, Path, description = "A kubernetes.io/tls Secret")),
     responses((status = 200, body = CertificateDates),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 422, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<422>))]
 pub(crate) async fn get(
     Person(cluster): Person,
     Path((project, secret)): Path<(String, String)>,
@@ -383,9 +406,9 @@ pub(crate) async fn get(
         )));
     };
     Ok(Json(CertificateDates {
-        secret,
-        not_before: not_before.to_string(),
-        not_after: not_after.to_string(),
+        secret_name: secret,
+        not_before,
+        not_after,
     }))
 }
 
@@ -408,7 +431,7 @@ mod tests {
     #[test]
     fn accepts_a_matching_pair_and_reads_its_expiry() {
         let checked = check(CERT, KEY, "shop.example.test", at("2026-06-01T00:00:00Z")).unwrap();
-        assert_eq!(checked.not_after, "2126-01-01T00:00:00Z");
+        assert_eq!(checked.not_after.to_string(), "2126-01-01T00:00:00Z");
         assert!(checked.key.starts_with("-----BEGIN PRIVATE KEY-----"));
     }
 

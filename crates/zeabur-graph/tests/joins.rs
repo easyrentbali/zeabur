@@ -2,6 +2,12 @@
 //! name, Ingress backend to Service) give what scanning every pair gives, checked on generated
 //! namespaces whose names and labels collide often.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "tests build JSON fixtures"
+)]
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +15,7 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::{Value, json};
     use zeabur_graph::{Snapshot, Workload, ingress_backends, relations, workloads};
-    use zeabur_model::{ObjectRef, Origin, Relation, RelationKind};
+    use zeabur_model::{LocalObjectRef, ObjectReference, Relation, RelationKind};
 
     const NAMES: [&str; 5] = ["db", "db-replica", "web", "api", "x"];
 
@@ -139,9 +145,9 @@ mod tests {
                     selected.push((name, workload.reference()));
                     out.insert(Relation {
                         workload: workload.reference(),
-                        object: ObjectRef::new("Service", name),
+                        object: LocalObjectRef::new("", "Service", name),
                         kind: RelationKind::Selector,
-                        origin: Origin::field("Service", name, "spec.selector".to_owned()),
+                        origin: ObjectReference::field("Service", name, "spec.selector".to_owned()),
                     });
                 }
             }
@@ -164,9 +170,9 @@ mod tests {
                     {
                         out.insert(Relation {
                             workload: workload.reference(),
-                            object: ObjectRef::new("PersistentVolumeClaim", claim),
+                            object: LocalObjectRef::new("", "PersistentVolumeClaim", claim),
                             kind: RelationKind::ClaimTemplate,
-                            origin: Origin::field(
+                            origin: ObjectReference::field(
                                 "StatefulSet",
                                 workload.name(),
                                 format!("spec.volumeClaimTemplates[name={template}]"),
@@ -182,9 +188,9 @@ mod tests {
                 for (_, workload) in selected.iter().filter(|(s, _)| *s == service) {
                     out.insert(Relation {
                         workload: workload.clone(),
-                        object: ObjectRef::new("Ingress", name),
+                        object: LocalObjectRef::new("networking.k8s.io", "Ingress", name),
                         kind: RelationKind::Route,
-                        origin: Origin::field("Ingress", name, path.clone()),
+                        origin: ObjectReference::field("Ingress", name, path.clone()),
                     });
                 }
             }

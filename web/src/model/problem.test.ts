@@ -60,6 +60,24 @@ describe("problem text", () => {
     }
   })
 
+  test("a cluster error names the cluster and shows the cluster's message", () => {
+    const detail =
+      "The cluster could not complete the request about Backup db-now: Internal error occurred: failed calling webhook"
+    const clusterError: Problem = {
+      type: "/problems/cluster-error",
+      title: "The cluster could not complete the request",
+      status: 500,
+      detail,
+      fix: en["problem.fix.cluster-error"],
+      kind: "cluster-error",
+      summary: { key: "problem.summary.cluster-error" },
+    }
+    const text = problemText(translator(zhTW), "zh-TW", clusterError)
+    expect(text.headline).toBe(zhTW["sentence.problem.summary.cluster-error"]({}))
+    expect(text.fix).toBe(zhTW["problem.fix.cluster-error"])
+    expect(text.why).toBe(detail)
+  })
+
   test("without a keyed fix, the kind's fix comes from the catalogue", () => {
     const text = problemText(translator(zhTW), "zh-TW", refused())
     expect(text.headline).toBe("你不能列出 nodes。")
@@ -97,6 +115,32 @@ describe("problem text", () => {
     // A refusal without `denied` has nothing else that says what was refused.
     const bare = problemText(translator(zhTW), "zh-TW", refused({ denied: undefined }))
     expect(bare.why).toBe("You do not have permission to read the cluster's nodes.")
+  })
+
+  test("Zeabur's own refusal does not say the cluster refused it", () => {
+    const detail =
+      "An HTTPRoute cannot take basic auth: Gateway API has no basic auth filter. Add basic auth to a domain on an Ingress."
+    const problem: Problem = {
+      ...refused({ denied: undefined }),
+      type: "/problems/refused",
+      kind: "refused",
+      status: 422,
+      code: "feature_unsupported",
+      detail,
+      fix: en["problem.fix.refused"],
+      summary: { key: "problem.summary.refused" },
+    }
+    for (const [locale, catalogue] of [
+      ["en", en],
+      ["zh-TW", zhTW],
+      ["zh-CN", zhCN],
+    ] as const) {
+      const text = problemText(translator(catalogue), locale, problem)
+      expect(text.why).toBe(detail)
+      expect(`${text.headline} ${text.fix}`).not.toMatch(
+        /cluster (refused|rejected)|叢集拒絕|集群拒绝/,
+      )
+    }
   })
 
   test("a policy's own words are quoted, not translated", () => {
@@ -142,7 +186,7 @@ describe("problem text", () => {
       kind: "new",
       title: "No answer",
       summary: { key: "problem.summary.new" },
-    } as unknown as Problem
+    }
     expect(problemText(translator(zhTW), "zh-TW", newer).headline).toBe("No answer")
     const text = problemText(translator(zhTW), "zh-TW", newer)
     expect(text.why).toBe("Failed to fetch")

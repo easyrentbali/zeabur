@@ -1,61 +1,88 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "tests build JSON fixtures; the non-test build checks production code"
+    )
+)]
 
 pub mod access;
+pub mod api_token;
 pub mod builds;
+mod built_service;
 mod certificates;
 mod change;
 pub mod checks;
 pub mod compose;
 mod create;
 mod delete;
+mod draft;
 pub mod edit;
 mod error_pages;
 pub mod fields;
+mod image_service;
 mod ip_limits;
 pub mod json;
+pub mod made;
 pub mod node_shell;
+mod objects;
 mod owned;
 mod plan;
 mod pod_security;
+mod port;
 mod project;
 mod project_deletion;
 mod public_port;
 pub mod releases;
 mod reload;
 mod route;
+mod route_backend;
 pub mod rules;
+mod s3_keys;
 mod settings;
 mod shared;
 mod tasks;
 pub mod terminal;
-pub mod token;
-mod upload_service;
 
+pub use built_service::{
+    BRANCH_PATTERN, BuildInput, BuildSource, BuiltServiceChange, GitAccess, KEEL_WEBHOOK,
+    Repository, SSH_PRIVATE_KEY, SetBuildChange, deploy_key_host, parse_repository, variables_name,
+};
 pub use certificates::{CheckedCertificate, IssuerRead, own_secret_name};
 pub use change::{
-    AddDomainChange, BasicAuthUser, BuildOptionsChange, CertificateChange, CertificateSource,
-    Change, ConnectionRef, CopyS3KeysChange, DataEdit, DataKind, EgressLimitChange,
-    EnvImportChange, ErrorPageHtml, FieldOwners, GatewayParent, HttpOnlyReason, IpAllowChange,
-    KeptReason, LabelVolumeChange, NameValue, ObjectName, Plan, PlanRequest, PlannedObject,
-    ProbeKind, PublicPortChange, RouteKind, RouteRef, ServiceSize, Target, TemplateChange,
-    UploadMethod, UploadServiceChange, Warning, Write,
+    AddDomainChange, BasicAuthUser, BuildMethod, BuildOptionsChange, CertificateChange,
+    CertificateSource, Change, ChangeReads, ConnectionRef, CopyS3KeysChange, DataEdit, DataKind,
+    EgressLimitChange, EnvImportChange, ErrorPageHtml, FILLED_AT_APPLY, FieldConflict,
+    FieldManager, FieldOwners, Fill, GatewayParent, HttpOnlyReason, IpAllowChange, KeptReason,
+    LabelVolumeChange, NameValue, ObjectName, Plan, PlanClass, PlanRequest, PlannedObject,
+    ProbeKind, PublicPortChange, Random, RandomEncoding, RouteKind, RouteRef, S3Keys, TakeOver,
+    Target, TemplateChange, TemplateUpgrade, Update, Warning, Write,
 };
 pub use checks::{AccessMode, ProbeHandler, ProbeRequest, ResourceRef, VolumeRequest};
-pub use create::{ServedKind, created_object, resolve};
+pub use create::{ServedKind, create_order, created_object, resolve};
 pub use delete::{MONGODB_CLAIMS_FINALIZER, data_claims};
+pub use draft::{Draft, DraftNote};
+pub use image_service::{
+    HostPort, IMAGE_PATTERN, ImageServiceChange, RegistryLogin, ServiceVariable, ServiceVolume,
+    WaitFor, image_service_objects,
+};
 pub use ip_limits::egress_limit_name;
-pub use owned::{Owned, SERVICE_LABEL, owned, workload_of};
+pub use owned::{Owned, owned, workload_of};
 pub use plan::{
-    CREATABLE, ErrorKind, Fetched, Input, NodeCapacity, PlanError, RESTARTED_AT, StorageClassInfo,
-    Words, creatable, plan, plan_with, versions,
+    ClusterFacts, ErrorKind, Fetched, Input, NodeCapacity, PlanError, PlanSettings, RESTARTED_AT,
+    Reads, StorageClassInfo, Words, class_of, plan, plan_with,
 };
 pub use project::{DEFAULT_ACCOUNT, project_namespace};
 pub use project_deletion::{
-    DatabaseDeletion, DatabaseObject, DeletionInput, ProjectDeletion, VolumeDeletion,
+    BackupDeletion, BackupFate, BackupKind, BackupStore, DatabaseDeletion, DeletionInput, HeldBy,
+    ProjectBackup, ProjectDeletion, ProjectObject, VolumeDeletion,
 };
 pub use public_port::public_service_name;
 pub use releases::{Release, ReleasePods};
-pub use rules::{EnvEdit, EnvValueFrom, FieldChange};
+pub use rules::{EnvEdit, EnvValueFrom, FieldChange, SERVICE_LABEL};
+pub use tasks::{KEPT_RUNS_MAX, TASK_NAME_MAX};
 pub use zeabur_model::TaskConcurrency;
 pub use zeabur_model::adapters::gateway::{Attachable, Listener, attachable};
 pub use zeabur_model::kernel::names::Conventions;

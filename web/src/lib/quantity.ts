@@ -1,7 +1,6 @@
 // Resource quantities written for people in their locale: CPU in cores or millicores, memory and
-// storage in MiB or GiB, shares as whole percents. The API sends every quantity the interface
-// counts with as a number (millicores, bytes) next to the string as written, so nothing here
-// parses one.
+// storage in MiB or GiB, shares as whole percents. The API sends Kubernetes quantity strings
+// ("100m", "5Gi"); `plainAmount` and `exact` read them with `parseAmount`.
 import { useI18n, useT, type Translate } from "@/i18n"
 import { exactBytes, parseAmount, type Dimension } from "@/lib/amount"
 

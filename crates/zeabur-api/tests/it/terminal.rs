@@ -20,9 +20,10 @@ mod tests {
     use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, Pod};
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{Identity, NamespaceObjects, WriteBody};
+    use zeabur_telemetry::Feature;
 
-    use crate::common::send;
-    use crate::support::TestApi;
+    use crate::common::{apply_body, send};
+    use crate::support::{TestApi, recorder, taken};
 
     const TOKEN: &str = "eyJhbGciOi.secret-token-of-alice.sig";
     const WAIT: Duration = Duration::from_secs(5);
@@ -57,6 +58,7 @@ mod tests {
             identity: Identity {
                 username: "alice@example.com".to_owned(),
                 groups: vec!["developers".to_owned()],
+                ..Identity::default()
             },
             namespaces: vec![namespace("shop")],
             objects: BTreeMap::from([(
@@ -78,6 +80,7 @@ mod tests {
             identity: Identity {
                 username: "system:serviceaccount:zeabur:zeabur".to_owned(),
                 groups: Vec::new(),
+                ..Identity::default()
             },
             namespaces: vec![namespace(TERMINALS)],
             objects: BTreeMap::from([(
@@ -120,12 +123,12 @@ mod tests {
         .await
     }
 
-    async fn apply(app: &Router, planned: &Value) -> (StatusCode, Value) {
+    async fn apply(app: &Router, change: Value, planned: &Value) -> (StatusCode, Value) {
         send(
             app,
             "POST",
             "/api/v1/projects/shop/apply",
-            Some(&json!({"token": planned["token"]})),
+            Some(&apply_body(&json!([change]), planned)),
         )
         .await
     }
@@ -183,12 +186,12 @@ mod tests {
         assert_eq!(write["type"], "ephemeralContainers");
         assert_eq!(write["operations"][0]["path"], "/metadata/uid");
         let warning = &planned["warnings"][0];
-        assert_eq!(warning["code"], "debugContainerStays");
+        assert_eq!(warning["type"], "debugContainerStays");
         assert_eq!(warning["target"], "api");
         let name = warning["container"].as_str().unwrap().to_owned();
         assert!(name.starts_with("zeabur-debug-"));
 
-        let (status, applied) = apply(&app, &planned).await;
+        let (status, applied) = apply(&app, debug(), &planned).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         let stored = stored_pod(&cluster, "shop", "api-1").unwrap();
         let added = &stored["spec"]["ephemeralContainers"][0];
@@ -249,7 +252,7 @@ mod tests {
         let (status, planned) = plan(&app, debug()).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
         assert_eq!(planned["objects"], json!([]));
-        assert_eq!(planned["warnings"][0]["code"], "debugContainerReused");
+        assert_eq!(planned["warnings"][0]["type"], "debugContainerReused");
         assert_eq!(planned["warnings"][0]["container"], "zeabur-debug-abcdef");
 
         let address = serve(app).await;
@@ -288,11 +291,11 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|w| w["code"] == "rightsMissing")
+            .find(|w| w["type"] == "rightsMissing")
             .unwrap();
         assert_eq!(missing["rights"][0]["verb"], "patch");
         assert_eq!(missing["rights"][0]["resource"], "pods/ephemeralcontainers");
-        let (status, refused) = apply(&app, &planned).await;
+        let (status, refused) = apply(&app, debug(), &planned).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
         assert_eq!(
             refused["denied"],
@@ -307,7 +310,7 @@ mod tests {
         cluster.update(|state| state.without_ephemeral_containers = true);
         let app = local(&cluster);
         let (_, planned) = plan(&app, debug()).await;
-        let (status, refused) = apply(&app, &planned).await;
+        let (status, refused) = apply(&app, debug(), &planned).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert_eq!(
             refused["fixKey"]["key"],
@@ -350,15 +353,28 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{planned}");
         assert!(!planned.to_string().contains("secret-token"));
         let tools = &planned["warnings"][0];
-        assert_eq!(tools["code"], "toolsPod");
+        assert_eq!(tools["type"], "toolsPod");
         assert_eq!(tools["namespace"], TERMINALS);
         assert_eq!(tools["person"], "alice@example.com");
         assert_eq!(tools["deadlineSeconds"], 1800);
         assert!(tools["credentialExpiresAt"].is_string());
-        let name = tools["pod"].as_str().unwrap().to_owned();
+        let metadata = &planned["objects"][0]["write"]["body"]["metadata"];
+        assert!(
+            metadata["name"].is_null(),
+            "kube-apiserver names the pod: {metadata}"
+        );
+        let prefix = metadata["generateName"].as_str().unwrap().to_owned();
 
-        let (status, applied) = apply(&app, &planned).await;
+        let (status, applied) = apply(&app, json!({"op": "clusterTools"}), &planned).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
+        let name = applied["applied"][0]["target"]["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            name.len() > prefix.len() && name.starts_with(&prefix),
+            "{name}"
+        );
         let created = stored_pod(&zeabur, TERMINALS, &name).unwrap();
         assert_eq!(
             created["metadata"]["annotations"]["zeabur.com/tools-project"],
@@ -369,7 +385,7 @@ mod tests {
 
         let (_, again) = plan(&app, json!({"op": "clusterTools"})).await;
         assert_eq!(again["objects"], json!([]));
-        assert_eq!(again["warnings"][0]["code"], "toolsPodReused");
+        assert_eq!(again["warnings"][0]["type"], "toolsPodReused");
 
         let (_, listed) = send(&app, "GET", "/api/v1/projects/shop/tools", None).await;
         assert_eq!(listed["available"], true);
@@ -558,13 +574,67 @@ mod tests {
         let app = signed(&cluster, &zeabur);
         let (status, planned) = plan(&app, json!({"op": "deleteProject"})).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
-        let (status, applied) = apply(&app, &planned).await;
+        let (status, applied) = apply(&app, json!({"op": "deleteProject"}), &planned).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
 
         assert!(stored_pod(&zeabur, TERMINALS, "zeabur-tools-mine").is_none());
         for other in ["zeabur-tools-blog", "zeabur-tools-bobs"] {
             assert!(stored_pod(&zeabur, TERMINALS, other).is_some(), "{other}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_tools_terminal_is_reported_when_it_is_ready_and_a_refused_one_is_not() {
+        let cluster = cluster();
+        let zeabur = zeabur();
+        zeabur.update(|state| {
+            let pods = &mut state.objects.get_mut(TERMINALS).unwrap().pods;
+            pods.push(tools_pod(
+                "zeabur-tools-bobs",
+                "bob@example.com",
+                "shop",
+                "Running",
+            ));
+            pods.push(tools_pod(
+                "zeabur-tools-mine",
+                "alice@example.com",
+                "shop",
+                "Running",
+            ));
+        });
+        for name in ["zeabur-tools-bobs", "zeabur-tools-mine"] {
+            set_pod_status(
+                &zeabur,
+                TERMINALS,
+                name,
+                json!({"phase": "Running", "containerStatuses": [{"name": "tools",
+                    "image": "k8s", "imageID": "", "ready": true, "restartCount": 0,
+                    "state": {"running": {}}}]}),
+            );
+        }
+        let (used, seen) = recorder();
+        let app = TestApi::new(&cluster)
+            .signed_in(TOKEN)
+            .with_settings(settings())
+            .with_terminals(&zeabur)
+            .with_used(used)
+            .router();
+        let address = serve(app).await;
+        let mut socket = connect(
+            address,
+            "/api/v1/projects/shop/tools/zeabur-tools-bobs/terminal",
+        )
+        .await;
+        assert_eq!(frame(&mut socket).await["type"], "error");
+        assert_eq!(taken(&seen), []);
+
+        let mut socket = connect(
+            address,
+            "/api/v1/projects/shop/tools/zeabur-tools-mine/terminal",
+        )
+        .await;
+        assert_eq!(frame(&mut socket).await["type"], "ready");
+        assert_eq!(taken(&seen), [Feature::TerminalOpened]);
     }
 
     type Socket = tokio_tungstenite::WebSocketStream<

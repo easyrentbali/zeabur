@@ -1,6 +1,8 @@
 ---
 name: zeabur-ui
 description: Change Zeabur's web interface (web/: React, TanStack, shadcn/ui on Base UI, Phosphor) and its embedding (crates/zeabur-ui) while keeping the strict CSP, size budgets and the design system's tokens (@zeabur-oss/design-system). Use for any change under web/ or crates/zeabur-ui.
+metadata:
+  internal: true
 ---
 
 # Web interface
@@ -13,14 +15,8 @@ description: Change Zeabur's web interface (web/: React, TanStack, shadcn/ui on 
   `web/src/styles/app.css` imports it and adds only this interface's layout tokens. Dark mode
   follows the operating system (`src/theme.ts` sets shadcn's `.dark` class; pass its `useTheme()`
   to the design system's `Toaster`). Embedding and serving: `crates/zeabur-ui`.
-- **Build and check** (inside `nix develop`):
-  ```sh
-  (cd web && bun ci && bun run fmt:check && bun run lint && bun run test)
-  (cd web && bun run fallow dead-code --baseline fallow-baseline.json && bun run fallow audit --base main)
-  ./scripts/check-ui-styles.sh && ./scripts/build-ui.sh && ./scripts/ui-budget.sh
-  ZEABUR_UI_DIST="$PWD/web/dist" cargo nextest run -p zeabur-ui
-  nix develop .#zh -c ./scripts/check-zh-tw.sh   # zh-TW wording, after changing a zh-TW string
-  ```
+- **Build and check.** `FALLOW_AUDIT_BASE=main nix develop -c scripts/ci/ui.sh` runs what CI runs
+  for both interfaces; `scripts/ci/lint.sh static` checks their format (`bun run fmt` fixes it).
   The build output (`web/dist`) is never committed. Develop with `bun run dev` in `web/` and
   `cargo run -p zeabur-api --example demo` (an in-memory cluster; Vite forwards `/api`).
 - **CSP rules.** No inline `<script>`, `<style>`, `style=""` in HTML or `on*=` handlers
@@ -43,13 +39,15 @@ description: Change Zeabur's web interface (web/: React, TanStack, shadcn/ui on 
   page with a `SectionNav`, and edits in Networking, Variables and Settings collect in one
   `DraftBar`. The Kubernetes view of a tab is a second segment inside it (`?mode=`: Logs'
   Terminal, Deployments' Events, Settings' YAML). The header's ⋯ menu holds actions only (Copy
-  diagnosis, Delete), never a view; a tab is never also a header button. Overview leads with one sentence each: health, then each domain
-  reachable, not reachable with its fix, waiting on the cause above, or not verified (never red
-  for a hop Zeabur could not check); each cause is said once, with what it also takes down inside
-  it (`model/overview.ts`). Projects are a compact table by default, cards on request
+  diagnosis, Delete), never a view; a tab is never also a header button. Overview leads with one status card: one state that includes the domains (a
+  running service with a domain not set up or not reached is a problem naming it), then each
+  address once as a line with its state, worst first (reachable, not reachable with its fix,
+  waiting on the cause below, or not verified; never red for a hop Zeabur could not check), the
+  DNS records only in Networking; each cause is said once (`model/overview.ts`,
+  `model/verdict.ts`). Projects are a compact table by default, cards on request
   (`components/project-card.tsx`); settings are `SectionLabel` over
   `Card variant="list"` of `CardRow`s. No underline tabs. Tokens, layout, shell and banned styles are in
-  `web/DESIGN.md`; `scripts/check-ui-styles.sh` enforces the bans (including focus rings).
+  `web/DESIGN.md`; the `ui/*` oxlint rules (`web/lint/ui-style.js`) enforce the bans (including glow rings).
 - **Who it is for.** Most people self-hosting run one small server with a few services and do not
   know Kubernetes: they need to know whether things are fine, why not, and what to do. A minority
   runs dozens of services and wants raw detail. Serve both with one screen: conclusions by default,

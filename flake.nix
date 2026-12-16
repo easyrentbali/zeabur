@@ -3,34 +3,31 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    # Rust toolchains. The locked revision sets the nightly (overlays.default).
+    # Rust toolchains. rust-toolchain.toml sets the nightly; the locked revision must have its manifest.
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # The zh-TW wording check (scripts/check-zh-tw.sh, `nix develop .#zh`). Upstream has no
-    # release tags, so it is pinned to a commit; bump it here, to a commit at least seven days old
-    # (the same delay as crates and web packages), then `nix flake lock`.
-    zhtw-mcp = {
-      url = "github:sysprog21/zhtw-mcp/5b385b3d66b1554f6f9ae036017ef06dd8ec0da6";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-    # Zeabur Catalog. flake.lock pins its commit: zeabur-catalog embeds the bundle that the
-    # catalog's `release` output builds there, and a release build checks that bundle against the
-    # signed release at that commit (scripts/release.ts).
+    # Zeabur Catalog's source at a release tag, the same tag as zeabur-catalog-format in
+    # Cargo.toml, for the tests that read its conformance cases and the chart corpus. Zeabur reads
+    # the catalog only from its API.
     catalog = {
-      url = "github:zeabur-oss/catalog";
+      url = "github:zeabur-oss/catalog/v0.7.11";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.oss.follows = "oss";
     };
-    # The base shell of every zeabur-oss repository: Bun, the release tools and the shared linters.
-    oss = {
-      url = "github:zeabur-oss/.github";
-      inputs.nixpkgs.follows = "nixpkgs";
+    # The same release's API (the fixture the tests read) and bundle (its crosscheck.json).
+    catalog-api = {
+      url = "https://github.com/zeabur-oss/catalog/releases/download/v0.7.11/api-v3.tar.gz";
+      flake = false;
     };
-    # mdx2vast, which Vale needs for .mdx files (.vale.ini, the zeabur-writing skill's style).
-    oss-skills = {
-      url = "github:zeabur-oss/skills";
+    catalog-bundle = {
+      url = "https://github.com/zeabur-oss/catalog/releases/download/v0.7.11/bundle.tar.gz";
+      flake = false;
+    };
+    # The base shell of every zeabur-oss repository (Bun, the release tools and the shared linters).
+    oss = {
+      url = "github:zeabur-oss/.github/d0a0da9d56dee86beba7b02f933b47f80def9555";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -61,21 +58,24 @@
         );
     in
     {
-      overlays.default = final: _: {
-        # The newest nightly in the locked rust-overlay that has all these components and targets.
-        rustToolchain = final.rust-bin.selectLatestNightlyWith (
-          toolchain:
-          toolchain.minimal.override {
-            extensions = [
-              "rustfmt"
-              "clippy"
-              "rust-src"
-              "rust-analyzer"
-            ];
-            targets = [
-              "x86_64-unknown-linux-musl"
-              "aarch64-unknown-linux-musl"
-            ];
+      overlays.default = final: prev: {
+        # The nightly, components and targets of rust-toolchain.toml, the same file rustup reads.
+        rustToolchain = final.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+        # Nixpkgs has 2.12.4, whose RPM bundle refuses a pre-release version such as 0.3.0-beta.0
+        # (tauri-apps/tauri#16336, fixed in 2.12.5). Drop this once nixpkgs-unstable has 2.12.5.
+        cargo-tauri = prev.cargo-tauri.overrideAttrs (
+          finalAttrs: _: {
+            version = "2.12.6";
+            src = final.fetchFromGitHub {
+              owner = "tauri-apps";
+              repo = "tauri";
+              tag = "tauri-cli-v${finalAttrs.version}";
+              hash = "sha256-GPmPwKloggoRL38BS1GVgkzsSG95zgmGPcJFnstR63s=";
+            };
+            cargoDeps = final.rustPlatform.fetchCargoVendor {
+              inherit (finalAttrs) pname version src;
+              hash = "sha256-gJyKD3SZUwv/sk3VFr9wkjzcaSkm0xV3mwzIBhrS8hY=";
+            };
           }
         );
       };
@@ -93,15 +93,11 @@
               cargo-nextest
               cargo-auditable
               cargo-cyclonedx
-              # Mutation testing, weekly in CI (.github/workflows/mutants.yml); a report, not a gate
-              cargo-mutants
+              # Pattern rules (scripts/ci/patterns.sh)
+              ripgrep
               # Zeabur Proxy's parser fuzz target (crates/zeabur-proxy/fuzz)
               cargo-fuzz
-              # Docs and interface strings (.vale.ini)
-              vale
-              inputs.oss-skills.packages.${system}.mdx2vast
-
-              # Web interface (web/: dependencies come from bun.lock)
+              # Web interfaces (the Bun workspace: dependencies come from the root bun.lock)
               brotli
               # Documentation screenshots (scripts/docs-shots.sh)
               libavif
@@ -110,11 +106,18 @@
               k3d
               kubectl
 
-              # The Helm chart (deploy/chart/zeabur, scripts/check-chart.sh) and the in-cluster
-              # development cluster (scripts/dev-cluster.sh: a CA and certificates for its host names)
-              yq-go
+              # The in-cluster development cluster (scripts/dev-cluster.sh: a CA and certificates for
+              # its host names)
               openssl
+
+              # Zeabur's alert rules (crates/zeabur-catalog/src/zeabur.rs): vmalert-tool
+              victoriametrics
             ];
+
+            # Format check before each commit (scripts/hooks/pre-commit).
+            shellHook = ''
+              git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath scripts/hooks
+            '';
 
             env = {
               # Required by rust-analyzer
@@ -122,11 +125,11 @@
               # Mozilla's CA bundle (MPL-2.0), copied into the image for outgoing TLS (Zeabur Identity's
               # discovery and token endpoints); pinned with nixpkgs.
               ZEABUR_CA_BUNDLE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-              # Zeabur Catalog at the commit in flake.lock: its source (scripts/render-chart-corpus.sh)
-              # and its release files, bundle.tar.gz, index.json and checksums.txt (zeabur-catalog).
+              # Zeabur Catalog's source at the release in flake.lock (scripts/render-chart-corpus.sh,
+              # the conformance tests), its API (the catalog the tests read) and its bundle.
               ZEABUR_CATALOG = "${inputs.catalog}";
-              ZEABUR_CATALOG_COMMIT = inputs.catalog.rev or "dirty";
-              ZEABUR_CATALOG_RELEASE = "${inputs.catalog.packages.${system}.release}";
+              ZEABUR_CATALOG_API = "${inputs.catalog-api}";
+              ZEABUR_CATALOG_BUNDLE = "${inputs.catalog-bundle}";
               # Browser tests (scripts/e2e-ui.sh) and screenshots (scripts/docs-shots.sh): Chromium
               # from nixpkgs, matching the @playwright/test version pinned in web/package.json
               # (playwright-driver.version).
@@ -153,18 +156,29 @@
             );
           };
 
-          # Only for the zh-TW wording check: zhtw-mcp builds from source, so it stays out of the
-          # default shell that every other CI job enters.
-          zh = pkgs.mkShell {
-            inputsFrom = [ inputs.oss.devShells.${system}.base ];
-            packages = [ inputs.zhtw-mcp.packages.${system}.zhtw-mcp ];
-          };
+          # The desktop app (desktop/, scripts/ci/desktop.sh): the default shell, the Tauri CLI
+          # that bundles the app (`cargo tauri build`), and on Linux the GTK 3 and WebKitGTK
+          # libraries that Tauri links. They stay out of the default shell that every other CI job
+          # enters.
+          desktop = self.devShells.${system}.default.overrideAttrs (old: {
+            nativeBuildInputs =
+              old.nativeBuildInputs
+              ++ [ pkgs.cargo-tauri ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.pkg-config ];
+            buildInputs =
+              old.buildInputs
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
+                with pkgs;
+                [
+                  webkitgtk_4_1
+                  gtk3
+                  libsoup_3
+                  dbus
+                  libx11
+                ]
+              );
+          });
         }
-      );
-
-      # zhtw-mcp on its own, so CI can key a cache on its derivation (`.#zhtw-mcp.drvPath`).
-      packages = forEachSupportedSystem (
-        { system, ... }: { inherit (inputs.zhtw-mcp.packages.${system}) zhtw-mcp; }
       );
 
       # `nix run .#dev-cluster -- up`: scripts/dev-cluster.sh of the checkout it runs in, not of

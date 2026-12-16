@@ -3,37 +3,23 @@
 //!
 //! # How each change is written
 //!
-//! One method for every change to an existing object, and one for every new object:
-//!
-//! - **An existing object** gets one RFC 6902 JSON Patch [rfc6902]. Its first operation tests
-//!   `metadata.resourceVersion`; every value it replaces or removes is tested first, and every edit
-//!   of a list entry tests that the entry is the one meant. JSON Patch is atomic, so the patch
-//!   applies whole or not at all, and a patch made against an older object fails its tests: of many
-//!   applies of one plan, one wins. A restart sets the `kubectl.kubernetes.io/restartedAt` template
-//!   annotation as `kubectl rollout restart` does [kubectl-restart] (testing the old value when
-//!   there is one), joining the workload's other edits so one object gets one write.
-//! - **A new object** (an Ingress or HTTPRoute for a new domain, a claim for a new volume) is
-//!   created whole with `POST`, which fails if an object of that name exists by then.
-//! - Both are sent with `fieldManager=zeabur` [k8s-field-manager], so `managedFields` names
-//!   `zeabur` as the one that changed those fields, after a dry run with `fieldValidation=Strict`.
-//!   Server-side apply is not used: it can only remove a field the applier owns, and Ingress
-//!   `rules` and `HTTPRoute` `hostnames` are atomic lists, so applying one entry would take the
-//!   whole list from its owner.
-//! - **A deletion** is a `DELETE` with background propagation and preconditions on the object's
-//!   `uid` and `resourceVersion` (the `delete` module).
-//! - **Objects Helm, Argo CD or Flux manage** may be restarted but not edited or deleted: the tool
-//!   would restore the edit on its next sync, so the edit belongs in its values or Git repository.
-//!   A field one of them owns is never changed ([`crate::fields::reapplying_tool`]).
-//!
-//! [rfc6902]: https://www.rfc-editor.org/rfc/rfc6902
-//! [k8s-field-manager]: https://kubernetes.io/docs/reference/using-api/server-side-apply/#field-management
-//! [kubectl-restart]: https://github.com/kubernetes/kubectl/blob/master/pkg/polymorphichelpers/objectrestarter.go
+//! - **An existing object** gets one JSON Patch. Its first operation tests
+//!   `metadata.resourceVersion`, and every value it replaces or removes is tested first, so the
+//!   patch applies whole or not at all. A restart sets the `kubectl.kubernetes.io/restartedAt`
+//!   template annotation, as `kubectl rollout restart` does.
+//! - **A new object** is created whole with `POST`.
+//! - Both are sent with `fieldManager=zeabur` after a dry run with `fieldValidation=Strict`.
+//! - **A deletion** is a `DELETE` with background propagation and preconditions on `uid` and
+//!   `resourceVersion` (the `delete` module).
+//! - **Objects Helm, Argo CD or Flux manage** may be restarted but not edited or deleted. A write
+//!   that takes a field one of them owns is refused by its dry run ([`PlannedObject::answered`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 use k8s_openapi::api::apps::v1::ReplicaSet;
-use k8s_openapi::api::networking::v1::Ingress;
+use k8s_openapi::api::core::v1::EnvVar;
+use k8s_openapi::api::networking::v1::{Ingress, IngressTLS};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::{Value, json};
 use zeabur_graph::{Snapshot, Workload, workloads};
@@ -41,117 +27,36 @@ use zeabur_model::adapters::error_pages::maintenance_of;
 use zeabur_model::adapters::gateway::Attachable;
 use zeabur_model::adapters::provenance::{Tool, detect_tool};
 use zeabur_model::kernel::names::Conventions;
-use zeabur_model::{HttpRoute, Message, Project, SourceKind, WorkloadKind, WorkloadRef};
+use zeabur_model::{
+    GATEWAY_GROUP, HttpRouteExt, Message, ParentKey, Project, SourceKind, WorkloadKind,
+    WorkloadRef, http_route as httproutes,
+};
 
 use crate::access::redirect_rule;
 use crate::certificates::{
-    CLUSTER_ISSUER, CheckedCertificate, ISSUER, IssuerRead, issued_secret_name,
+    CLUSTER_ISSUER, CheckedCertificate, ISSUER, IssuerRead, issued_secret_name, tls_of,
 };
 use crate::change::{
-    AddDomainChange, CertificateSource, Change, DataEdit, DataKind, FieldOwners, GatewayParent,
-    HttpOnlyReason, ObjectName, Plan, PlanRequest, PlannedObject, RouteKind, RouteRef, Target,
-    Warning, Write,
+    AddDomainChange, CertificateSource, Change, DataEdit, DataKind, Fill, GatewayParent,
+    HttpOnlyReason, ObjectName, Plan, PlanClass, PlanRequest, PlannedObject, RouteKind, RouteRef,
+    Target, Warning, Write,
 };
 use crate::checks::ResourceRef;
 use crate::create::ServedKind;
+use crate::edit::edit_operations;
 use crate::error_pages::shows_maintenance;
-use crate::fields::{Step, owners, reapplying_tool};
-use crate::json::{add, apply_patch, pointer, remove, replace, test};
+use crate::json::{add, apply_patch, meta_of, pointer, read_at, remove, replace, test};
 use crate::releases::Release;
+use crate::route_backend::{Feature, NewHost, NewRoute, backend, unsupported};
 use crate::rules::{
     EnvEdit, diff, env_entry, managed_code, route_name, tool_name, validate_env, validate_hostname,
 };
 
-/// The kinds a plan may create, as `(apiVersion, kind, plural)`.
-///
-/// Creation is kept to kinds a person asks for through Zeabur's own forms; a kind joins the list
-/// with the form that needs it:
-///
-/// - ready-made NetworkPolicy objects;
-/// - a database and its backups: CloudNativePG's `Cluster`, `ScheduledBackup` and `Backup`, the
-///   Barman Cloud plugin's `ObjectStore`, the Percona Operator for MongoDB's `PerconaServerMongoDB`
-///   and `PerconaServerMongoDBBackup`, MOCO's `MySQLCluster` and `BackupPolicy`, mariadb-operator's
-///   `MariaDB` and `Backup`, the Dragonfly Operator's `Dragonfly`, the Secret holding the backup
-///   bucket's access keys or the database's passwords, and the ServiceAccount MOCO's backup and
-///   restore Jobs run as;
-/// - object storage: the `SeaweedFS` Operator's `Seaweed`, `Bucket`, and the `S3Identity`,
-///   `S3Credentials`, `S3Policy` and `S3PolicyBinding` that give services an access key;
-/// - a restore into a new database: Percona's `PerconaServerMongoDBRestore` (the other operators
-///   restore from fields of the new database);
-/// - a volume's backups: K8up's `Schedule`, `Backup` and `PodConfig`, and the Secret with the
-///   bucket's keys and the repository password;
-/// - a volume's restore: K8up's `Restore`, into a new claim, into the claim itself or out to the
-///   bucket;
-/// - a service from a container image: its Deployment, Service, Ingress, volume claim and Secrets;
-/// - a service from Git: the same, and Zeabur Builder's `Build`;
-/// - the page server of Zeabur Catalog's `error-pages` template: its ConfigMaps, Deployment,
-///   Service and NetworkPolicy.
-///
-/// The object is created as the person, so kube-apiserver's RBAC and admission decide, as for
-/// `kubectl create`; the plan only keeps it in the project's namespace.
-pub const CREATABLE: &[(&str, &str, &str)] = &[
-    ("networking.k8s.io/v1", "NetworkPolicy", "networkpolicies"),
-    ("v1", "ConfigMap", "configmaps"),
-    ("v1", "Secret", "secrets"),
-    ("v1", "PersistentVolumeClaim", "persistentvolumeclaims"),
-    ("v1", "ServiceAccount", "serviceaccounts"),
-    ("v1", "Service", "services"),
-    ("apps/v1", "Deployment", "deployments"),
-    ("batch/v1", "Job", "jobs"),
-    ("networking.k8s.io/v1", "Ingress", "ingresses"),
-    ("builder.zeabur.com/v1alpha1", "Build", "builds"),
-    ("postgresql.cnpg.io/v1", "Cluster", "clusters"),
-    (
-        "postgresql.cnpg.io/v1",
-        "ScheduledBackup",
-        "scheduledbackups",
-    ),
-    ("postgresql.cnpg.io/v1", "Backup", "backups"),
-    ("barmancloud.cnpg.io/v1", "ObjectStore", "objectstores"),
-    (
-        "psmdb.percona.com/v1",
-        "PerconaServerMongoDB",
-        "perconaservermongodbs",
-    ),
-    (
-        "psmdb.percona.com/v1",
-        "PerconaServerMongoDBBackup",
-        "perconaservermongodbbackups",
-    ),
-    (
-        "psmdb.percona.com/v1",
-        "PerconaServerMongoDBRestore",
-        "perconaservermongodbrestores",
-    ),
-    ("moco.cybozu.com/v1beta2", "MySQLCluster", "mysqlclusters"),
-    ("moco.cybozu.com/v1beta2", "BackupPolicy", "backuppolicies"),
-    ("k8s.mariadb.com/v1alpha1", "MariaDB", "mariadbs"),
-    ("k8s.mariadb.com/v1alpha1", "Backup", "backups"),
-    ("dragonflydb.io/v1alpha1", "Dragonfly", "dragonflies"),
-    ("seaweed.seaweedfs.com/v1", "Seaweed", "seaweeds"),
-    ("seaweed.seaweedfs.com/v1", "Bucket", "buckets"),
-    ("seaweed.seaweedfs.com/v1", "S3Identity", "s3identities"),
-    ("seaweed.seaweedfs.com/v1", "S3Credentials", "s3credentials"),
-    ("seaweed.seaweedfs.com/v1", "S3Policy", "s3policies"),
-    (
-        "seaweed.seaweedfs.com/v1",
-        "S3PolicyBinding",
-        "s3policybindings",
-    ),
-    ("k8up.io/v1", "Schedule", "schedules"),
-    ("k8up.io/v1", "Backup", "backups"),
-    ("k8up.io/v1", "PodConfig", "podconfigs"),
-    ("k8up.io/v1", "Restore", "restores"),
-];
-
-/// The plural of a kind [`CREATABLE`] lists.
-#[must_use]
-pub fn creatable(api_version: &str, kind: &str) -> Option<&'static str> {
-    CREATABLE
-        .iter()
-        .find(|(v, k, _)| *v == api_version && *k == kind)
-        .map(|(_, _, plural)| *plural)
-}
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
+type WorkingObject = Value;
 
 /// The annotation `kubectl rollout restart` sets on the pod template.
 pub const RESTARTED_AT: &str = "kubectl.kubernetes.io/restartedAt";
@@ -161,55 +66,127 @@ pub const RESTARTED_AT: &str = "kubectl.kubernetes.io/restartedAt";
 pub struct Input<'a> {
     /// The project's objects, as read with the person's credential.
     pub snapshot: &'a Snapshot,
-    /// The project's `HTTPRoute` objects, as JSON.
-    pub http_routes: &'a [Value],
-    /// The Gateways with listeners that accept an `HTTPRoute` from the project's namespace;
-    /// `None` when they could not be read.
-    pub gateways: Option<&'a [Attachable]>,
-    /// The values of the Secrets the request edits, by name, where the person could read them.
-    pub secret_values: &'a BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    /// The project's `HTTPRoute` objects. A plan that could change what a route that does not
+    /// read ([`httproutes::HttpRoute::spec_reads`]) does stops, naming it: a hostname, or a
+    /// Service it sends to, is unknown.
+    pub http_routes: &'a [httproutes::HttpRoute],
     /// The time the plan is made, RFC 3339; the restart annotation's value.
     pub now: &'a str,
-    /// The releases of the workloads the request rolls back.
-    pub releases: &'a BTreeMap<WorkloadRef, Vec<Release>>,
-    /// The cluster's `StorageClasses`; `None` when they could not be listed.
-    pub storage_classes: Option<&'a [StorageClassInfo]>,
+    /// What the API read or checked for the request's changes.
+    pub reads: Reads<'a>,
+    /// What the API knows of the cluster.
+    pub cluster: ClusterFacts<'a>,
+    /// Zeabur's settings a plan writes into objects.
+    pub settings: PlanSettings<'a>,
+}
+
+/// What the API read or checked for the request's changes.
+#[derive(Debug, Clone, Copy)]
+pub struct Reads<'a> {
     /// The objects the request edits as YAML or deletes, as read.
     pub objects: &'a [Fetched],
-    /// The project's ReplicaSets, when the request deletes a Deployment: what it owns besides
-    /// its pods.
+    /// The values of the Secrets the request edits as YAML, by name, where the person could read
+    /// them.
+    pub secret_values: &'a BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    /// The releases of the workloads the request rolls back.
+    pub releases: &'a BTreeMap<WorkloadRef, Vec<Release>>,
+    /// The project's ReplicaSets, when the request deletes a workload: what a Deployment owns
+    /// besides its pods, and which workload holds each pod.
     pub replica_sets: &'a [ReplicaSet],
     /// The reclaim policy of each PersistentVolume the person could read, by volume name, for
     /// the claims the request deletes.
     pub reclaim_policies: &'a BTreeMap<String, String>,
     /// The project's Namespace, as read, with `managedFields`: needed to adopt it, let it go
     /// or change its details; `None` when the request does none of these.
-    pub namespace: Option<&'a Value>,
-    /// Whether Stakater Reloader runs in the cluster; `None` when that could not be read.
-    pub reloader: Option<bool>,
-    /// The kinds the cluster serves, from discovery: what a `create` may make. Empty: only the
-    /// kinds [`CREATABLE`] lists.
-    pub kinds: &'a [ServedKind],
+    pub namespace: Option<&'a WorkingObject>,
     /// What deleting the project reads besides its objects; `None` when the request does not
     /// delete it.
     pub deletion: Option<&'a crate::project_deletion::DeletionInput>,
-    /// The `ClusterIssuer` the chart names for new hostnames (`domains.clusterIssuer`); `None`:
-    /// a new hostname gets HTTPS only where its Ingress already asks cert-manager for it.
-    pub cluster_issuer: Option<&'a str>,
     /// The `ClusterIssuers` the request names or a wildcard hostname would use, by name, as
     /// read (see the `certificates` module).
     pub issuers: &'a BTreeMap<String, IssuerRead>,
     /// The person's own certificates the request sets, checked, by hostname.
     pub certificates: &'a BTreeMap<String, CheckedCertificate>,
+    /// The checked `known_hosts` lines of each host a deploy key of the request is for, by host
+    /// as [`crate::deploy_key_host`] names it.
+    pub known_hosts: &'a BTreeMap<String, String>,
+    /// What Zeabur made for the project's databases, when the request deletes an object other
+    /// than a workload with what was made for it.
+    pub made: Option<&'a crate::made::MadeReads>,
+}
+
+impl Default for Reads<'_> {
+    /// Nothing read.
+    fn default() -> Self {
+        static NO_SECRET_VALUES: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+        static NO_RELEASES: BTreeMap<WorkloadRef, Vec<Release>> = BTreeMap::new();
+        static NO_RECLAIM_POLICIES: BTreeMap<String, String> = BTreeMap::new();
+        static NO_ISSUERS: BTreeMap<String, IssuerRead> = BTreeMap::new();
+        static NO_CERTIFICATES: BTreeMap<String, CheckedCertificate> = BTreeMap::new();
+        static NO_KNOWN_HOSTS: BTreeMap<String, String> = BTreeMap::new();
+        Self {
+            objects: &[],
+            secret_values: &NO_SECRET_VALUES,
+            releases: &NO_RELEASES,
+            replica_sets: &[],
+            reclaim_policies: &NO_RECLAIM_POLICIES,
+            namespace: None,
+            deletion: None,
+            issuers: &NO_ISSUERS,
+            certificates: &NO_CERTIFICATES,
+            known_hosts: &NO_KNOWN_HOSTS,
+            made: None,
+        }
+    }
+}
+
+/// What the API knows of the cluster.
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterFacts<'a> {
+    /// The Gateways with listeners that accept an `HTTPRoute` from the project's namespace;
+    /// `None` when they could not be read.
+    pub gateways: Option<&'a [Attachable]>,
+    /// The cluster's `StorageClasses`; `None` when they could not be listed.
+    pub storage_classes: Option<&'a [StorageClassInfo]>,
+    /// Whether Stakater Reloader runs in the cluster; `None` when that could not be read.
+    pub reloader: Option<bool>,
+    /// The kinds the cluster serves, from discovery: what a `create` may make. Empty: discovery
+    /// was not read, and every `create` is refused.
+    pub kinds: &'a [ServedKind],
     /// Some namespace carries [`zeabur_model::kernel::isolation::PLATFORM_LABEL`]: a new project
     /// gets its `NetworkPolicy`.
     pub platform_namespaces: bool,
-    /// The registry Zeabur Builder pushes to and nodes pull from (`builds.registry`); `None`:
-    /// services are not built in this cluster.
-    pub build_registry: Option<&'a str>,
     /// The largest allocatable memory and CPU of one node, which a build limit may not pass;
     /// `None` when the nodes could not be read.
     pub node_capacity: Option<NodeCapacity>,
+}
+
+impl Default for ClusterFacts<'_> {
+    /// No Gateways or `StorageClasses`, no served kinds, and nothing else known.
+    fn default() -> Self {
+        Self {
+            gateways: Some(&[]),
+            storage_classes: Some(&[]),
+            reloader: None,
+            kinds: &[],
+            platform_namespaces: false,
+            node_capacity: None,
+        }
+    }
+}
+
+/// Zeabur's settings a plan writes into objects.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlanSettings<'a> {
+    /// The `ClusterIssuer` the chart names for new hostnames (`domains.clusterIssuer`); `None`:
+    /// a new hostname gets HTTPS only where its Ingress already asks cert-manager for it.
+    pub cluster_issuer: Option<&'a str>,
+    /// The registry Zeabur Builder pushes to and nodes pull from (`builds.registry`); `None`:
+    /// services are not built in this cluster.
+    pub build_registry: Option<&'a str>,
+    /// The URL people open Zeabur at (`--public-url`), without a trailing slash; `None`: a
+    /// `Build` Zeabur writes gets no link to its service's Builds tab.
+    pub public_url: Option<&'a str>,
 }
 
 /// The most one node can give a pod.
@@ -222,37 +199,17 @@ pub struct NodeCapacity {
 }
 
 impl<'a> Input<'a> {
-    /// An input of `snapshot` at `now` and nothing else: no `HTTPRoutes`, Gateways, Secret
-    /// values, releases, `StorageClasses`, objects, ReplicaSets, reclaim policies or Namespace.
-    /// The rest is set with struct update syntax.
+    /// An input of `snapshot` at `now` and nothing else. The rest is set with struct update
+    /// syntax.
     #[must_use]
     pub fn new(snapshot: &'a Snapshot, now: &'a str) -> Self {
-        static NO_SECRET_VALUES: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
-        static NO_RELEASES: BTreeMap<WorkloadRef, Vec<Release>> = BTreeMap::new();
-        static NO_RECLAIM_POLICIES: BTreeMap<String, String> = BTreeMap::new();
-        static NO_ISSUERS: BTreeMap<String, IssuerRead> = BTreeMap::new();
-        static NO_CERTIFICATES: BTreeMap<String, CheckedCertificate> = BTreeMap::new();
         Self {
             snapshot,
             http_routes: &[],
-            gateways: Some(&[]),
-            secret_values: &NO_SECRET_VALUES,
             now,
-            releases: &NO_RELEASES,
-            storage_classes: Some(&[]),
-            objects: &[],
-            replica_sets: &[],
-            reclaim_policies: &NO_RECLAIM_POLICIES,
-            namespace: None,
-            reloader: None,
-            kinds: &[],
-            deletion: None,
-            cluster_issuer: None,
-            issuers: &NO_ISSUERS,
-            certificates: &NO_CERTIFICATES,
-            platform_namespaces: false,
-            build_registry: None,
-            node_capacity: None,
+            reads: Reads::default(),
+            cluster: ClusterFacts::default(),
+            settings: PlanSettings::default(),
         }
     }
 }
@@ -278,7 +235,7 @@ pub struct Fetched {
     /// Its name.
     pub name: String,
     /// The object, with `managedFields`.
-    pub object: Value,
+    pub object: WorkingObject,
 }
 
 /// Why a plan cannot be made.
@@ -325,6 +282,8 @@ pub enum ErrorKind {
     Invalid,
     /// It would adopt a namespace Kubernetes keeps for itself.
     SystemNamespace,
+    /// Zeabur could not read what it needs from the cluster.
+    Unavailable,
 }
 
 pub(crate) fn error(kind: ErrorKind, code: &str, detail: impl Into<String>) -> PlanError {
@@ -341,6 +300,14 @@ pub(crate) fn error(kind: ErrorKind, code: &str, detail: impl Into<String>) -> P
 }
 
 /// One object being changed.
+///
+/// Edge: `original`, `current` and `operations` stay `serde_json::Value`. The plan carries any
+/// object, edits `current` with JSON Patch and shows the patch; a read of a known kind goes
+/// through `crate::json::read_at` and `meta_of`.
+#[expect(
+    clippy::disallowed_types,
+    reason = "`original`, `current` and `operations` stay `serde_json::Value`"
+)]
 pub(crate) struct Working {
     pub(crate) target: Target,
     /// The object as read, with `managedFields`; `None` for a creation.
@@ -348,11 +315,16 @@ pub(crate) struct Working {
     /// The object after the edits so far.
     pub(crate) current: Value,
     pub(crate) operations: Vec<Value>,
-    pub(crate) owners: Vec<FieldOwners>,
     /// The write deletes the object.
     pub(crate) deleted: bool,
+    /// The deletion propagates in the foreground ([`Write::Delete`]).
+    pub(crate) foreground: bool,
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub(crate) struct Planner<'a> {
     pub(crate) input: Input<'a>,
     pub(crate) conventions: &'a Conventions,
@@ -365,6 +337,108 @@ pub(crate) struct Planner<'a> {
     pub(crate) created: Vec<(Target, usize)>,
     /// The objects the request's `create` changes give, read before any change is planned.
     pub(crate) requested: Vec<Value>,
+    /// The merge patch of a Secret a copy writes, by object index: the `stringData` keys the apply
+    /// fills in, and the labels and annotations it sets.
+    pub(crate) merges: BTreeMap<usize, Merge>,
+    /// The key changes of a Secret, by object index.
+    pub(crate) keys: BTreeMap<usize, KeyChanges>,
+    /// The Secret values the apply fills in, by object index.
+    pub(crate) fills: BTreeMap<usize, Vec<Fill>>,
+}
+
+/// The merge patch of a Secret a copy writes.
+#[derive(Debug)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
+pub(crate) struct Merge {
+    /// `stringData` keys the apply fills in.
+    pub(crate) string_data: serde_json::Map<String, Value>,
+    /// Labels set.
+    pub(crate) labels: serde_json::Map<String, Value>,
+    /// Annotations set.
+    pub(crate) annotations: serde_json::Map<String, Value>,
+}
+
+/// The key changes of a Secret, sent as JSON Patch operations after the plan's precondition.
+///
+/// kube-apiserver merges `stringData` into `data` and never returns `stringData`
+/// [k8s-secret]. The plan does not compute that result: it takes the Secret after the change
+/// from the answer to a dry run of the write.
+///
+/// [k8s-secret]: https://kubernetes.io/docs/reference/kubernetes-api/config-and-storage-resources/secret-v1/
+#[derive(Debug, Default)]
+pub(crate) struct KeyChanges {
+    /// The keys set, with their values as the person entered them.
+    set: BTreeMap<String, String>,
+    /// The keys removed.
+    removed: BTreeSet<String>,
+    /// The labels and annotations removed, as JSON pointers.
+    unmarked: BTreeSet<String>,
+}
+
+impl KeyChanges {
+    pub(crate) fn set(&mut self, key: &str, value: &str) {
+        self.removed.remove(key);
+        self.set.insert(key.to_owned(), value.to_owned());
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) {
+        self.set.remove(key);
+        self.removed.insert(key.to_owned());
+    }
+
+    pub(crate) fn unmark(&mut self, path: &[&str]) {
+        self.unmarked.insert(pointer(path));
+    }
+
+    /// The operations. An `add` needs its parent to exist [rfc6902-add], and a stored Secret has
+    /// no `stringData`, so the keys set go as one `add` of the whole `/stringData`.
+    ///
+    /// [rfc6902-add]: https://www.rfc-editor.org/rfc/rfc6902#section-4.1
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
+    fn operations(self) -> Vec<Value> {
+        let mut operations = Vec::new();
+        if !self.set.is_empty() {
+            operations.push(add("/stringData", json!(self.set)));
+        }
+        operations.extend(self.removed.iter().map(|k| remove(&pointer(&["data", k]))));
+        operations.extend(self.unmarked.iter().map(|p| remove(p)));
+        operations
+    }
+}
+
+impl Merge {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
+    fn body(self) -> Value {
+        #[expect(
+            clippy::disallowed_types,
+            reason = "a plan's working object is a Value edited by JSON Patch"
+        )]
+        fn put(
+            into: &mut serde_json::Map<String, Value>,
+            field: &str,
+            map: serde_json::Map<String, Value>,
+        ) {
+            if !map.is_empty() {
+                into.insert(field.to_owned(), Value::Object(map));
+            }
+        }
+        let mut body = serde_json::Map::new();
+        let mut metadata = serde_json::Map::new();
+        put(&mut body, "stringData", self.string_data);
+        put(&mut metadata, "labels", self.labels);
+        put(&mut metadata, "annotations", self.annotations);
+        put(&mut body, "metadata", metadata);
+        Value::Object(body)
+    }
 }
 
 /// The plan for `request` against `input`.
@@ -373,15 +447,77 @@ pub(crate) struct Planner<'a> {
 ///
 /// When a change names something that does not exist, edits an object Helm, Argo CD or Flux
 /// manages, touches a field one of them owns, or is not valid.
+#[expect(
+    clippy::large_types_passed_by_value,
+    reason = "an Input is borrowed reads, moved once into the planner"
+)]
 pub fn plan(input: Input<'_>, request: &PlanRequest) -> Result<Plan, PlanError> {
     plan_with(input, request, &Conventions::ZEABUR)
 }
+
+/// The class of `changes`, which all share it; [`PlanClass::Objects`] when there are none.
+///
+/// # Errors
+///
+/// When a change that is planned alone comes with others, or a namespace change comes with
+/// changes to objects.
+pub fn class_of(changes: &[Change]) -> Result<PlanClass, PlanError> {
+    let Some(first) = changes.first().map(Change::class) else {
+        return Ok(PlanClass::Objects);
+    };
+    if changes.len() == 1 {
+        return Ok(first);
+    }
+    if let Some(alone) = changes.iter().map(Change::class).find(|c| c.alone()) {
+        return Err(alone_problem(alone));
+    }
+    if changes.iter().all(|c| c.class() == first) {
+        Ok(first)
+    } else {
+        Err(alone_problem(PlanClass::Namespace))
+    }
+}
+
+/// The problem of a change of `class` that comes with changes of another class.
+fn alone_problem(class: PlanClass) -> PlanError {
+    let (code, detail) = match class {
+        PlanClass::Objects | PlanClass::Namespace => (
+            "namespace_change_alone",
+            "Adopting a namespace, letting it go and a project's details are planned apart from \
+             changes to the objects in it.",
+        ),
+        PlanClass::CreateProject => (
+            "create_project_alone",
+            "A new project is planned on its own; add what goes in it once it exists.",
+        ),
+        PlanClass::DeleteProject | PlanClass::ForceDeleteProject => (
+            "delete_project_alone",
+            "Deleting a project is planned on its own.",
+        ),
+        PlanClass::DebugContainer | PlanClass::ClusterTools => {
+            (TERMINAL_ALONE, TERMINAL_ALONE_DETAIL)
+        }
+        PlanClass::UpgradeTemplate => (
+            "upgrade_template_alone",
+            "A template's upgrade is planned on its own.",
+        ),
+    };
+    error(ErrorKind::BadRequest, code, detail)
+}
+
+const TERMINAL_ALONE: &str = "terminal_change_alone";
+const TERMINAL_ALONE_DETAIL: &str = "A debug container and a tools pod are planned on their own, \
+                                     from what the pod or the person's session says.";
 
 /// [`plan`] under the labels, annotations and field manager of `conventions`.
 ///
 /// # Errors
 ///
 /// As [`plan`].
+#[expect(
+    clippy::large_types_passed_by_value,
+    reason = "an Input is borrowed reads, moved once into the planner"
+)]
 pub fn plan_with(
     input: Input<'_>,
     request: &PlanRequest,
@@ -394,38 +530,7 @@ pub fn plan_with(
             "The plan has no changes.",
         ));
     }
-    let namespace_changes = request
-        .changes
-        .iter()
-        .filter(|c| c.is_namespace_change())
-        .count();
-    if namespace_changes > 0 && namespace_changes < request.changes.len() {
-        return Err(error(
-            ErrorKind::BadRequest,
-            "namespace_change_alone",
-            "Adopting a namespace, letting it go and a project's details are planned apart from \
-             changes to the objects in it.",
-        ));
-    }
-    if request.changes.len() > 1 && request.changes.iter().any(Change::is_project_deletion) {
-        return Err(error(
-            ErrorKind::BadRequest,
-            "delete_project_alone",
-            "Deleting a project is planned on its own.",
-        ));
-    }
-    if request.changes.len() > 1
-        && request
-            .changes
-            .iter()
-            .any(|c| matches!(c, Change::CreateProject { .. }))
-    {
-        return Err(error(
-            ErrorKind::BadRequest,
-            "create_project_alone",
-            "A new project is planned on its own; add what goes in it once it exists.",
-        ));
-    }
+    class_of(&request.changes)?;
     let mut planner = Planner {
         input,
         conventions,
@@ -441,6 +546,9 @@ pub fn plan_with(
             .filter_map(crate::create::created_object)
             .filter_map(Result::ok)
             .collect(),
+        merges: BTreeMap::new(),
+        keys: BTreeMap::new(),
+        fills: BTreeMap::new(),
     };
     for index in crate::create::order(&request.changes) {
         let Some(change) = request.changes.get(index) else {
@@ -491,8 +599,13 @@ impl<'a> Planner<'a> {
             Change::EnvImport(import) => self.env_import(import),
             Change::PublicPort(public) => self.public_port(public),
             Change::Create { .. } => self.create(change, index),
-            Change::CreateUploadService(service) => self.create_upload_service(service, index),
+            Change::CopyS3Keys(copy) => self.copy_s3_keys(copy, index),
+            Change::CreateBuiltService(service) => self.create_built_service(service, index),
+            Change::SetBuild(change) => self.set_build(change, index),
+            Change::RemoveBuild { workload } => self.remove_build(workload),
+            Change::CreateImageService(service) => self.create_image_service(service, index),
             Change::Restart { workload } => self.restart_workload(workload),
+            Change::RestartRoot { resource, name } => self.restart_root(resource, name),
             Change::Rollback { workload, revision } => self.rollback(workload, *revision),
             Change::ExpandVolume { claim, size } => self.expand_volume(claim, size),
             Change::LabelVolume(change) => {
@@ -528,6 +641,12 @@ impl<'a> Planner<'a> {
                 probe,
                 set,
             } => self.probe(workload, container.as_deref(), *probe, set.as_ref()),
+            Change::Port {
+                workload,
+                container,
+                from,
+                to,
+            } => self.port(workload, container.as_deref(), *from, *to),
             Change::Image {
                 workload,
                 container,
@@ -537,12 +656,8 @@ impl<'a> Planner<'a> {
             Change::UploadToken { build, request } => self.upload_token(build, request),
             Change::ArchiveDigest { build, digest } => self.archive_digest(build, digest),
             Change::BuildOptions(change) => self.build_options(change),
-            Change::AutoUpdate {
-                workload,
-                enabled,
-                build,
-                webhook,
-            } => self.auto_update(workload, *enabled, build.as_deref(), webhook.as_deref()),
+            Change::AutoUpdate { workload, update } => self.auto_update(workload, update),
+            Change::Group { workload, group } => self.group(workload, group.as_deref()),
             Change::Scale { workload, replicas } => self.scale(workload, *replicas),
             Change::ConfigReload { workload, enabled } => self.config_reload(workload, *enabled),
             Change::SecurityProfile { workload, profile } => {
@@ -558,17 +673,26 @@ impl<'a> Planner<'a> {
                 resource,
                 name,
                 yaml,
-            } => self.edit(resource, name, yaml),
+                spec_only,
+            } => self.edit(resource, name, yaml, *spec_only),
             Change::Delete {
                 resource,
                 name,
                 resource_version,
                 owned,
-            } => self.delete_change(resource, name, resource_version.as_deref(), *owned),
+                with,
+            } => self.delete_change(
+                resource,
+                name,
+                resource_version.as_deref(),
+                *owned,
+                with.as_deref(),
+            ),
             Change::CreateProject { display_name } => self.create_project(display_name.as_deref()),
             Change::Adopt => self.adopt(),
             Change::Unadopt => self.unadopt(),
             Change::DeleteProject => self.delete_project(),
+            Change::ForceDeleteProject => self.force_delete_project(),
             Change::Details {
                 display_name,
                 description,
@@ -578,6 +702,7 @@ impl<'a> Planner<'a> {
                 build_memory,
                 build_cpu,
             } => self.build_limits(build_memory.as_deref(), build_cpu.as_deref()),
+            Change::WarnRestricted => self.warn_restricted(),
             Change::ScheduleTask {
                 from,
                 container,
@@ -619,26 +744,15 @@ impl<'a> Planner<'a> {
                 keep_failed: *keep_failed,
                 paused: *paused,
             }),
-            Change::DeployKey { .. } => Err(error(
-                ErrorKind::BadRequest,
-                "unopened_deploy_key",
-                "A deploy key is planned by the server that sealed it.",
-            )),
-            Change::PageServer(_) | Change::Template(_) => Err(error(
+            Change::PageServer(_) | Change::Template(_) | Change::UpgradeTemplate(_) => Err(error(
                 ErrorKind::BadRequest,
                 "unopened_template",
                 "A template is planned by the server that carries it.",
             )),
-            Change::CopyS3Keys(_) => Err(error(
-                ErrorKind::BadRequest,
-                "unopened_s3_keys",
-                "The keys of an S3 destination are planned by the server that reads them.",
-            )),
             Change::DebugContainer { .. } | Change::ClusterTools => Err(error(
                 ErrorKind::BadRequest,
-                "terminal_change_alone",
-                "A debug container and a tools pod are planned on their own, from what the \
-                 pod or the person's session says.",
+                TERMINAL_ALONE,
+                TERMINAL_ALONE_DETAIL,
             )),
         }
     }
@@ -661,6 +775,42 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
+    fn restart_root(&mut self, resource: &ResourceRef, name: &str) -> Result<(), PlanError> {
+        let object = self
+            .input
+            .reads
+            .objects
+            .iter()
+            .find(|f| &f.resource == resource && f.name == name)
+            .map(|f| f.object.clone())
+            .ok_or_else(|| {
+                error(
+                    ErrorKind::NotFound,
+                    "unknown_object",
+                    format!("There is no {} named {name}.", resource.resource),
+                )
+            })?;
+        let kind = object
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let target = Target {
+            api_version: resource.api_version(),
+            kind,
+            plural: resource.resource.clone(),
+            name: name.to_owned(),
+        };
+        let index = self.working(target, object);
+        let operations = restarted_at(&self.current(index), &["metadata"], self.input.now);
+        self.patch(index, operations)
+    }
+
     // ── Lookups ──────────────────────────────────────────────────────────────────────────────
 
     pub(crate) fn workload(&self, reference: &WorkloadRef) -> Result<Workload<'a>, PlanError> {
@@ -681,6 +831,10 @@ impl<'a> Planner<'a> {
     }
 
     /// The working copy of an object, read once.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn working(&mut self, target: Target, object: Value) -> usize {
         if let Some(index) = self.objects.iter().position(|w| w.target == target) {
             return index;
@@ -690,52 +844,17 @@ impl<'a> Planner<'a> {
             current: object.clone(),
             original: Some(object),
             operations: Vec::new(),
-            owners: Vec::new(),
             deleted: false,
+            foreground: false,
         });
         self.objects.len() - 1
     }
 
-    /// Records who owns `path` in object `index`, refusing when Helm, Argo CD or Flux does.
-    pub(crate) fn claim(
-        &mut self,
-        index: usize,
-        path: &[Step],
-        shown: &str,
-    ) -> Result<(), PlanError> {
-        let Some(working) = self.objects.get_mut(index) else {
-            return Ok(());
-        };
-        let managers = working
-            .original
-            .as_ref()
-            .map_or_else(Vec::new, |o| owners(o, path));
-        if let Some((manager, tool)) = managers
-            .iter()
-            .find_map(|m| reapplying_tool(m).map(|tool| (m, tool)))
-        {
-            return Err(PlanError {
-                managed_by: Some(tool),
-                ..error(
-                    ErrorKind::Conflict,
-                    "field_managed_by_tool",
-                    format!(
-                        "{shown} of {} {} is managed by {manager}, which would restore it; change it there instead.",
-                        working.target.kind, working.target.name
-                    ),
-                )
-            });
-        }
-        if !managers.is_empty() {
-            working.owners.push(FieldOwners {
-                path: shown.to_owned(),
-                managers,
-            });
-        }
-        Ok(())
-    }
-
     /// Object `index` after the edits so far.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn current(&self, index: usize) -> Value {
         self.objects
             .get(index)
@@ -743,6 +862,10 @@ impl<'a> Planner<'a> {
     }
 
     /// Applies `operations` to object `index` now, so later edits see their effect.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn patch(&mut self, index: usize, operations: Vec<Value>) -> Result<(), PlanError> {
         let Some(working) = self.objects.get_mut(index) else {
             return Ok(());
@@ -780,7 +903,7 @@ impl<'a> Planner<'a> {
 
     // ── Environment ──────────────────────────────────────────────────────────────────────────
 
-    fn env(
+    pub(crate) fn env(
         &mut self,
         reference: &WorkloadRef,
         container: Option<&str>,
@@ -789,13 +912,6 @@ impl<'a> Planner<'a> {
         validate_env(edits)
             .map_err(|r| error(ErrorKind::BadRequest, &r.0, "The variables are not valid."))?;
         let found = self.workload(reference)?;
-        if found.kind() == WorkloadKind::Job {
-            return Err(error(
-                ErrorKind::Invalid,
-                "immutable_field",
-                "A Job's pod template cannot change after it is created.",
-            ));
-        }
         Self::refuse_managed(found.meta(), reference.kind.as_str(), &reference.name)?;
         let (name, position) = container_at(found, reference, container)?;
         let object = workload_json(found)?;
@@ -807,25 +923,15 @@ impl<'a> Planner<'a> {
         let mut container_path = base.clone();
         container_path.push(&position_text);
         let container_pointer = pointer(&container_path);
-        let mut steps = pod_spec_steps(reference.kind);
-        steps.extend([Step::field("containers"), Step::named(&name)]);
         for edit in edits {
-            let mut path = steps.clone();
-            path.extend([Step::field("env"), Step::named(&edit.name)]);
-            let shown = format!("env {} of container {name}", edit.name);
-            let current_env = self
-                .objects
-                .get(index)
-                .and_then(|w| w.current.pointer(&format!("{container_pointer}/env")))
-                .and_then(Value::as_array)
-                .cloned();
-            let existing = current_env.as_ref().and_then(|env| {
-                env.iter()
-                    .position(|e| e.get("name").and_then(Value::as_str) == Some(edit.name.as_str()))
+            let current_env = self.objects.get(index).and_then(|w| {
+                read_at::<Vec<EnvVar>>(&w.current, &format!("{container_pointer}/env"))
             });
+            let existing = current_env
+                .as_ref()
+                .and_then(|env| env.iter().position(|e| e.name == edit.name));
             match (edit.op.as_str(), existing) {
                 ("set", Some(at)) => {
-                    self.claim(index, &path, &shown)?;
                     let entry = format!("{container_pointer}/env/{at}");
                     self.patch(
                         index,
@@ -847,7 +953,6 @@ impl<'a> Planner<'a> {
                     self.patch(index, vec![operation])?;
                 }
                 (_, Some(at)) => {
-                    self.claim(index, &path, &shown)?;
                     let entry = format!("{container_pointer}/env/{at}");
                     self.patch(
                         index,
@@ -871,11 +976,27 @@ impl<'a> Planner<'a> {
 
     // ── ConfigMap and Secret keys ────────────────────────────────────────────────────────────
 
-    /// Puts the values of Secret `name` the person could read into `object`'s `data`, encoded;
-    /// `false` when they could not read them.
-    pub(crate) fn with_secret_values(&self, name: &str, object: &mut Value) -> bool {
-        let Some(values) = self.input.secret_values.get(name) else {
-            return false;
+    /// Puts the values of Secret `name` the person read into `object`'s `data`, encoded.
+    ///
+    /// # Errors
+    ///
+    /// When they were not read: the edit would be compared with an object without its keys.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
+    pub(crate) fn with_secret_values(
+        &self,
+        name: &str,
+        object: &mut Value,
+    ) -> Result<(), PlanError> {
+        let Some(values) = self.input.reads.secret_values.get(name) else {
+            return Err(error(
+                ErrorKind::BadRequest,
+                "secret_not_read",
+                format!("Secret {name} was not read, so it cannot be changed."),
+            ));
         };
         let data: serde_json::Map<String, Value> = values
             .iter()
@@ -891,10 +1012,14 @@ impl<'a> Planner<'a> {
         {
             map.insert("data".to_owned(), Value::Object(data));
         }
-        true
+        Ok(())
     }
 
-    #[expect(clippy::too_many_lines, reason = "one change kind, read top to bottom")]
+    /// Plans `edits` to the keys of ConfigMap or Secret `name`. A set value is plain text.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn data(
         &mut self,
         kind: DataKind,
@@ -932,12 +1057,7 @@ impl<'a> Planner<'a> {
             ));
         };
         Self::refuse_managed(&meta, kind_name, name)?;
-        let mut json_object = json_object?;
-        if kind == DataKind::Secret && !self.with_secret_values(name, &mut json_object) {
-            self.warnings.push(Warning::SecretValuesUnknown {
-                name: name.to_owned(),
-            });
-        }
+        let json_object = json_object?;
         let target = Target {
             api_version: "v1".to_owned(),
             kind: kind_name.to_owned(),
@@ -945,7 +1065,7 @@ impl<'a> Planner<'a> {
             name: name.to_owned(),
         };
         let index = self.working(target, json_object);
-        let known_keys = kind == DataKind::ConfigMap || self.input.secret_values.contains_key(name);
+        let current = self.current(index);
         for edit in edits {
             if edit.key.is_empty()
                 || !edit
@@ -959,7 +1079,13 @@ impl<'a> Planner<'a> {
                     format!("{:?} is not a valid key.", edit.key),
                 ));
             }
-            let current = self.current(index);
+            if !matches!(edit.op.as_str(), "set" | "remove") {
+                return Err(error(
+                    ErrorKind::BadRequest,
+                    "invalid_data_op",
+                    "A key change is set or remove.",
+                ));
+            }
             if current
                 .pointer(&pointer(&["binaryData", &edit.key]))
                 .is_some()
@@ -970,72 +1096,84 @@ impl<'a> Planner<'a> {
                     format!("{} holds binary data; edit it as YAML.", edit.key),
                 ));
             }
-            let key_pointer = pointer(&["data", &edit.key]);
-            let exists = current.pointer(&key_pointer).is_some();
-            self.claim(
-                index,
-                &[Step::field("data"), Step::field(&edit.key)],
-                &format!("key {}", edit.key),
-            )?;
-            let encoded = |value: &str| match kind {
-                DataKind::ConfigMap => json!(value),
-                DataKind::Secret => json!(base64::engine::general_purpose::STANDARD.encode(value)),
-            };
-            match edit.op.as_str() {
-                "set" => {
-                    let value = encoded(edit.value.as_deref().unwrap_or_default());
-                    if !known_keys {
-                        // The Secret's `data` could not be read: adding the whole map would
-                        // replace the keys it holds, so add the key alone (kube-apiserver
-                        // refuses it if the Secret has no `data` at all).
-                        if let Some(working) = self.objects.get_mut(index) {
-                            working.operations.push(add(&key_pointer, value.clone()));
-                            if let Some(object) = working.current.as_object_mut() {
-                                let data = object
-                                    .entry("data")
-                                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
-                                if let Some(data) = data.as_object_mut() {
-                                    data.insert(edit.key.clone(), value);
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    let operation = if current.get("data").is_some_and(Value::is_object) {
-                        add(&key_pointer, value)
-                    } else {
-                        add("/data", json!({ edit.key.clone(): value }))
-                    };
-                    self.patch(index, vec![operation])?;
-                }
-                "remove" => {
-                    if known_keys && !exists {
-                        return Err(error(
-                            ErrorKind::NotFound,
-                            "unknown_key",
-                            format!("{name} has no key {}.", edit.key),
-                        ));
-                    }
-                    if kind == DataKind::Secret && !known_keys {
-                        // The key's presence is unknown here; kube-apiserver refuses the patch
-                        // if it is missing. Record the removal in the working copy only.
-                        if let Some(working) = self.objects.get_mut(index) {
-                            working.operations.push(remove(&key_pointer));
-                        }
-                    } else {
-                        self.patch(index, vec![remove(&key_pointer)])?;
-                    }
-                }
-                _ => {
-                    return Err(error(
-                        ErrorKind::BadRequest,
-                        "invalid_data_op",
-                        "A key change is set or remove.",
-                    ));
-                }
+        }
+        match kind {
+            DataKind::ConfigMap => self.config_map_keys(index, name, &current, edits)?,
+            DataKind::Secret => self.secret_keys(index, name, edits)?,
+        }
+        self.readers(kind, name);
+        Ok(())
+    }
+
+    /// A ConfigMap's key changes: the object as read with the keys changed, compared as a YAML
+    /// edit is.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
+    fn config_map_keys(
+        &mut self,
+        index: usize,
+        name: &str,
+        current: &Value,
+        edits: &[DataEdit],
+    ) -> Result<(), PlanError> {
+        let mut edited = current.clone();
+        let mut data = edited
+            .get("data")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for edit in edits {
+            if edit.op == "set" {
+                let value = edit.value.as_deref().unwrap_or_default();
+                data.insert(edit.key.clone(), json!(value));
+            } else if data.remove(&edit.key).is_none() {
+                return Err(error(
+                    ErrorKind::NotFound,
+                    "unknown_key",
+                    format!("{name} has no key {}.", edit.key),
+                ));
             }
         }
-        // Who reads it.
+        if let Some(object) = edited.as_object_mut() {
+            object.insert("data".to_owned(), Value::Object(data));
+        }
+        for operation in edit_operations(current, &edited) {
+            self.patch(index, operation)?;
+        }
+        Ok(())
+    }
+
+    /// A Secret's key changes, as [`KeyChanges`]: the plan reads none of its values.
+    fn secret_keys(
+        &mut self,
+        index: usize,
+        name: &str,
+        edits: &[DataEdit],
+    ) -> Result<(), PlanError> {
+        self.refuse_beside_copy(index, name)?;
+        let keys: BTreeSet<&String> = edits.iter().map(|e| &e.key).collect();
+        self.detach_s3_keys(index, keys.into_iter());
+        let changes = self.keys.entry(index).or_default();
+        for edit in edits {
+            if edit.op == "set" {
+                changes.set(&edit.key, edit.value.as_deref().unwrap_or_default());
+            } else {
+                changes.remove(&edit.key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes the workloads that read ConfigMap or Secret `name`, and the restarts its new keys
+    /// need.
+    pub(crate) fn readers(&mut self, kind: DataKind, name: &str) {
+        let kind_name = match kind {
+            DataKind::ConfigMap => "ConfigMap",
+            DataKind::Secret => "Secret",
+        };
         let resource_kind = match kind {
             DataKind::ConfigMap => SourceKind::ConfigMap,
             DataKind::Secret => SourceKind::Secret,
@@ -1072,7 +1210,7 @@ impl<'a> Planner<'a> {
             }
             // Reloader replaces the pods of every workload that follows the object and refers to
             // it, by environment or by volume; one Zeabur saw is not running restarts nothing.
-            let follows = self.input.reloader != Some(false)
+            let follows = self.input.cluster.reloader != Some(false)
                 && service
                     .config_reload
                     .as_ref()
@@ -1086,7 +1224,7 @@ impl<'a> Planner<'a> {
         if !reloaded.is_empty() {
             self.warnings.push(Warning::ReloaderRestarts {
                 workloads: reloaded.into_iter().collect(),
-                confirmed: self.input.reloader == Some(true),
+                confirmed: self.input.cluster.reloader == Some(true),
             });
         }
         if !env_readers.is_empty() {
@@ -1094,63 +1232,66 @@ impl<'a> Planner<'a> {
                 workloads: env_readers.into_iter().collect(),
             });
         }
-        Ok(())
     }
 
     // ── Domains ──────────────────────────────────────────────────────────────────────────────
 
+    /// Stops a plan that needs what the `HTTPRoutes` that do not read would say: `what` it could
+    /// not tell about them.
+    ///
+    /// # Errors
+    ///
+    /// When a route of the project does not read; the error names each.
+    pub(crate) fn refuse_unreadable_routes(&self, what: &str) -> Result<(), PlanError> {
+        let names: Vec<&str> = self
+            .input
+            .http_routes
+            .iter()
+            .filter(|r| !r.spec_reads())
+            .map(HttpRouteExt::route_name)
+            .collect();
+        if names.is_empty() {
+            return Ok(());
+        }
+        Err(error(
+            ErrorKind::Invalid,
+            "unreadable_route",
+            format!(
+                "HTTPRoute {} does not read, so Zeabur cannot tell {what}. Fix the route with kubectl first.",
+                names.join(", ")
+            ),
+        ))
+    }
+
     fn hostname_in_use(&self, hostname: &str) -> bool {
-        self.input.snapshot.ingresses.iter().any(|i| {
+        let ingress = self.input.snapshot.ingresses.iter().any(|i| {
             i.spec
                 .iter()
                 .flat_map(|s| s.rules.iter().flatten())
                 .any(|r| r.host.as_deref() == Some(hostname))
-        }) || self
-            .http_routes()
-            .any(|(_, r)| r.spec.hostnames.iter().any(|h| h == hostname))
-    }
-
-    /// The project's `HTTPRoutes`, each as read and as the typed view of what Zeabur reads.
-    fn http_routes(&self) -> impl Iterator<Item = (&'a Value, HttpRoute)> + use<'a, '_> {
-        self.input.http_routes.iter().filter_map(|object| {
-            serde_json::from_value::<HttpRoute>(object.clone())
-                .ok()
-                .map(|route| (object, route))
-        })
+        });
+        ingress
+            || self
+                .input
+                .http_routes
+                .iter()
+                .any(|r| r.spec.hostnames.iter().flatten().any(|h| h == hostname))
     }
 
     /// The name "Add domain" gives the route of `hostname`, after the first workload behind
-    /// `services` (else `fallback`), so deleting the service takes the route along. Refused when a
-    /// route has it.
+    /// `services` (else `fallback`), so deleting the service takes the route along. A name that
+    /// is taken is the dry run's `409`.
     pub(crate) fn own_route_name(
         &self,
         services: &BTreeSet<String>,
         fallback: &str,
         hostname: &str,
-    ) -> Result<String, PlanError> {
+    ) -> String {
         let workload = self.behind(services).into_iter().next();
-        let name = route_name(
+        route_name(
             workload.as_ref().map_or(fallback, |w| w.name.as_str()),
             hostname,
-        );
-        let taken =
-            self.input
-                .snapshot
-                .ingresses
-                .iter()
-                .any(|i| i.metadata.name.as_deref() == Some(name.as_str()))
-                || self.http_routes().any(|(_, r)| r.name() == name)
-                || self.objects.iter().any(|w| {
-                    w.target == ingress_target(&name) || w.target == http_route_target(&name)
-                });
-        if taken {
-            return Err(error(
-                ErrorKind::Conflict,
-                "route_name_taken",
-                format!("A route named {name} already exists."),
-            ));
-        }
-        Ok(name)
+        )
     }
 
     /// The workloads behind Services `services`.
@@ -1178,12 +1319,16 @@ impl<'a> Planner<'a> {
                 format!("{hostname:?} is not a hostname."),
             )
         })?;
-        if change.parent.is_some() && certificate.is_some() {
-            return Err(error(
-                ErrorKind::BadRequest,
-                "parent_with_certificate",
-                "A domain on a Gateway gets its certificate from the Gateway's listener; choose a \
-                 certificate only for a domain on an Ingress.",
+        let gateway = backend(RouteKind::HttpRoute);
+        if change.parent.is_some()
+            && certificate.is_some()
+            && !gateway.supports(Feature::ChosenCertificate)
+        {
+            return Err(unsupported(
+                Feature::ChosenCertificate,
+                gateway,
+                "its certificate comes from the Gateway's listener. Choose a certificate only for \
+                 a domain on an Ingress.",
             ));
         }
         self.workload(reference)?;
@@ -1208,6 +1353,7 @@ impl<'a> Planner<'a> {
                 ),
             ));
         };
+        self.refuse_unreadable_routes("which hostnames it routes")?;
         if self.hostname_in_use(&hostname) {
             return Err(error(
                 ErrorKind::Conflict,
@@ -1230,12 +1376,22 @@ impl<'a> Planner<'a> {
         }
         self.impact.insert(reference.clone());
         let names: BTreeSet<String> = endpoints.iter().map(|(n, _)| n.clone()).collect();
-        let port = port.unwrap_or(80);
+        let host = NewHost {
+            hostname: &hostname,
+            services: &names,
+            certificate,
+        };
+        let new = NewRoute {
+            name: &route_name(&reference.name, &hostname),
+            service: &service,
+            port: port.unwrap_or(80),
+            parent,
+        };
         if let Some(parent) = parent {
-            if let Some(object) = self.joinable_http_route(&names, &hostname, Some(parent)) {
-                return self.join_http_route(&object, &hostname);
+            if let Some(route) = self.joinable_http_route(&names, &hostname, Some(parent)) {
+                return gateway.join(self, route.route_name(), route_json(route), &host);
             }
-            return self.new_route(reference, &hostname, (&service, port), Some(parent), None);
+            return gateway.create(self, &new, &host);
         }
         let joins = |i: &Ingress| match certificate {
             None => true,
@@ -1255,49 +1411,31 @@ impl<'a> Planner<'a> {
             .ingresses
             .iter()
             .filter(|i| joins(i) && maintenance_of(i).is_none())
-            .find_map(|i| {
-                let backend = i
-                    .spec
+            .filter(|i| !self.deletes("Ingress", i.metadata.name.as_deref().unwrap_or_default()))
+            .find(|i| {
+                i.spec
                     .iter()
                     .flat_map(|s| s.rules.iter().flatten())
                     .flat_map(|r| r.http.iter().flat_map(|h| h.paths.iter()))
-                    .find_map(|p| {
+                    .any(|p| {
                         p.backend
                             .service
                             .as_ref()
-                            .filter(|s| names.contains(&s.name))
-                            .map(|_| p.backend.clone())
-                    })?;
-                Some((i.clone(), backend))
-            });
-        if let Some((object, backend)) = ingress {
+                            .is_some_and(|s| names.contains(&s.name))
+                    })
+            })
+            .cloned();
+        if let Some(object) = ingress {
             let name = object.metadata.name.clone().unwrap_or_default();
-            Self::refuse_managed(&object.metadata, "Ingress", &name)?;
-            let json = to_json(&object)?;
-            let index = self.working(ingress_target(&name), json);
-            self.claim(index, &[Step::field("spec"), Step::field("rules")], "rules")?;
-            let rule = json!({"host": hostname, "http": {"paths": [{"path": "/", "pathType": "Prefix", "backend": backend}]}});
-            let has_rules = self
-                .objects
-                .get(index)
-                .and_then(|w| w.current.pointer("/spec/rules"))
-                .is_some();
-            let operation = if has_rules {
-                add("/spec/rules/-", rule)
-            } else {
-                add("/spec/rules", json!([rule]))
-            };
-            self.patch(index, vec![operation])?;
-            return self.secure(index, &name, &hostname, certificate);
+            return backend(RouteKind::Ingress).join(self, &name, to_json(&object)?, &host);
         }
-        // An HTTPRoute that already routes to the workload; a chosen certificate needs an
-        // Ingress.
-        if certificate.is_none()
-            && let Some(object) = self.joinable_http_route(&names, &hostname, None)
+        // An HTTPRoute that already routes to the workload, when it can take the certificate.
+        if certificate.is_none_or(|_| gateway.supports(Feature::ChosenCertificate))
+            && let Some(route) = self.joinable_http_route(&names, &hostname, None)
         {
-            return self.join_http_route(&object, &hostname);
+            return gateway.join(self, route.route_name(), route_json(route), &host);
         }
-        self.new_route(reference, &hostname, (&service, port), None, certificate)
+        backend(RouteKind::Ingress).create(self, &new, &host)
     }
 
     /// The Gateway of a new domain's `HTTPRoute`; without one the domain joins or gets an Ingress.
@@ -1310,7 +1448,7 @@ impl<'a> Planner<'a> {
     /// Refuses `parent` when the Gateways could be read and none of its listeners accepts a
     /// route from the project for `hostname`.
     fn check_parent(&self, parent: &GatewayParent, hostname: &str) -> Result<(), PlanError> {
-        let Some(gateways) = self.input.gateways else {
+        let Some(gateways) = self.input.cluster.gateways else {
             return Ok(());
         };
         let shown = format!("{}/{}", parent.namespace, parent.name);
@@ -1349,30 +1487,37 @@ impl<'a> Planner<'a> {
         names: &BTreeSet<String>,
         hostname: &str,
         parent: Option<&GatewayParent>,
-    ) -> Option<Value> {
+    ) -> Option<&'a httproutes::HttpRoute> {
         let namespace = self.input.snapshot.namespace.as_str();
         let server = self.page_server().ok();
-        self.http_routes()
-            .filter(|(_, route)| route.routes_to(|name| names.contains(name)))
-            .filter(|(object, _)| {
-                redirect_rule(object).is_none() && !shows_maintenance(object, server.as_ref())
+        self.input
+            .http_routes
+            .iter()
+            .filter(|route| {
+                !self.deletes(
+                    "HTTPRoute",
+                    route.metadata.name.as_deref().unwrap_or_default(),
+                ) && route.routes_to(|name| names.contains(name))
             })
-            .filter(|(_, route)| {
+            .filter(|route| {
+                redirect_rule(route).is_none() && !shows_maintenance(route, server.as_ref())
+            })
+            .filter(|route| {
                 parent.is_none_or(|p| {
-                    route.spec.parent_refs.iter().any(|r| {
-                        r.gateway(namespace) == Some((p.namespace.as_str(), p.name.as_str()))
+                    route.spec.parent_refs.iter().flatten().any(|r| {
+                        ParentKey::from(r).gateway(namespace)
+                            == Some((p.namespace.as_str(), p.name.as_str()))
                             && r.section_name == p.section_name
                     })
                 })
             })
-            .find(|(_, route)| self.listeners_serve(route, hostname))
-            .map(|(object, _)| object.clone())
+            .find(|route| self.listeners_serve(route, hostname))
     }
 
     /// Whether a Gateway listener of `route` may serve `hostname`: false only when every Gateway
     /// parent is known and none of its listeners serves it.
-    fn listeners_serve(&self, route: &HttpRoute, hostname: &str) -> bool {
-        let Some(gateways) = self.input.gateways else {
+    fn listeners_serve(&self, route: &httproutes::HttpRoute, hostname: &str) -> bool {
+        let Some(gateways) = self.input.cluster.gateways else {
             return true;
         };
         let namespace = self.input.snapshot.namespace.as_str();
@@ -1380,7 +1525,12 @@ impl<'a> Planner<'a> {
             .spec
             .parent_refs
             .iter()
-            .filter_map(|r| r.gateway(namespace).map(|g| (g, r.section_name.as_deref())))
+            .flatten()
+            .filter_map(|r| {
+                ParentKey::from(r)
+                    .gateway(namespace)
+                    .map(|g| (g, r.section_name.as_deref()))
+            })
             .peekable();
         if parents.peek().is_none() {
             return true;
@@ -1393,100 +1543,8 @@ impl<'a> Planner<'a> {
         })
     }
 
-    fn join_http_route(&mut self, object: &Value, hostname: &str) -> Result<(), PlanError> {
-        let meta = metadata(object);
-        let name = meta.name.clone().unwrap_or_default();
-        Self::refuse_managed(&meta, "HTTPRoute", &name)?;
-        if array(object, "/spec/hostnames").is_empty() {
-            return Err(error(
-                ErrorKind::Invalid,
-                "route_matches_every_host",
-                format!(
-                    "HTTPRoute {name} lists no hostnames, so it already answers every host; adding one would narrow it."
-                ),
-            ));
-        }
-        let index = self.working(http_route_target(&name), object.clone());
-        self.claim(
-            index,
-            &[Step::field("spec"), Step::field("hostnames")],
-            "hostnames",
-        )?;
-        self.patch(index, vec![add("/spec/hostnames/-", json!(hostname))])
-    }
-
-    /// A new route for `hostname` to `backend` (a Service and its port): an `HTTPRoute` on
-    /// `parent` when given, else an Ingress with the certificate chosen.
-    fn new_route(
-        &mut self,
-        reference: &WorkloadRef,
-        hostname: &str,
-        (service, port): (&str, i32),
-        parent: Option<&GatewayParent>,
-        certificate: Option<&CertificateSource>,
-    ) -> Result<(), PlanError> {
-        let name = route_name(&reference.name, hostname);
-        let taken = self
-            .input
-            .snapshot
-            .ingresses
-            .iter()
-            .any(|i| i.metadata.name.as_deref() == Some(name.as_str()))
-            || self.http_routes().any(|(_, r)| r.name() == name);
-        if taken {
-            return Err(error(
-                ErrorKind::Conflict,
-                "route_name_taken",
-                format!("A route named {name} already exists."),
-            ));
-        }
-        let namespace = self.input.snapshot.namespace.clone();
-        if let Some(parent) = parent {
-            let mut reference = json!({"name": parent.name, "namespace": parent.namespace});
-            if let (Some(section), Some(map)) = (&parent.section_name, reference.as_object_mut()) {
-                map.insert("sectionName".to_owned(), json!(section));
-            }
-            self.objects.push(Working {
-                target: http_route_target(&name),
-                original: None,
-                current: json!({
-                    "apiVersion": "gateway.networking.k8s.io/v1",
-                    "kind": "HTTPRoute",
-                    "metadata": {"name": name, "namespace": namespace},
-                    "spec": {
-                        "parentRefs": [reference],
-                        "hostnames": [hostname],
-                        "rules": [{"backendRefs": [{"name": service, "port": port}]}]
-                    }
-                }),
-                operations: Vec::new(),
-                owners: Vec::new(),
-                deleted: false,
-            });
-            return Ok(());
-        }
-        self.objects.push(Working {
-            target: ingress_target(&name),
-            original: None,
-            current: json!({
-                "apiVersion": "networking.k8s.io/v1",
-                "kind": "Ingress",
-                "metadata": {"name": name, "namespace": namespace},
-                "spec": {"rules": [{"host": hostname, "http": {"paths": [{
-                    "path": "/", "pathType": "Prefix",
-                    "backend": {"service": {"name": service, "port": {"number": port}}}
-                }]}}]}
-            }),
-            operations: Vec::new(),
-            owners: Vec::new(),
-            deleted: false,
-        });
-        let index = self.objects.len() - 1;
-        self.secure(index, &name, hostname, certificate)
-    }
-
     /// Lists `hostname` for HTTPS on Ingress `index`, with the certificate the person chose.
-    fn secure(
+    pub(crate) fn secure(
         &mut self,
         index: usize,
         ingress: &str,
@@ -1510,6 +1568,11 @@ impl<'a> Planner<'a> {
     /// chart's `ClusterIssuer` when the Ingress lists no certificates of its own. The hostname
     /// gets its own `tls` entry, so a host whose DNS is not ready does not hold up the others'
     /// renewals; the Secret is `<ingress>-tls` while that is free, as a new service's is.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     fn https(
         &mut self,
         index: usize,
@@ -1517,18 +1580,16 @@ impl<'a> Planner<'a> {
         hostname: &str,
     ) -> Result<Vec<Value>, PlanError> {
         let current = self.current(index);
-        let annotations = current
-            .pointer("/metadata/annotations")
-            .and_then(Value::as_object);
+        let annotations = meta_of(&current).annotations;
         let named = annotations
+            .as_ref()
             .and_then(|a| a.get(CLUSTER_ISSUER).or_else(|| a.get(ISSUER)))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let tls = array(&current, "/spec/tls");
+            .cloned();
+        let tls = tls_of(&current);
         let mut operations = Vec::new();
         let unfit = named
             .as_deref()
-            .or(self.input.cluster_issuer)
+            .or(self.input.settings.cluster_issuer)
             .filter(|issuer| !self.issuer_fits(issuer, hostname));
         if unfit.is_some() {
             self.warnings.push(Warning::HttpOnly {
@@ -1538,7 +1599,7 @@ impl<'a> Planner<'a> {
             });
             return Ok(operations);
         }
-        let issuer = match (named, self.input.cluster_issuer) {
+        let issuer = match (named, self.input.settings.cluster_issuer) {
             (Some(issuer), _) => issuer,
             (None, _) if !tls.is_empty() => {
                 self.warnings.push(Warning::HttpOnly {
@@ -1549,15 +1610,6 @@ impl<'a> Planner<'a> {
                 return Ok(operations);
             }
             (None, Some(issuer)) => {
-                self.claim(
-                    index,
-                    &[
-                        Step::field("metadata"),
-                        Step::field("annotations"),
-                        Step::field(CLUSTER_ISSUER),
-                    ],
-                    "annotations",
-                )?;
                 operations.push(if annotations.is_some() {
                     add(
                         &pointer(&["metadata", "annotations", CLUSTER_ISSUER]),
@@ -1578,8 +1630,10 @@ impl<'a> Planner<'a> {
             }
         };
         let secret = issued_secret_name(ingress, hostname, &tls);
-        self.claim(index, &[Step::field("spec"), Step::field("tls")], "tls")?;
-        let entry = json!({"hosts": [hostname], "secretName": secret});
+        let entry = to_json(&IngressTLS {
+            hosts: Some(vec![hostname.to_owned()]),
+            secret_name: Some(secret),
+        })?;
         operations.push(if current.pointer("/spec/tls").is_some() {
             add("/spec/tls/-", entry)
         } else {
@@ -1593,6 +1647,10 @@ impl<'a> Planner<'a> {
     }
 
     /// The route object `route`, its metadata and the Services it routes to.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn route(
         &self,
         route: &RouteRef,
@@ -1607,12 +1665,27 @@ impl<'a> Planner<'a> {
                 .find(|i| named(&i.metadata))
                 .map(to_json)
                 .transpose()?,
-            RouteKind::HttpRoute => self
-                .input
-                .http_routes
-                .iter()
-                .find(|o| named(&metadata(o)))
-                .cloned(),
+            RouteKind::HttpRoute => {
+                let found = self.input.http_routes.iter().find(|r| named(&r.metadata));
+                if let Some(unread) = found.filter(|r| !r.spec_reads()) {
+                    return Err(error(
+                        ErrorKind::Invalid,
+                        "unreadable_route",
+                        format!(
+                            "HTTPRoute {} does not read ({}), so Zeabur cannot change it. Fix the route with kubectl first.",
+                            route.name,
+                            unread
+                                .errors
+                                .iter()
+                                .flat_map(zeabur_model::Status::causes)
+                                .map(|c| c.field.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    ));
+                }
+                found.map(route_json)
+            }
         }
         .ok_or_else(|| {
             error(
@@ -1621,8 +1694,8 @@ impl<'a> Planner<'a> {
                 format!("There is no route named {}.", route.name),
             )
         })?;
-        let services = route.kind.services(&object);
-        let meta = metadata(&object);
+        let services = route.kind.services(&object)?;
+        let meta = meta_of(&object);
         Ok((object, meta, services))
     }
 
@@ -1632,8 +1705,6 @@ impl<'a> Planner<'a> {
         let behind = self.behind(&services);
         self.impact.extend(behind);
         let index = self.working(route.kind.target(&route.name), object);
-        let field = route.kind.hosts_field();
-        self.claim(index, &[Step::field("spec"), Step::field(field)], field)?;
         Ok(index)
     }
 
@@ -1646,6 +1717,7 @@ impl<'a> Planner<'a> {
                 format!("{to:?} is not a hostname."),
             )
         })?;
+        self.refuse_unreadable_routes("which hostnames it routes")?;
         if self.hostname_in_use(&to) {
             return Err(error(
                 ErrorKind::Conflict,
@@ -1654,7 +1726,8 @@ impl<'a> Planner<'a> {
             ));
         }
         let index = self.route_index(route)?;
-        let (operations, tls_changed) = route.kind.rename_host(&self.current(index), from, &to);
+        let (operations, tls_changed) =
+            backend(route.kind).rename_host(&self.current(index), from, &to)?;
         if operations.is_empty() {
             return Err(error(
                 ErrorKind::NotFound,
@@ -1681,7 +1754,7 @@ impl<'a> Planner<'a> {
             return self.delete_route(route, hostname);
         }
         let index = self.route_index(route)?;
-        let operations = route.kind.remove_host(&self.current(index), hostname);
+        let operations = backend(route.kind).remove_host(&self.current(index), hostname)?;
         if operations.is_empty() {
             return Err(error(
                 ErrorKind::NotFound,
@@ -1700,7 +1773,7 @@ impl<'a> Planner<'a> {
             Some(working) => working.current.clone(),
             None => self.route(route)?.0,
         };
-        Ok(route.kind.is_last_host(&current, hostname))
+        backend(route.kind).is_last_host(&current, hostname)
     }
 
     /// Deletes `route`, whose last hostname is `hostname`. The garbage collector deletes the
@@ -1723,44 +1796,10 @@ impl<'a> Planner<'a> {
         let object = workload_json(found)?;
         let target = workload_target(found);
         let now = self.input.now.to_owned();
-        if reference.kind == WorkloadKind::Job {
-            // A Job's pod template cannot change after creation:
-            // https://kubernetes.io/docs/concepts/workloads/controllers/job/#pod-template
-            return Err(error(
-                ErrorKind::Invalid,
-                "immutable_field",
-                "A Job cannot be restarted: its pod template cannot change. Run it again instead.",
-            ));
-        }
         let index = self.working(target, object);
-        let template = reference.kind.pod_template_path();
-        let current = self.current(index);
-        let mut metadata: Vec<&str> = template.to_vec();
+        let mut metadata: Vec<&str> = reference.kind.pod_template_path().to_vec();
         metadata.push("metadata");
-        let metadata_pointer = pointer(&metadata);
-        let mut annotation = metadata.clone();
-        annotation.extend(["annotations", RESTARTED_AT]);
-        let annotation_pointer = pointer(&annotation);
-        let operations = match current.pointer(&metadata_pointer) {
-            None => vec![add(
-                &metadata_pointer,
-                json!({"annotations": {RESTARTED_AT: now}}),
-            )],
-            Some(meta) if meta.get("annotations").is_none() => vec![add(
-                &format!("{metadata_pointer}/annotations"),
-                json!({RESTARTED_AT: now}),
-            )],
-            // Restarted before: the value it had is tested, then replaced.
-            Some(_) => current.pointer(&annotation_pointer).map_or_else(
-                || vec![add(&annotation_pointer, json!(now))],
-                |before| {
-                    vec![
-                        test(&annotation_pointer, before.clone()),
-                        replace(&annotation_pointer, json!(now)),
-                    ]
-                },
-            ),
-        };
+        let operations = restarted_at(&self.current(index), &metadata, &now);
         self.patch(index, operations)
     }
 
@@ -1768,19 +1807,47 @@ impl<'a> Planner<'a> {
         for reference in std::mem::take(&mut self.restarts) {
             self.restart(&reference)?;
         }
-        let mut objects = Vec::new();
-        for working in self.objects {
+        let mut objects: Vec<PlannedObject> = Vec::new();
+        for (index, working) in self.objects.into_iter().enumerate() {
+            // Each write is dry-run alone, so two of one object both pass it.
+            if objects.iter().any(|o| o.target == working.target) {
+                let target = &working.target;
+                return Err(error(
+                    ErrorKind::BadRequest,
+                    "duplicate_object",
+                    format!("{} {} is in the plan twice.", target.kind, target.name),
+                ));
+            }
+            let merge = self.merges.remove(&index);
+            let keys = self.keys.remove(&index);
+            if (merge.is_some() || keys.is_some())
+                && (working.deleted || !working.operations.is_empty() || working.original.is_none())
+            {
+                return Err(error(
+                    ErrorKind::BadRequest,
+                    "secret_changed_twice",
+                    format!(
+                        "Secret {} has key changes and another change; plan them apart.",
+                        working.target.name
+                    ),
+                ));
+            }
             let resource_version = working
                 .original
                 .as_ref()
-                .and_then(|o| o.pointer("/metadata/resourceVersion"))
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+                .and_then(|o| meta_of(o).resource_version);
             if working.deleted {
                 objects.push(crate::delete::deletion(working)?);
                 continue;
             }
-            let write = if working.original.is_none() {
+            let after_from_dry_run = keys.is_some();
+            let write = if let Some(merge) = merge {
+                Write::MergePatch { body: merge.body() }
+            } else if let Some(keys) = keys {
+                let mut operations = keys.operations();
+                operations.splice(0..0, precondition(working.original.as_ref()));
+                Write::Patch { operations }
+            } else if working.original.is_none() {
                 Write::Create {
                     body: working.current.clone(),
                 }
@@ -1805,11 +1872,16 @@ impl<'a> Planner<'a> {
                 before,
                 after,
                 changes,
-                owners: working.owners,
+                owners: Vec::new(),
                 resource_version,
                 write,
+                fills: self.fills.remove(&index).unwrap_or_default(),
+                conflicts: Vec::new(),
                 change,
+                warnings: Vec::new(),
+                raw_before: working.original,
                 raw_after: working.current,
+                after_from_dry_run,
             });
         }
         Ok(Plan {
@@ -1822,17 +1894,19 @@ impl<'a> Planner<'a> {
 
 /// The `test` that pins a patch to the object its plan read.
 ///
-/// An object with `metadata.generation` is pinned by it: the server raises the generation on
-/// every change to its spec, and only then [k8s-conventions-metadata], so a controller writing
-/// the object's status (which bumps `resourceVersion` every few seconds during a rollout
-/// [k8s-status-subresource]) does not make the plan stale, while any edit someone else makes to
-/// the spec does. Every value the patch replaces or removes is tested as well, which covers
-/// edits to metadata. An object without a generation (a ConfigMap, a Secret) is pinned by its
-/// `resourceVersion` [k8s-resource-version].
+/// An object with `metadata.generation` is pinned by it, as the server raises it only when the spec
+/// changes [k8s-conventions-metadata], so a controller writing status [k8s-status-subresource] does
+/// not make the plan stale. Every value the patch replaces or removes is tested as well. An object
+/// without a generation is pinned by its `resourceVersion` [k8s-resource-version].
 ///
 /// [k8s-conventions-metadata]: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#metadata
 /// [k8s-status-subresource]: https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/#status-subresource
 /// [k8s-resource-version]: https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn precondition(original: Option<&Value>) -> Option<Value> {
     let original = original?;
     if let Some(generation) = original
@@ -1849,23 +1923,46 @@ fn precondition(original: Option<&Value>) -> Option<Value> {
 
 /// `object` as a person may see it: the YAML view's trimming and hiding
 /// ([`zeabur_graph::manifest::clean`]), so a plan and the object's page show the same text.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub(crate) fn shown(object: &Value) -> Value {
     zeabur_graph::manifest::clean(object)
 }
 
 /// A shown object as the object's YAML view writes it ([`zeabur_graph::manifest::to_yaml`]).
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub(crate) fn yaml(object: Option<&Value>) -> Option<String> {
     object.and_then(|o| zeabur_graph::manifest::to_yaml(o).ok())
 }
 
-pub(crate) fn array(object: &Value, path: &str) -> Vec<Value> {
+/// `route` as the plan's working object: the object as listed, with the `apiVersion` and `kind`
+/// that a list leaves out of its items, and every field Zeabur does not read.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
+pub(crate) fn route_json(route: &httproutes::HttpRoute) -> Value {
+    let mut object = route.raw.clone();
+    if let Some(fields) = object.as_object_mut() {
+        fields.insert(
+            "apiVersion".to_owned(),
+            json!(format!("{GATEWAY_GROUP}/v1")),
+        );
+        fields.insert("kind".to_owned(), json!("HTTPRoute"));
+    }
     object
-        .pointer(path)
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default()
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub(crate) fn to_json<T: serde::Serialize>(object: &T) -> Result<Value, PlanError> {
     serde_json::to_value(object)
         .map_err(|e| error(ErrorKind::Invalid, "unreadable_object", e.to_string()))
@@ -1903,6 +2000,10 @@ pub(crate) fn container_at(
     Ok((name, position))
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub(crate) fn workload_json(workload: Workload<'_>) -> Result<Value, PlanError> {
     match workload {
         Workload::CronJob(o) => to_json(o),
@@ -1926,15 +2027,6 @@ pub(crate) fn workload_target(workload: Workload<'_>) -> Target {
     }
 }
 
-/// The metadata of an object read as JSON; empty when it has none that reads.
-fn metadata(object: &Value) -> ObjectMeta {
-    object
-        .get("metadata")
-        .cloned()
-        .and_then(|m| serde_json::from_value(m).ok())
-        .unwrap_or_default()
-}
-
 pub(crate) fn ingress_target(name: &str) -> Target {
     Target::of::<Ingress>(name)
 }
@@ -1948,48 +2040,153 @@ pub(crate) fn http_route_target(name: &str) -> Target {
     }
 }
 
-/// The `managedFields` steps of a workload's pod spec.
-pub(crate) fn pod_spec_steps(kind: WorkloadKind) -> Vec<Step> {
-    kind.pod_template_path()
-        .iter()
-        .chain(&["spec"])
-        .map(|n| Step::field(n))
-        .collect()
+/// The operations that set [`RESTARTED_AT`] to `now` in the metadata at `metadata`, testing the
+/// value it had when it was set before.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
+fn restarted_at(object: &Value, metadata: &[&str], now: &str) -> Vec<Value> {
+    let metadata_pointer = pointer(metadata);
+    let mut annotation = metadata.to_vec();
+    annotation.extend(["annotations", RESTARTED_AT]);
+    let annotation_pointer = pointer(&annotation);
+    match object.pointer(&metadata_pointer) {
+        None => vec![add(
+            &metadata_pointer,
+            json!({"annotations": {RESTARTED_AT: now}}),
+        )],
+        Some(meta) if meta.get("annotations").is_none() => vec![add(
+            &format!("{metadata_pointer}/annotations"),
+            json!({RESTARTED_AT: now}),
+        )],
+        Some(_) => object.pointer(&annotation_pointer).map_or_else(
+            || vec![add(&annotation_pointer, json!(now))],
+            |before| {
+                vec![
+                    test(&annotation_pointer, before.clone()),
+                    replace(&annotation_pointer, json!(now)),
+                ]
+            },
+        ),
+    }
 }
 
-/// What pins each object a plan writes, by `kind/name`, for the token.
-///
-/// The pin of a patch is the generation when the object has one, else its `resourceVersion`
-/// (the patch's first `test`), so a status write between plan and apply does not make the plan
-/// stale. The pin of a deletion is its `resourceVersion`, the precondition kube-apiserver checks
-/// (it has none on the generation).
-#[must_use]
-pub fn versions(plan: &Plan) -> BTreeMap<String, String> {
-    plan.objects
-        .iter()
-        .filter_map(|o| {
-            let pin = match &o.write {
-                Write::Patch { operations } => operations.first().and_then(|op| {
-                    let path = op.get("path")?.as_str()?;
-                    let value = op.get("value")?;
-                    (op.get("op")?.as_str()? == "test"
-                        && (path == "/metadata/generation" || path == "/metadata/resourceVersion"))
-                        .then(|| format!("{path}={value}"))
-                }),
-                Write::Delete {
-                    resource_version, ..
-                } => Some(format!(
-                    "/metadata/resourceVersion={}",
-                    json!(resource_version)
-                )),
-                Write::EphemeralContainers { operations } => operations.first().and_then(|op| {
-                    let value = op.get("value")?;
-                    (op.get("path")?.as_str()? == "/metadata/uid")
-                        .then(|| format!("/metadata/uid={value}"))
-                }),
-                Write::Create { .. } => None,
-            };
-            pin.map(|pin| (format!("{}/{}", o.target.kind, o.target.name), pin))
-        })
-        .collect()
+#[cfg(test)]
+mod class_tests {
+    use zeabur_model::{WorkloadKind, WorkloadRef};
+
+    use super::class_of;
+    use crate::change::{AddDomainChange, Change, ChangeReads, PlanClass};
+    use crate::checks::ResourceRef;
+
+    fn restart() -> Change {
+        Change::Restart {
+            workload: WorkloadRef {
+                kind: WorkloadKind::Deployment,
+                name: "web".to_owned(),
+            },
+        }
+    }
+
+    fn resource(group: &str, resource: &str) -> ResourceRef {
+        ResourceRef {
+            group: group.to_owned(),
+            version: "v1".to_owned(),
+            resource: resource.to_owned(),
+        }
+    }
+
+    fn delete(resource: ResourceRef, owned: bool) -> Change {
+        Change::Delete {
+            resource,
+            name: "web".to_owned(),
+            resource_version: None,
+            owned,
+            with: None,
+        }
+    }
+
+    #[test]
+    fn a_change_planned_alone_is_refused_with_others_by_its_class() {
+        let debug = Change::DebugContainer {
+            pod: "web-1".to_owned(),
+            container: None,
+        };
+        for (first, code) in [
+            (Change::Adopt, "namespace_change_alone"),
+            (
+                Change::CreateProject { display_name: None },
+                "create_project_alone",
+            ),
+            (Change::DeleteProject, "delete_project_alone"),
+            (Change::ForceDeleteProject, "delete_project_alone"),
+            (debug, "terminal_change_alone"),
+            (Change::ClusterTools, "terminal_change_alone"),
+        ] {
+            let mixed = class_of(&[first.clone(), restart()]).unwrap_err();
+            assert_eq!(mixed.code, code, "{first:?}");
+            assert_eq!(
+                class_of(std::slice::from_ref(&first)).unwrap(),
+                first.class()
+            );
+        }
+    }
+
+    #[test]
+    fn changes_of_one_class_that_is_not_alone_are_planned_together() {
+        assert_eq!(
+            class_of(&[Change::Adopt, Change::Unadopt]).unwrap(),
+            PlanClass::Namespace
+        );
+        assert_eq!(
+            class_of(&[restart(), restart()]).unwrap(),
+            PlanClass::Objects
+        );
+        let twice = class_of(&[Change::ClusterTools, Change::ClusterTools]).unwrap_err();
+        assert_eq!(twice.code, "terminal_change_alone");
+    }
+
+    #[test]
+    fn only_a_request_that_adds_a_domain_reads_the_gateways() {
+        let add = Change::AddDomain(AddDomainChange {
+            workload: WorkloadRef {
+                kind: WorkloadKind::Deployment,
+                name: "web".to_owned(),
+            },
+            hostname: "shop.example.com".to_owned(),
+            certificate: None,
+            parent: None,
+        });
+        assert!(ChangeReads::of(&[restart(), add]).gateways);
+        assert!(!ChangeReads::of(&[restart()]).gateways);
+    }
+
+    #[test]
+    fn an_edit_reads_the_config_reloader_only_for_a_configmap_or_secret() {
+        let edit = |resource| Change::Edit {
+            resource,
+            name: "web".to_owned(),
+            yaml: String::new(),
+            spec_only: false,
+        };
+        assert!(edit(resource("", "secrets")).reads().config_reload);
+        assert!(!edit(resource("apps", "deployments")).reads().config_reload);
+    }
+
+    #[test]
+    fn deleting_with_what_it_owns_reads_replica_sets_for_a_workload_and_made_objects_otherwise() {
+        let workload = delete(resource("apps", "statefulsets"), true).reads();
+        assert!(workload.replica_sets && !workload.made);
+        let database = delete(resource("example.com", "databases"), true).reads();
+        assert!(database.made && !database.replica_sets);
+        let alone = delete(resource("apps", "statefulsets"), false).reads();
+        assert_eq!(alone, ChangeReads::default());
+        assert!(
+            delete(resource("apps", "deployments"), false)
+                .reads()
+                .replica_sets
+        );
+    }
 }

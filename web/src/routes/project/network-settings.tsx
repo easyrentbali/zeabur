@@ -2,20 +2,18 @@ import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
 import type { Schemas } from "@/api/client"
+import * as zeabur from "@/api/zeabur"
 import { projectQuery, projectsQuery } from "@/api/queries"
+import { Problem } from "@/components/problem"
 import { GateTip, useGates } from "@/components/gate"
 import { usePlanner } from "@/components/plan/planner"
 import { useT } from "@/i18n"
-import type { Gate } from "@/model/rights"
-import { allowFrom, networkPolicies, projectPolicy } from "@/model/isolation"
+import type { Gate } from "@/components/gate"
 import { Button } from "@zeabur-oss/design-system/components/button"
-import { Card, CardRow, SectionLabel } from "@zeabur-oss/design-system/components/card"
+import { SettingRow, SettingRows } from "@/components/settings-rows"
 import { Select } from "@zeabur-oss/design-system/components/select"
 
-// A plan's `create` takes any object.
-const asObject = (object: object) => object as Record<string, never>
-
-type Planner = ReturnType<typeof usePlanner>
+type Ask = (title: string, changes: Promise<Schemas.Draft>) => void
 type Allowed = Schemas.NetworkPolicyAllowedNamespace
 
 /** Whether other projects can reach this one, and the projects let in. */
@@ -24,12 +22,17 @@ export function NetworkSettings({ project }: { project: string }) {
   const reach = useQuery(projectQuery(project)).data?.extensions?.networkPolicy
   const planner = usePlanner(project)
   const gate = useGates(project)("changeNetworkPolicies")
+  const [failure, setFailure] = useState<unknown>(undefined)
+  /** Plans the changes the server builds. */
+  const ask: Ask = (title, request) => {
+    setFailure(undefined)
+    void request.then(({ changes }) => planner.plan({ title, changes })).catch(setFailure)
+  }
   if (!reach) return null
   return (
     <section>
-      <SectionLabel>{t("network.title")}</SectionLabel>
-      <Card variant="list">
-        <CardRow
+      <SettingRows>
+        <SettingRow
           label={t("network.isolation")}
           description={reach.projectPolicy ? t("network.isolated") : t("network.open")}
         >
@@ -39,26 +42,24 @@ export function NetworkSettings({ project }: { project: string }) {
                 variant="outline"
                 size="sm"
                 onClick={() =>
-                  planner.plan({
-                    title: t("fix.isolateProject", project),
-                    changes: [{ op: "create", object: asObject(projectPolicy(project)) }],
-                  })
+                  ask(t("fix.isolateProject", project), zeabur.getIsolationChanges(project))
                 }
               >
                 {t("network.isolate")}
               </Button>
             </GateTip>
           )}
-        </CardRow>
+        </SettingRow>
         {reach.projectPolicy ? (
           <AllowedProjects
             project={project}
             allowed={reach.allowedNamespaces}
             gate={gate}
-            planner={planner}
+            ask={ask}
           />
         ) : null}
-      </Card>
+      </SettingRows>
+      {failure ? <Problem error={failure} /> : null}
       {planner.dialog}
     </section>
   )
@@ -68,12 +69,12 @@ function AllowedProjects({
   project,
   allowed,
   gate,
-  planner,
+  ask,
 }: {
   project: string
   allowed: Allowed[]
   gate: Gate
-  planner: Planner
+  ask: Ask
 }) {
   const t = useT()
   const projects = useQuery(projectsQuery).data?.items ?? []
@@ -84,7 +85,7 @@ function AllowedProjects({
   return (
     <>
       {allowed.map((a) => (
-        <CardRow
+        <SettingRow
           key={a.policy}
           label={<span translate="no">{a.namespace}</span>}
           description={t("network.allowedHint", a.policy)}
@@ -94,26 +95,26 @@ function AllowedProjects({
               variant="ghost"
               size="sm"
               onClick={() =>
-                planner.plan({
-                  title: t("network.disallowTitle", a.namespace, project),
-                  changes: [{ op: "delete", resource: networkPolicies, name: a.policy }],
-                })
+                ask(
+                  t("network.disallowTitle", a.namespace, project),
+                  zeabur.getDisallowChanges(project, { policy: a.policy }),
+                )
               }
             >
               {t("network.disallow")}
             </Button>
           </GateTip>
-        </CardRow>
+        </SettingRow>
       ))}
-      <CardRow
+      <SettingRow
         label={t("network.allow")}
         description={choices.length > 0 ? t("network.allowHint") : t("network.noOthers")}
         className="max-sm:items-stretch"
       >
         {choices.length > 0 ? (
-          <AllowPicker project={project} choices={choices} gate={gate} planner={planner} />
+          <AllowPicker project={project} choices={choices} gate={gate} ask={ask} />
         ) : null}
-      </CardRow>
+      </SettingRow>
     </>
   )
 }
@@ -122,12 +123,12 @@ function AllowPicker({
   project,
   choices,
   gate,
-  planner,
+  ask,
 }: {
   project: string
   choices: string[]
   gate: Gate
-  planner: Planner
+  ask: Ask
 }) {
   const t = useT()
   const [chosen, setChosen] = useState("")
@@ -148,10 +149,10 @@ function AllowPicker({
           variant="outline"
           size="sm"
           onClick={() =>
-            planner.plan({
-              title: t("network.allowTitle", pick, project),
-              changes: [{ op: "create", object: asObject(allowFrom(project, pick)) }],
-            })
+            ask(
+              t("network.allowTitle", pick, project),
+              zeabur.getAllowChanges(project, { from: pick }),
+            )
           }
         >
           {t("network.allowAction")}

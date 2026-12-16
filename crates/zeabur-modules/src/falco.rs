@@ -12,20 +12,32 @@
 //! write only its seconds within the minute, so a time before 2001 is replaced by the `evt.time`
 //! field when the rule outputs it.
 //!
+//! The fields read are in [`crd`].
+//!
 //! [sidekick-policyreport]: https://github.com/falcosecurity/falcosidekick/blob/2.35.0/outputs/policyreport.go
 
 use k8s_openapi::jiff::Timestamp;
 use serde::Serialize;
-use serde_json::Value;
 use utoipa::ToSchema;
+#[expect(
+    clippy::disallowed_types,
+    reason = "a module reads any kind through the generic list path"
+)]
 use zeabur_kube::DynamicObject;
-use zeabur_model::Origin;
+use zeabur_model::{ObjectReference, Status};
 
+use self::crd::{PolicyResult, Report};
 use crate::{Module, Read};
+
+pub mod crd;
+
+/// The `apiVersion` a policy report is read as, named in a gap.
+const VERSION: &str = "wgpolicyk8s.io/v1alpha2";
 
 /// The module.
 pub static MODULE: Module = Module {
     id: "falco",
+    component: Some("falco"),
     capability: "runtime-security",
     reads: &[POLICY_REPORTS, CLUSTER_POLICY_REPORTS],
     http: &[],
@@ -68,13 +80,13 @@ pub enum Severity {
 }
 
 impl Severity {
-    fn parse(text: &str) -> Self {
-        match text {
-            "critical" => Self::Critical,
-            "high" => Self::High,
-            "medium" => Self::Medium,
-            "low" => Self::Low,
-            _ => Self::Info,
+    const fn of(severity: Option<crd::Severity>) -> Self {
+        match severity {
+            Some(crd::Severity::Critical) => Self::Critical,
+            Some(crd::Severity::High) => Self::High,
+            Some(crd::Severity::Medium) => Self::Medium,
+            Some(crd::Severity::Low) => Self::Low,
+            Some(crd::Severity::Info | crd::Severity::Unknown) | None => Self::Info,
         }
     }
 }
@@ -88,9 +100,9 @@ pub struct Alert {
     pub rule: String,
     /// How serious Falco's rule says it is.
     pub severity: Severity,
-    /// When it happened, RFC 3339.
+    /// When it happened.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub time: Option<String>,
+    pub happened_at: Option<Timestamp>,
     /// The pod it concerns.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pod: Option<String>,
@@ -108,97 +120,132 @@ pub struct Alert {
     /// Falco's event source (`syscall`, `k8s_audit`).
     pub source: String,
     /// The report result it was read from.
-    pub origin: Origin,
+    pub origin: ObjectReference,
 }
 
-/// Falco's alerts in `objects` (policy reports, namespaced or cluster-wide), newest first.
+/// What a list of reports gives: the alerts, newest first, and the reports that did not read.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Alerts {
+    /// The alerts, newest first.
+    pub items: Vec<Alert>,
+    /// The reports that do not read as their kind, so their alerts are not known.
+    pub errors: Vec<Status>,
+}
+
+/// Falco's alerts in the namespaced `reports`, newest first.
+///
+/// A report that does not read as its kind is named in `errors`; the others still read.
+///
+/// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone, so one that
+/// does not read is named.
 #[must_use]
-pub fn alerts(objects: &[DynamicObject]) -> Vec<Alert> {
-    let mut alerts: Vec<Alert> = objects
-        .iter()
-        .flat_map(|object| {
-            let origin = Origin::complete(
-                &format!("{}/{}", POLICY_REPORTS.group, POLICY_REPORTS.version),
-                object
-                    .types
-                    .as_ref()
-                    .map_or("PolicyReport", |t| t.kind.as_str()),
-                object.metadata.namespace.as_deref(),
-                object.metadata.name.as_deref().unwrap_or_default(),
-            );
-            object
-                .data
-                .get("results")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .filter(|(_, result)| result.get("source").and_then(Value::as_str) == Some(SOURCE))
-                .map(move |(index, result)| {
-                    alert(
-                        result,
-                        origin.clone().with_field(format!("results[{index}]")),
-                    )
-                })
-        })
-        .collect();
-    alerts.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.rule.cmp(&b.rule)));
-    alerts
+#[expect(
+    clippy::disallowed_types,
+    reason = "takes the generic list (`crate::Reading::Objects`)"
+)]
+pub fn alerts(reports: &[DynamicObject]) -> Alerts {
+    collect("PolicyReport", reports)
 }
 
-fn alert(result: &Value, origin: Origin) -> Alert {
-    let text = |key: &str| {
-        result
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
+/// Falco's alerts in the cluster-wide `reports`, newest first.
+///
+/// A report that does not read as its kind is named in `errors`; the others still read.
+///
+/// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone, so one that
+/// does not read is named.
+#[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "takes the generic list (`crate::Reading::Objects`)"
+)]
+pub fn cluster_alerts(reports: &[DynamicObject]) -> Alerts {
+    collect("ClusterPolicyReport", reports)
+}
+
+/// Edge: takes the generic list ([`crate::Reading::Objects`]); each object reads alone, so one that
+/// does not read is named.
+#[expect(
+    clippy::disallowed_types,
+    reason = "takes the generic list (`crate::Reading::Objects`)"
+)]
+fn collect(kind: &str, reports: &[DynamicObject]) -> Alerts {
+    let mut items = Vec::new();
+    let mut gaps = Vec::new();
+    for object in reports {
+        let name = object.metadata.name.clone().unwrap_or_default();
+        let report = match serde_json::from_value::<Report>(object.data.clone()) {
+            Ok(report) => report,
+            Err(error) => {
+                gaps.push(Status::invalid_field(VERSION, kind, &name, "", &error));
+                continue;
+            }
+        };
+        let origin = ObjectReference::complete(
+            &format!("{}/{}", POLICY_REPORTS.group, POLICY_REPORTS.version),
+            kind,
+            object.metadata.namespace.as_deref(),
+            &name,
+        );
+        for (index, result) in report.results.iter().enumerate() {
+            if result.source.as_deref() == Some(SOURCE) {
+                items.push(alert(
+                    result,
+                    origin.clone().with_field(format!("results[{index}]")),
+                ));
+            }
+        }
+    }
+    items.sort_by(|a, b| {
+        b.happened_at
+            .cmp(&a.happened_at)
+            .then_with(|| a.rule.cmp(&b.rule))
+    });
+    Alerts {
+        items,
+        errors: gaps,
+    }
+}
+
+fn alert(result: &PolicyResult, origin: ObjectReference) -> Alert {
+    let filled = |text: Option<&String>| text.filter(|s| !s.is_empty()).cloned();
     let property = |key: &str| {
         result
-            .pointer(&format!("/properties/{}", key.replace('/', "~1")))
-            .and_then(Value::as_str)
+            .properties
+            .as_ref()
+            .and_then(|p| p.get(key))
             .filter(|s| !s.is_empty() && *s != "<NA>" && *s != "<nil>")
-            .map(str::to_owned)
+            .cloned()
     };
     let subject = result
-        .get("resources")
-        .and_then(Value::as_array)
-        .and_then(|r| r.first())
-        .filter(|r| r.get("kind").and_then(Value::as_str) == Some("Pod"))
-        .and_then(|r| r.get("name").and_then(Value::as_str))
-        .map(str::to_owned);
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.first())
+        .filter(|r| r.kind.as_deref() == Some("Pod"))
+        .and_then(|r| r.name.clone());
     Alert {
-        rule: text("rule").unwrap_or_default(),
-        severity: Severity::parse(&text("severity").unwrap_or_default()),
-        time: time(result).or_else(|| {
+        rule: result.rule.clone().unwrap_or_default(),
+        severity: Severity::of(result.severity),
+        happened_at: time(result).or_else(|| {
             property("evt.time")
                 .and_then(|ns| ns.parse::<i128>().ok())
                 .and_then(|ns| Timestamp::from_nanosecond(ns).ok())
-                .map(|t| t.to_string())
         }),
         pod: property("k8s.pod.name").or(subject),
         container: property("container.name"),
         command: property("proc.cmdline"),
         user: property("user.name"),
-        output: text("message").unwrap_or_default(),
-        source: text("policy").unwrap_or_default(),
+        output: filled(result.message.as_ref()).unwrap_or_default(),
+        source: result.policy.clone(),
         origin,
     }
 }
 
 /// The result's `timestamp`, unless it is too early to be an alert's (see the module docs).
-fn time(result: &Value) -> Option<String> {
+fn time(result: &PolicyResult) -> Option<Timestamp> {
     const EARLIEST: i64 = 1_000_000_000;
-    let seconds = result.pointer("/timestamp/seconds")?.as_i64()?;
-    let nanos = result
-        .pointer("/timestamp/nanos")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    (seconds >= EARLIEST)
-        .then(|| Timestamp::new(seconds, i32::try_from(nanos).unwrap_or(0)).ok())
-        .flatten()
-        .map(|t| t.to_string())
+    let timestamp = result.timestamp?;
+    let seconds = timestamp.seconds.filter(|s| *s >= EARLIEST)?;
+    Timestamp::new(seconds, timestamp.nanos.unwrap_or_default()).ok()
 }
 
 #[cfg(test)]
@@ -207,6 +254,8 @@ mod tests {
 
     use super::*;
 
+    type Value = serde_json::Value;
+
     fn report(results: &Value) -> DynamicObject {
         serde_json::from_value(json!({
             "apiVersion": "wgpolicyk8s.io/v1alpha2", "kind": "PolicyReport",
@@ -214,6 +263,10 @@ mod tests {
             "results": results,
         }))
         .unwrap()
+    }
+
+    fn items(report: DynamicObject) -> Vec<Alert> {
+        alerts(&[report]).items
     }
 
     /// A result as falcosidekick 2.35.0 wrote it on the k3s test cluster.
@@ -242,12 +295,12 @@ mod tests {
 
     #[test]
     fn a_result_gives_rule_severity_time_pod_container_and_command() {
-        let alerts = alerts(&[report(&json!([shadow_read()]))]);
+        let alerts = items(report(&json!([shadow_read()])));
         let alert = &alerts[0];
         assert_eq!(alert.rule, "Read sensitive file untrusted");
         assert_eq!(alert.severity, Severity::Medium);
         assert_eq!(
-            alert.time.as_deref(),
+            alert.happened_at.map(|t| t.to_string()).as_deref(),
             Some("2026-10-22T14:34:14.423441584Z")
         );
         assert_eq!(alert.pod.as_deref(), Some("talker-5896db5447-9fr5j"));
@@ -263,16 +316,16 @@ mod tests {
     fn a_seconds_within_the_minute_timestamp_gives_way_to_the_event_time() {
         let mut old = shadow_read();
         old["timestamp"] = json!({"seconds": 14, "nanos": 423_441_584});
-        let alerts = alerts(&[report(&json!([old]))]);
+        let alerts = items(report(&json!([old])));
         assert_eq!(
-            alerts[0].time.as_deref(),
+            alerts[0].happened_at.map(|t| t.to_string()).as_deref(),
             Some("2026-10-22T14:34:14.423441584Z")
         );
         old["properties"]
             .as_object_mut()
             .unwrap()
             .remove("evt.time");
-        assert_eq!(super::alerts(&[report(&json!([old]))])[0].time, None);
+        assert_eq!(items(report(&json!([old])))[0].happened_at, None);
     }
 
     #[test]
@@ -282,7 +335,7 @@ mod tests {
         later["severity"] = json!("low");
         later["timestamp"]["seconds"] = json!(1_792_679_700_i64);
         let kyverno = json!({"policy": "require-labels", "rule": "check", "source": "kyverno", "result": "fail"});
-        let alerts = alerts(&[report(&json!([shadow_read(), kyverno, later]))]);
+        let alerts = items(report(&json!([shadow_read(), kyverno, later])));
         let rules: Vec<&str> = alerts.iter().map(|a| a.rule.as_str()).collect();
         assert_eq!(
             rules,
@@ -297,12 +350,76 @@ mod tests {
 
     #[test]
     fn missing_fields_are_absent_not_placeholders() {
-        let alerts = alerts(&[report(&json!([{
-            "rule": "Contact K8S API Server From Container", "source": "Falco", "severity": "high",
+        let alerts = items(report(&json!([{
+            "rule": "Contact K8S API Server From Container", "policy": "syscall", "source": "Falco",
+            "severity": "high",
             "properties": {"container.name": "<NA>"}
-        }]))]);
+        }])));
         assert_eq!(alerts[0].container, None);
         assert_eq!(alerts[0].pod, None);
         assert_eq!(alerts[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn a_report_that_does_not_read_is_named_and_the_others_still_read() {
+        let bad = |results: Value| {
+            let mut object = report(&results);
+            object.metadata.name = Some("bad".to_owned());
+            object
+        };
+        let found = alerts(&[
+            bad(json!(["not an object"])),
+            bad(json!([{"rule": "No policy", "source": "Falco"}])),
+            bad(json!([{"policy": "syscall", "source": "Falco", "timestamp": "yesterday"}])),
+            report(
+                &json!([{"rule": "Terminal shell in container", "policy": "syscall",
+                "source": "Falco", "severity": "low", "properties": {"user.name": "root"}}]),
+            ),
+        ]);
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(found.items[0].user.as_deref(), Some("root"));
+        assert_eq!(found.errors.len(), 3);
+        assert!(
+            found
+                .errors
+                .iter()
+                .all(|e| e.details.as_ref().map(|d| d.name.as_str()) == Some("bad"))
+        );
+    }
+
+    #[test]
+    fn a_report_with_no_results_has_no_alerts_and_no_gap() {
+        let empty = serde_json::from_value(json!({
+            "apiVersion": "wgpolicyk8s.io/v1alpha2", "kind": "PolicyReport",
+            "metadata": {"name": "falco-policy-report", "namespace": "shop"}
+        }))
+        .unwrap();
+        let found = alerts(&[empty]);
+        assert_eq!((found.items, found.errors), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn the_examples_of_the_pinned_commit_read() {
+        for object in serde_saphyr::from_multiple::<DynamicObject>(include_str!(
+            "../fixtures/upstream/policy-report-ed0ca5a/sample-falco-policy.yaml"
+        ))
+        .unwrap()
+        {
+            // The sample sets no `source`, so none of its results is falcosidekick's.
+            let found = alerts(&[object]);
+            assert_eq!(found.items, []);
+            assert_eq!(found.errors, []);
+        }
+    }
+
+    #[test]
+    fn extra_fields_and_a_new_severity_still_read() {
+        let alerts = items(report(&json!([{
+            "rule": "New rule", "policy": "syscall", "source": "Falco",
+            "severity": "catastrophic", "result": "maybe", "futureField": {"a": 1},
+            "resources": [{"kind": "Pod", "name": "p", "uid": "x"}]
+        }])));
+        assert_eq!(alerts[0].severity, Severity::Info);
+        assert_eq!(alerts[0].pod.as_deref(), Some("p"));
     }
 }

@@ -177,6 +177,91 @@ mod tests {
         assert_eq!(files["mounts"][4]["lost"], "restart");
     }
 
+    /// A container that keeps crashing still shows its mounts, so the Secret key that breaks its
+    /// start can be found and edited; browsing waits until it runs.
+    #[tokio::test]
+    async fn a_crashing_container_still_shows_what_it_mounts() {
+        let mut crashing = serde_json::to_value(pod()).unwrap();
+        crashing["spec"]["containers"][0]["volumeMounts"] = json!([
+            {"name": "db", "mountPath": "/etc/app/config.yaml", "subPath": "config.yaml"}
+        ]);
+        crashing["status"]["containerStatuses"][0]["state"] =
+            json!({"waiting": {"reason": "CrashLoopBackOff"}});
+        let cluster = MemoryCluster::new(State {
+            objects: BTreeMap::from([(
+                "shop".to_owned(),
+                NamespaceObjects {
+                    namespace: "shop".to_owned(),
+                    pods: vec![serde_json::from_value(crashing).unwrap()],
+                    ..NamespaceObjects::default()
+                },
+            )]),
+            ..State::default()
+        });
+        let app = app(&cluster);
+        let (status, files) = send(&app, "GET", BASE, None).await;
+        assert_eq!(status, StatusCode::OK, "{files}");
+        assert_eq!(
+            files["reader"],
+            json!({"kind": "notRunning", "reason": "CrashLoopBackOff"})
+        );
+        let mount = &files["mounts"][0];
+        assert_eq!(mount["path"], "/etc/app/config.yaml");
+        assert_eq!(mount["kind"], "secret");
+        assert_eq!(mount["object"], "db-credentials");
+        assert_eq!(mount["subPath"], "config.yaml");
+
+        let (status, _) = list(&app, "/etc/app").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    /// A ConfigMap key mounted with `subPath` is a file: it opens as that file, not as a folder.
+    #[tokio::test]
+    async fn a_file_mounted_with_sub_path_is_a_file() {
+        let mut nginx = serde_json::to_value(pod()).unwrap();
+        nginx["spec"]["containers"][0]["volumeMounts"] = json!([
+            {"name": "config", "mountPath": "/config"},
+            {"name": "config", "mountPath": "/etc/nginx/nginx.conf", "subPath": "nginx.conf"}
+        ]);
+        let mut files = files();
+        files.file("/etc/nginx/nginx.conf", "events {}\n");
+        let cluster = MemoryCluster::new(State {
+            objects: BTreeMap::from([(
+                "shop".to_owned(),
+                NamespaceObjects {
+                    namespace: "shop".to_owned(),
+                    pods: vec![serde_json::from_value(nginx).unwrap()],
+                    ..NamespaceObjects::default()
+                },
+            )]),
+            files: BTreeMap::from([("shop/web-1".to_owned(), files)]),
+            ..State::default()
+        });
+        let app = app(&cluster);
+        let (status, files) = send(&app, "GET", BASE, None).await;
+        assert_eq!(status, StatusCode::OK, "{files}");
+        let mounts: Vec<(&str, bool)> = files["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["path"].as_str().unwrap(), m["file"].as_bool().unwrap()))
+            .collect();
+        assert_eq!(
+            mounts,
+            [
+                ("/config", false),
+                ("/etc/nginx/nginx.conf", true),
+                ("/", false)
+            ]
+        );
+        assert_eq!(files["mounts"][1]["object"], "web-config");
+
+        let uri = format!("{BASE}/preview?{}", query("/etc/nginx/nginx.conf"));
+        let (status, preview) = send(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(preview["text"], "events {}\n");
+    }
+
     /// Odd names arrive whole: spaces, a line break, a leading dash, unicode, shell syntax.
     #[tokio::test]
     async fn a_folder_lists_folders_first_and_keeps_odd_names_whole() {

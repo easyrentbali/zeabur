@@ -7,14 +7,12 @@ use zeabur_kube::{Cluster, ClusterError, WriteBody, WriteRequest};
 /// The problem for a refused write of `target`, reading the object again when kube-apiserver
 /// answers `422`.
 ///
-/// kube-apiserver answers a failed JSON Patch `test` with `422 Invalid` [k8s-patch-handler], the
-/// same code and reason as any invalid object, and its message is not an interface. So on a
-/// `422` to a patch, the object is read again and the patch's `test` operations are checked
-/// against it: if one no longer holds, the object moved on since the plan and the answer is
-/// `409`; if all hold, the `422` is a real validation error and passes through. Only when the
-/// object cannot be read is the message consulted ([`write_problem`]). A `403` or a webhook's
-/// `400` from admission becomes `quota-exceeded` or `policy-denied`
-/// ([`crate::projects::writes::admission`]).
+/// A failed JSON Patch `test` is answered `422 Invalid` like any invalid object
+/// [k8s-patch-handler], and its message is not an interface. So on a `422` to a patch, its `test`
+/// operations are checked against the object read again: one that no longer holds is a `409`,
+/// otherwise the `422` passes through. Only when the object cannot be read is the message consulted
+/// ([`write_problem`]). A `403` or a webhook's `400` from admission becomes `quota-exceeded` or
+/// `policy-denied` ([`crate::projects::writes::admission`]).
 ///
 /// [k8s-patch-handler]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go
 pub(super) async fn refused(
@@ -42,7 +40,7 @@ pub(super) async fn refused(
         if let Ok(Some(current)) = cluster.get_object(&resource, namespace, &target.name).await
             && let Ok(current) = serde_json::to_value(&current)
         {
-            return if tests_hold(operations, &current) {
+            return if crate::writes::tests_hold(operations, &current) {
                 error.into_problem(&format!("{} {}", target.kind, target.name))
             } else {
                 moved_on(target)
@@ -87,51 +85,26 @@ async fn ephemeral_containers_off(
     problem
 }
 
-/// Whether every `test` operation of a JSON Patch holds on `object`: the value at its path equals
-/// the one it names [rfc6902-test].
-///
-/// [rfc6902-test]: https://www.rfc-editor.org/rfc/rfc6902#section-4.6
-pub(super) fn tests_hold(operations: &serde_json::Value, object: &serde_json::Value) -> bool {
-    operations.as_array().is_none_or(|operations| {
-        operations
-            .iter()
-            .filter(|op| op.get("op").and_then(serde_json::Value::as_str) == Some("test"))
-            .all(|op| {
-                let path = op
-                    .get("path")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
-                object.pointer(path) == op.get("value")
-            })
-    })
-}
-
-/// The `409` for an object that changed after its plan was made.
+/// The `409` for an object that changed after its plan was made: one of the plan's
+/// preconditions failed.
 pub(super) fn moved_on(target: &zeabur_plan::Target) -> Problem {
+    let what = format!("{} {}", target.kind, target.name);
     let mut problem = Problem::new(
-        Kind::Conflict,
-        format!(
-            "{} {} changed after the plan was made.",
-            target.kind, target.name
-        ),
+        Kind::Changed,
+        format!("{what} changed after the plan was made."),
     );
-    problem.fix_for_occasion(
-        "Make the plan again: it will start from the object as it is now.",
-        zeabur_core::message::Message::new("problem.conflict.fix.review"),
-    );
+    problem.summary = problem.summary.with("name", &what);
     problem
 }
 
 /// The problem for a refused write of `target`.
 ///
-/// A plan's preconditions failing means the object moved on since the plan was made, whichever
-/// way kube-apiserver says it: `409 Conflict` (a `resourceVersion` mismatch), `409
-/// AlreadyExists` (a name taken since), or a `422` that names no invalid field, which is how a
-/// JSON Patch that does not apply (a failed `test`, a `remove` of a path that is gone) is
-/// answered [k8s-patch]; older servers put the JSON Patch library's "test failed" in the
-/// message. All are `409` here, with the fix to plan again. A `422` that names a field is the
-/// result being invalid, and stays as kube-apiserver gave it. `429` and other refusals pass through
-/// as kube-apiserver gave them (a `429` with its `Retry-After`); a `403` also names the request
+/// A create whose name is taken is answered `409 AlreadyExists`: the object is named as existing,
+/// whoever made it, since a plan made again would create it again. A plan's other preconditions
+/// failing means the object moved on since the plan: `409 Conflict`, or a `422` that names no
+/// invalid field, which is how a JSON Patch that does not apply is answered [k8s-patch]. Both are
+/// `changed` here, with the fix to plan again. A `422` that names a field stays as kube-apiserver
+/// gave it, as do `429` (with its `Retry-After`) and other refusals. A `403` also names the request
 /// that was refused ([`denied`]).
 ///
 /// [k8s-patch]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go
@@ -140,11 +113,21 @@ pub(super) fn write_problem(
     target: &zeabur_plan::Target,
     write: &WriteRequest,
 ) -> Problem {
+    if let ClusterError::Status(status) = &error
+        && status.code == 409
+        && status.reason == "AlreadyExists"
+    {
+        return Problem {
+            kubernetes: Some(status.clone()),
+            ..super::creations::already_exist(
+                &format!("{} {}", target.kind, target.name),
+                &write.target.namespace,
+            )
+        };
+    }
     let changed = match &error {
         ClusterError::Status(status) => {
-            status.code == 409
-                || (status.code == 422
-                    && (!status.names_invalid_field || status.message.contains("test failed")))
+            status.code == 409 || (status.code == 422 && !status.names_invalid_field())
         }
         ClusterError::Transport(_) | ClusterError::Decode(_) | ClusterError::InvalidName(_) => {
             false
@@ -161,38 +144,37 @@ pub(super) fn write_problem(
 }
 
 /// `write` as kube-apiserver's authorizers see it [k8s-authz]: a creation is a `create` of the
-/// collection, which names no object; a JSON Patch is a `patch` of the object, a deletion a
-/// `delete` of it, and a debug container a `patch` of the pod's `ephemeralcontainers`
+/// collection, which names no object; a JSON Patch or a merge patch is a `patch` of the object, a
+/// deletion a `delete` of it, and a debug container a `patch` of the pod's `ephemeralcontainers`
 /// subresource. A cluster-scoped object (the project's Namespace) names no namespace.
 ///
 /// [k8s-authz]: https://kubernetes.io/docs/reference/access-authn-authz/authorization/#determine-the-request-verb
 pub(super) fn denied(write: &WriteRequest) -> Denied {
     let target = &write.target;
     let (verb, name, subresource) = match write.body {
-        WriteBody::Create(_) => ("create", None, ""),
-        WriteBody::JsonPatch(_) => ("patch", Some(target.name.clone()), ""),
+        WriteBody::Create(_) | WriteBody::CreateAs { .. } => ("create", None, ""),
+        WriteBody::JsonPatch(_)
+        | WriteBody::MergePatch(_)
+        | WriteBody::Apply(_)
+        | WriteBody::ApplyAs { .. } => ("patch", Some(target.name.as_str()), ""),
         WriteBody::EphemeralContainers(_) => {
-            ("patch", Some(target.name.clone()), "/ephemeralcontainers")
+            ("patch", Some(target.name.as_str()), "/ephemeralcontainers")
         }
-        WriteBody::Delete(_) => ("delete", Some(target.name.clone()), ""),
+        WriteBody::Delete(_) => ("delete", Some(target.name.as_str()), ""),
     };
-    Denied {
-        verb: verb.to_owned(),
-        group: target
-            .api_version
-            .rsplit_once('/')
-            .map_or("", |(group, _)| group)
-            .to_owned(),
-        resource: format!("{}{subresource}", target.plural),
+    Denied::new(
+        verb,
+        &target.resource().group,
+        &format!("{}{subresource}", target.plural),
+        target.namespace(),
         name,
-        namespace: (!target.namespace.is_empty()).then(|| target.namespace.clone()),
-    }
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use zeabur_core::problem::{Denied, Kind, KubernetesStatus};
+    use zeabur_core::problem::{Denied, Kind, Status};
     use zeabur_kube::{ClusterError, WriteBody, WriteRequest};
 
     use crate::projects::writes::write_request;
@@ -224,14 +206,16 @@ mod tests {
     }
 
     fn answer(code: u16, reason: &str, message: &str) -> ClusterError {
-        ClusterError::Status(KubernetesStatus::new(code, reason, message))
+        ClusterError::Status(Status::new(code, reason, message))
     }
 
     fn invalid_field(message: &str) -> ClusterError {
-        ClusterError::Status(KubernetesStatus {
-            names_invalid_field: true,
-            ..KubernetesStatus::new(422, "Invalid", message)
-        })
+        ClusterError::Status(Status::new(422, "Invalid", message).with_details(
+            zeabur_core::problem::StatusDetails {
+                name: "web".to_owned(),
+                ..zeabur_core::problem::StatusDetails::default()
+            },
+        ))
     }
 
     #[test]
@@ -242,20 +226,42 @@ mod tests {
                 "Invalid",
                 "the server rejected our request due to an error in our request",
             ),
-            invalid_field("testing value /metadata/resourceVersion failed: test failed"),
             answer(409, "Conflict", "the object has been modified"),
-            answer(409, "AlreadyExists", "ingresses \"web\" already exists"),
         ] {
             let problem = write_problem(error, &target());
-            assert_eq!(problem.kind, Kind::Conflict, "{problem:?}");
-            assert!(problem.fix.contains("plan again"), "{problem:?}");
+            assert_eq!(problem.kind, Kind::Changed, "{problem:?}");
+            assert_eq!(problem.summary.params["name"], "Deployment web");
         }
+    }
+
+    /// A name taken by an object nobody planned around, such as one left by kubectl, is named as
+    /// existing: planning again would not help.
+    #[test]
+    fn a_taken_name_says_the_object_exists() {
+        let create = WriteRequest {
+            body: WriteBody::Create(json!({})),
+            ..patch()
+        };
+        let problem = super::write_problem(
+            answer(409, "AlreadyExists", "deployments \"web\" already exists"),
+            &target(),
+            &create,
+        );
+        assert_eq!(problem.kind, Kind::AlreadyExists);
+        assert_eq!(problem.summary.key, "problem.summary.already-exists");
+        assert_eq!(problem.summary.params["objects"], "Deployment web");
+        assert_eq!(problem.summary.params["namespace"], "shop");
+        assert!(!problem.detail.contains("changed"), "{problem:?}");
+        assert_eq!(
+            problem.kubernetes.map(|k| k.message),
+            Some("deployments \"web\" already exists".to_owned())
+        );
     }
 
     #[test]
     fn other_refusals_keep_kube_apiservers_answer() {
         let invalid = write_problem(invalid_field("spec.replicas: Invalid value"), &target());
-        assert_ne!(invalid.kind, Kind::Conflict);
+        assert_ne!(invalid.kind, Kind::Changed);
         let busy = write_problem(
             answer(429, "TooManyRequests", "too many requests"),
             &target(),

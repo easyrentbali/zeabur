@@ -4,14 +4,14 @@ import { useEffect, useRef, useState } from "react"
 import { isStatus } from "@/api/client"
 import * as zeabur from "@/api/zeabur"
 import { clusterToolsQuery, deleteClusterTools } from "@/api/cluster-tools"
-import { databasesQuery, debugQuery, projectQuery, queryClient, toolsQuery } from "@/api/queries"
+import { databasesQuery, debugQuery, projectQuery, refresh, toolsQuery } from "@/api/queries"
 import { ClusterToolsDialog } from "@/components/cluster-tools"
 import { Session } from "@/components/dock/session"
 import { LoadingRows } from "@/components/page"
 import { usePlanner } from "@/components/plan/planner"
 import { Problem } from "@/components/problem"
 import { useI18n, useT } from "@/i18n"
-import { openClusterKubectl, openKubectl, updateShell, type DockTab } from "@/lib/dock"
+import { clearInput, openClusterKubectl, openKubectl, updateShell, type DockTab } from "@/lib/dock"
 import { formatAgo } from "@/lib/format"
 import { serverContainer, shellCommand, shellPod } from "@/model/databases"
 import type { Pod } from "@/model/service"
@@ -25,6 +25,7 @@ import {
   EmptyTitle,
 } from "@zeabur-oss/design-system/components/empty"
 import { Select } from "@zeabur-oss/design-system/components/select"
+import { databaseKind } from "@/lib/place"
 
 type ShellTabProps = { tab: Extract<DockTab, { kind: "shell" }>; shown: boolean; focus: number }
 
@@ -59,7 +60,7 @@ function DatabaseShell({ tab, shown, focus }: ShellTabProps) {
   const t = useT()
   const query = useQuery(databasesQuery(tab.project))
   const database = query.data?.items.find(
-    (d) => d.engine === tab.database?.engine && d.name === tab.database.name,
+    (d) => databaseKind(d) === tab.database?.engine && d.name === tab.database.name,
   )
   if (query.isPending) return <LoadingRows label={t("common.loading")} rows={2} />
   if (query.isError) return <Problem error={query.error} />
@@ -343,6 +344,8 @@ export function KubectlTab({ tab, shown, focus }: KubectlTabProps) {
         shown={shown}
         focus={focus}
         grant={project !== undefined}
+        input={tab.input}
+        onTyped={() => clearInput(tab.id)}
         onReconnect={() => setAttempt(attempt + 1)}
       />
     )
@@ -385,7 +388,7 @@ export function ToolsPods({
         if (!isStatus(error, 404)) throw error
       }
     },
-    onSettled: () => queryClient.invalidateQueries({ queryKey: toolsOf(project).queryKey }),
+    onSettled: () => refresh(toolsOf(project)),
   })
   return (
     <section className="flex flex-col gap-2">

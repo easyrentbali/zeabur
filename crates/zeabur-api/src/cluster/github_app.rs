@@ -5,10 +5,10 @@
 //! |---|---|
 //! | `GET /api/v1/cluster/github-app` | the App, its installations and their projects, and whether the person may change them |
 //! | `POST /api/v1/cluster/github-app/manifest` | a sealed `state` for GitHub's manifest flow, bound to the person for an hour |
-//! | `GET /api/v1/cluster/github-app/form` | the page that sends the manifest to GitHub |
+//! | `GET /api/v1/cluster/github-app/form` | where the page [`CONTINUE_PATH`] sends the manifest, and the manifest |
 //! | `POST /api/v1/cluster/github-app/conversion` | turns the code GitHub sent back into the App, and plans storing it; writes nothing |
-//! | `POST /api/v1/cluster/github-app/plan` | what granting an installation to projects writes, and a token; writes nothing |
-//! | `POST /api/v1/cluster/github-app/apply` | carries out a plan by its token |
+//! | `POST /api/v1/cluster/github-app/plan` | what granting an installation to projects writes; writes nothing |
+//! | `POST /api/v1/cluster/github-app/apply` | sends the writes of a plan |
 //! | `GET /api/v1/projects/{p}/github-app` | the installations granted to the project, and the repositories each can build |
 //!
 //! Zeabur Builder reads the App from the Secret [`SECRET`] in [`NAMESPACE`] (`app-id`,
@@ -19,11 +19,11 @@
 //! rights. Zeabur grants itself nothing.
 //!
 //! GitHub's manifest flow [gh-manifest] makes the App. The browser posts the manifest to GitHub
-//! from a page of this server whose `form-action` allows GitHub only; the web interface's own
-//! policy stays `'self'`. GitHub sends the browser back with a code and the `state`; the
-//! conversion opens the `state`, checks it is the person's and fresh, and exchanges the code
-//! once. The private key and the webhook secret travel only in the sealed plan token, and the
-//! plan shows the Secret with its values hidden.
+//! from the web interface's page [`CONTINUE_PATH`], which the server sends with GitHub's origin
+//! in `form-action`; every other page keeps `'self'`. GitHub sends the browser back with a code and
+//! the `state`; the conversion opens the `state`, checks it is the person's and fresh, and
+//! exchanges the code once. The private key and the webhook secret travel only sealed to the
+//! Secret, the person and ten minutes, and the plan shows the Secret with its values hidden.
 //!
 //! Project members cannot read `builder-system`, so a grant also writes what the project may
 //! build into the project: the ConfigMap [`PROJECT_CONFIG_MAP`], one key per installation, with
@@ -34,29 +34,26 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use axum::Json;
-use axum::extract::{Path, RawQuery, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::Response;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use axum::extract::{RawQuery, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
 use utoipa::ToSchema;
+use zeabur_core::dns::is_dns_label;
 use zeabur_core::message::Message;
-use zeabur_core::problem::{Denied, Kind, MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::{Denied, Kind, Problem, Status};
+use zeabur_kube::k8s_openapi::api::core::v1::{ConfigMap, Secret};
+use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use zeabur_kube::k8s_openapi::jiff::Timestamp;
-use zeabur_kube::{Cluster, ClusterExt as _, ObjectTarget, ResourceRef, WriteBody, WriteRequest};
+use zeabur_kube::{Cluster, ClusterExt as _, DynamicObject, ResourceRef};
+use zeabur_model::AccessReview;
+use zeabur_plan::Write;
 
-use crate::error::{ApiError, get_read, read_problem};
+use crate::error::{ApiError, Problems, get_read, read_problem, to_json};
+use crate::extract::{Json, Path};
 use crate::github::{self, Conversion, GitHub};
 use crate::handlers::{AppState, Person};
-use crate::page::{self, Lang};
-use crate::plan_token::{self as token, LIFETIME_SECONDS, TokenError};
-use crate::projects::namespace::Permission;
-use crate::projects::writes::token_problem;
-use crate::views::UnreadableView;
+use crate::sealing as token;
+use crate::writes::{self, ClusterWrite, Sealer, WriteTarget};
 
 /// Zeabur Builder's namespace.
 pub const NAMESPACE: &str = "builder-system";
@@ -70,7 +67,8 @@ pub const PROJECT_CONFIG_MAP: &str = "zeabur-github-app";
 pub const LABEL: &str = "zeabur.com/github-app";
 /// The annotation Builder's own setup puts on the Secret: the App's page.
 pub const PAGE_ANNOTATION: &str = "builder.zeabur.com/github-app";
-const PLAN_PREFIX: &str = "gha1.";
+/// The web interface's page that sends the manifest to GitHub.
+pub const CONTINUE_PATH: &str = "/cluster/github-app/continue";
 const STATE_PREFIX: &str = "ghs1.";
 /// How long the manifest flow may take, as long as GitHub keeps the code.
 const STATE_SECONDS: i64 = 60 * 60;
@@ -86,7 +84,7 @@ pub struct GitHubApp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<GitHubAppView>,
     /// Whether the person may make the App and grant its installations.
-    pub can_change: Permission,
+    pub can_change: AccessReview,
     /// The App's installations; absent when they could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installations: Option<Vec<GitHubInstallation>>,
@@ -96,7 +94,7 @@ pub struct GitHubApp {
     /// Where people open GitHub, `https://github.com`.
     pub web_url: String,
     /// What could not be read.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
 }
 
 /// The App, without its keys.
@@ -136,6 +134,7 @@ pub struct GitHubInstallation {
 #[serde(rename_all = "camelCase")]
 pub struct GitHubManifestRequest {
     /// The App's name on GitHub, unique there, at most 34 characters.
+    #[schema(min_length = 1, max_length = 34)]
     pub name: String,
     /// Where GitHub sends the browser back, `https://<zeabur>/settings/github-app`.
     pub redirect_url: String,
@@ -153,6 +152,19 @@ pub struct GitHubManifestRequest {
 pub struct GitHubManifest {
     /// Open this page, which sends the manifest to GitHub.
     pub form_url: String,
+}
+
+/// The form that sends the manifest to GitHub.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct GitHubManifestForm {
+    /// The App's name on GitHub.
+    pub name: String,
+    /// The organization the App is made in; empty for the person's own account.
+    pub organization: String,
+    /// Where the form posts: GitHub's new App page, with the `state`.
+    pub action: String,
+    /// The `manifest` field, JSON.
+    pub manifest: String,
 }
 
 /// What GitHub sent back.
@@ -174,35 +186,6 @@ pub struct GitHubGrantRequest {
     pub namespaces: Vec<String>,
 }
 
-/// What a write does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum GitHubAppWriteAction {
-    /// Creates the object.
-    Create,
-    /// Changes it.
-    Patch,
-}
-
-/// One object a plan writes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct GitHubAppWrite {
-    /// What it does.
-    pub action: GitHubAppWriteAction,
-    /// The object's kind.
-    pub kind: String,
-    /// Its name.
-    pub name: String,
-    /// Its namespace.
-    pub namespace: String,
-    /// The object as it is, YAML; absent for a creation and for a Secret.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub before_yaml: Option<String>,
-    /// The object as it will be, YAML, a Secret's values hidden.
-    pub after_yaml: Option<String>,
-}
-
 /// What the person should know before applying a plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -217,31 +200,30 @@ pub enum GitHubAppWarning {
     RemovesNamespaces,
 }
 
-/// A plan, and the token that applies it.
+/// A plan: the writes to send to `apply`.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHubAppPlan {
-    /// Send this to `apply` to carry out exactly this plan.
-    pub token: String,
-    /// When the token stops working, RFC 3339.
-    pub expires_at: String,
     /// The writes, in order; empty when nothing changes.
-    pub writes: Vec<GitHubAppWrite>,
+    pub writes: Vec<ClusterWrite>,
+    /// When the sealed values of the writes stop opening; absent when none are sealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
     /// What to know first.
     pub warnings: Vec<GitHubAppWarning>,
 }
 
-/// The token of a plan to apply.
+/// The writes of a plan to send.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct GitHubAppApply {
-    /// The token a plan returned.
-    pub token: String,
+    /// The writes the plan returned.
+    pub writes: Vec<ClusterWrite>,
 }
 
 /// What an apply wrote.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct GitHubAppApplied {
-    /// The objects written, `Kind/namespace/name`.
+    /// The objects written, `Kind/name`.
     pub written: Vec<String>,
 }
 
@@ -263,8 +245,8 @@ pub struct ProjectInstallation {
     pub account: String,
     /// The repositories it could read.
     pub repositories: Vec<ProjectRepository>,
-    /// When the list was read from GitHub, RFC 3339.
-    pub refreshed_at: String,
+    /// When the list was read from GitHub.
+    pub refreshed_at: Timestamp,
 }
 
 /// A repository a project may build with an installation.
@@ -287,35 +269,12 @@ struct FlowState {
     expires_at: i64,
 }
 
-/// What a plan carries out, with what it read from GitHub.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "camelCase")]
-enum Intent {
-    Save {
-        app: Conversion,
-        api_url: String,
-    },
-    Grant {
-        installation: ProjectInstallation,
-        namespaces: Vec<String>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Claims {
-    person: String,
-    groups: Vec<String>,
-    intent: Intent,
-    versions: BTreeMap<String, String>,
-    expires_at: i64,
-}
-
 fn config_maps() -> ResourceRef {
-    ResourceRef::new("", "v1", "configmaps", "ConfigMap")
+    ResourceRef::of::<ConfigMap>()
 }
 
 fn secrets() -> ResourceRef {
-    ResourceRef::new("", "v1", "secrets", "Secret")
+    ResourceRef::of::<Secret>()
 }
 
 fn problem(kind: Kind, detail: impl Into<String>) -> ApiError {
@@ -333,27 +292,21 @@ fn github_problem(error: &str) -> ApiError {
     ApiError::from(problem)
 }
 
-async fn permission(cluster: &dyn Cluster, plural: &str) -> Permission {
-    let right = Denied {
-        verb: "create".to_owned(),
-        group: String::new(),
-        resource: plural.to_owned(),
-        name: None,
-        namespace: Some(NAMESPACE.to_owned()),
-    };
-    match cluster.review_access(&right).await {
-        Ok(true) => Permission::Allowed,
-        Ok(false) => Permission::Denied,
-        Err(_) => Permission::Unknown,
-    }
+async fn permission(cluster: &dyn Cluster, plural: &str) -> AccessReview {
+    let right = Denied::new("create", "", plural, Some(NAMESPACE), None);
+    AccessReview::from(cluster.review_access(&right).await)
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "the object as the cluster port answers it, for its `data` and version"
+)]
 async fn find(
     cluster: &dyn Cluster,
     resource: &ResourceRef,
     namespace: &str,
     name: &str,
-) -> Result<Option<Value>, ApiError> {
+) -> Result<Option<DynamicObject>, ApiError> {
     let namespace = (resource.kind != "Namespace").then_some(namespace);
     cluster
         .find_object(resource, namespace, name)
@@ -365,14 +318,23 @@ async fn find(
                 get_read("", &resource.resource, namespace, name),
             )
         })
-        .map(|o| o.map(|o| serde_json::to_value(o).unwrap_or_default()))
 }
 
-fn text<'a>(object: &'a Value, pointer: &str) -> &'a str {
+/// The `data` of a ConfigMap or a Secret, as the object holds it.
+#[derive(Deserialize)]
+struct DataView {
+    #[serde(default)]
+    data: BTreeMap<String, String>,
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the object as the cluster port answers it, for its `data` and version"
+)]
+fn data_of(object: Option<&DynamicObject>) -> BTreeMap<String, String> {
     object
-        .pointer(pointer)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
+        .and_then(|o| DataView::deserialize(&o.data).ok())
+        .map_or_default(|view| view.data)
 }
 
 /// The namespaces of a grant: `(namespaces, every)`.
@@ -390,15 +352,6 @@ fn grant_of(value: &str) -> (Vec<String>, bool) {
         }
     }
     (namespaces.into_iter().collect(), every)
-}
-
-fn dns_label(name: &str) -> bool {
-    (1..=63).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !name.starts_with('-')
-        && !name.ends_with('-')
 }
 
 /// Builder's message for an `api-url` that is not https.
@@ -465,7 +418,7 @@ async fn credentials(
     Ok((issuer, key, api.unwrap_or_else(|| default_api.to_owned())))
 }
 
-fn client(state: &AppState) -> Result<&crate::images::https::Https, ApiError> {
+fn client(state: &AppState) -> Result<&zeabur_http::Https, ApiError> {
     state.github.as_ref().ok_or_else(|| {
         problem(
             Kind::Internal,
@@ -474,44 +427,60 @@ fn client(state: &AppState) -> Result<&crate::images::https::Https, ApiError> {
     })
 }
 
+/// The reads of `GET /cluster/github-app` that decide whether the page opens: the App's Secret
+/// and its installations' ConfigMap.
+pub(crate) fn reads() -> Vec<Denied> {
+    vec![
+        get_read("", "secrets", Some(NAMESPACE), SECRET),
+        get_read("", "configmaps", Some(NAMESPACE), GRANTS),
+    ]
+}
+
+/// Whether the person may open GitHub App: see [`crate::head`].
+#[utoipa::path(head, path = "/api/v1/cluster/github-app", tag = "cluster",
+    operation_id = "checkGitHubApp", responses((status = 200, description = "The person may open the page."), (status = 403, description = "None of its reads is allowed."), (status = 503, description = "Whether it is allowed could not be checked.")))]
+pub(crate) async fn head(Person(cluster): Person) -> axum::http::StatusCode {
+    crate::head::status(cluster.as_ref(), &reads()).await
+}
+
 /// The App, its installations and their projects. The installations are read from GitHub with
 /// the App's private key, read as the person; a person who may not read it sees the App without
 /// them.
 #[utoipa::path(get, path = "/api/v1/cluster/github-app", tag = "cluster",
     operation_id = "getGitHubApp",
     responses((status = 200, body = GitHubApp),
-              (status = 401, body = Problem, content_type = PROBLEM)))]
+              Problems<401>))]
 pub(crate) async fn get(
     State(state): State<AppState>,
     Person(cluster): Person,
 ) -> Result<Json<GitHubApp>, ApiError> {
     let cluster = cluster.as_ref();
+    crate::head::require(cluster, &reads(), "the GitHub App").await?;
     let mut unreadable = Vec::new();
     let mut read = async |resource: ResourceRef, name: &str| match cluster
         .find_object(&resource, Some(NAMESPACE), name)
         .await
     {
-        Ok(object) => Ok(object.map(|o| serde_json::to_value(o).unwrap_or_default())),
+        Ok(object) => Ok(object),
         Err(error) => {
             let refusal = error
                 .into_unreadable(&resource.resource)
                 .map_err(|e| ApiError::from(e.into_problem("the GitHub App")))?;
-            unreadable.push(UnreadableView::from(refusal));
+            unreadable.push(zeabur_kube::Unreadable::into_status(refusal));
             Ok::<_, ApiError>(None)
         }
     };
     let secret = read(secrets(), SECRET).await?;
     let grants = read(config_maps(), GRANTS).await?;
     let app = secret.as_ref().map(|s| {
-        let html_url = text(
-            s,
-            &format!(
-                "/metadata/annotations/{}",
-                PAGE_ANNOTATION.replace('/', "~1")
-            ),
-        )
-        .trim_end_matches('/')
-        .to_owned();
+        let html_url = s
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(PAGE_ANNOTATION))
+            .map_or("", String::as_str)
+            .trim_end_matches('/')
+            .to_owned();
         GitHubAppView {
             install_url: if html_url.is_empty() {
                 String::new()
@@ -519,7 +488,7 @@ pub(crate) async fn get(
                 format!("{html_url}/installations/new")
             },
             html_url,
-            webhook: s.pointer("/data/webhook-secret").is_some(),
+            webhook: data_of(Some(s)).contains_key("webhook-secret"),
         }
     });
     let can_change = permission(cluster, "secrets")
@@ -540,14 +509,18 @@ pub(crate) async fn get(
         installations,
         installations_problem,
         web_url: state.settings.github.web_url.clone(),
-        unreadable,
+        errors: unreadable,
     }))
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "the object as the cluster port answers it, for its `data` and version"
+)]
 async fn listed(
     state: &AppState,
     cluster: &dyn Cluster,
-    grants: Option<&Value>,
+    grants: Option<&DynamicObject>,
 ) -> Result<Vec<GitHubInstallation>, ApiError> {
     let (issuer, key, api) = credentials(cluster, &state.settings.github.api_url).await?;
     let http = client(state)?;
@@ -557,10 +530,11 @@ async fn listed(
         .installations(&jwt)
         .await
         .map_err(|e| github_problem(&e))?;
+    let grants = data_of(grants);
     Ok(found
         .into_iter()
         .map(|i| {
-            let grant = grants.map_or_default(|g| text(g, &format!("/data/{}", i.id)));
+            let grant = grants.get(&i.id.to_string()).map_or("", String::as_str);
             let (namespaces, every_namespace) = grant_of(grant);
             GitHubInstallation {
                 id: i.id,
@@ -579,7 +553,7 @@ async fn listed(
 fn flow_problem() -> ApiError {
     problem(
         Kind::BadRequest,
-        "The link from GitHub expired, or it is not from this server. Start again from the \
+        "This link expired, or it is not from this server. Start again from the \
          cluster page.",
     )
 }
@@ -591,38 +565,35 @@ fn person_mismatch() -> ApiError {
     )
 }
 
-fn sealing(state: &AppState) -> Result<std::sync::Arc<token::PlanKey>, ApiError> {
-    state.plan_key.clone().ok_or_else(|| {
-        problem(
-            Kind::Internal,
-            "Zeabur could not make a token key when it started, so it cannot plan changes.",
-        )
-    })
-}
-
 fn sealed<T: Serialize>(state: &AppState, prefix: &str, claims: &T) -> Result<String, ApiError> {
-    token::sign_as(&*sealing(state)?, prefix, claims).map_err(|_random| {
+    token::sign_as(&*writes::plan_key(state)?, prefix, claims).map_err(|_random| {
         problem(
             Kind::Internal,
-            "The system random number generator failed, so Zeabur could not seal the token.",
+            "The system random number generator failed, so Zeabur could not seal the state.",
         )
     })
 }
 
-/// What is wrong with a manifest request, in words for the person.
+/// The longest name GitHub takes for an App.
+pub const NAME_MAX: usize = 34;
+
+/// What is wrong with a manifest request, in words for the person. The redirect URL must have
+/// the origin (scheme, host and port) of `public_url`, when the server was started with one.
 fn manifest_problem(
     request: &GitHubManifestRequest,
-    public_host: Option<&str>,
+    public_url: Option<&str>,
 ) -> Option<&'static str> {
     let name = request.name.trim();
-    let url = |u: &str| u.starts_with("https://") || u.starts_with("http://");
-    let redirect_host = request
-        .redirect_url
-        .split_once("://")
-        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or_default());
-    if name.is_empty() || name.chars().count() > 34 {
+    let redirect = url::Url::parse(&request.redirect_url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "https" | "http"));
+    let foreign = |public: &str| {
+        let public = url::Url::parse(public).ok().map(|u| u.origin());
+        public.is_none() || public != redirect.as_ref().map(url::Url::origin)
+    };
+    if name.is_empty() || name.chars().count() > NAME_MAX {
         Some("A GitHub App's name has 1 to 34 characters.")
-    } else if !url(&request.redirect_url) || public_host.is_some_and(|h| redirect_host != Some(h)) {
+    } else if redirect.is_none() || public_url.is_some_and(foreign) {
         Some("GitHub sends you back to Zeabur's own address only.")
     } else if !request.webhook_url.is_empty() && !request.webhook_url.starts_with("https://") {
         Some("The webhook URL starts with https://.")
@@ -642,25 +613,52 @@ fn manifest_problem(
 /// and receive pushes when Builder's receiver has a URL.
 ///
 /// [gh-manifest-params]: https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest#github-app-manifest-parameters
-fn manifest_of(request: &GitHubManifestRequest) -> Value {
-    let mut manifest = json!({
-        "name": request.name.trim(),
-        "url": "https://github.com/zeabur-oss/builder",
-        "description": "Builds container images of pushed commits with Zeabur Builder.",
-        "redirect_url": request.redirect_url,
-        "public": false,
-        "default_permissions": {"contents": "read", "metadata": "read", "statuses": "write"},
-    });
-    if !request.webhook_url.is_empty()
-        && let Some(fields) = manifest.as_object_mut()
-    {
-        fields.insert(
-            "hook_attributes".to_owned(),
-            json!({"url": request.webhook_url, "active": true}),
-        );
-        fields.insert("default_events".to_owned(), json!(["push"]));
+fn manifest_of(request: &GitHubManifestRequest) -> Manifest<'_> {
+    let hooked = !request.webhook_url.is_empty();
+    Manifest {
+        name: request.name.trim(),
+        url: "https://github.com/zeabur-oss/builder",
+        description: "Builds container images of pushed commits with Zeabur Builder.",
+        redirect_url: &request.redirect_url,
+        public: false,
+        default_permissions: AppPermissions {
+            contents: "read",
+            metadata: "read",
+            statuses: "write",
+        },
+        hook_attributes: hooked.then_some(HookAttributes {
+            url: &request.webhook_url,
+            active: true,
+        }),
+        default_events: hooked.then_some(["push"]),
     }
-    manifest
+}
+
+#[derive(Serialize)]
+struct Manifest<'a> {
+    name: &'a str,
+    url: &'static str,
+    description: &'static str,
+    redirect_url: &'a str,
+    public: bool,
+    default_permissions: AppPermissions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hook_attributes: Option<HookAttributes<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_events: Option<[&'static str; 1]>,
+}
+
+#[derive(Serialize)]
+struct AppPermissions {
+    contents: &'static str,
+    metadata: &'static str,
+    statuses: &'static str,
+}
+
+#[derive(Serialize)]
+struct HookAttributes<'a> {
+    url: &'a str,
+    active: bool,
 }
 
 /// Starts GitHub's manifest flow: a `state` sealed for the person, valid for an hour, and the
@@ -669,20 +667,20 @@ fn manifest_of(request: &GitHubManifestRequest) -> Value {
 #[utoipa::path(post, path = "/api/v1/cluster/github-app/manifest", tag = "cluster",
     operation_id = "startGitHubAppManifest", request_body = GitHubManifestRequest,
     responses((status = 200, body = GitHubManifest),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 422, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<422>))]
 pub(crate) async fn manifest(
     State(state): State<AppState>,
     Person(cluster): Person,
     Json(request): Json<GitHubManifestRequest>,
 ) -> Result<Json<GitHubManifest>, ApiError> {
-    if let Some(why) = manifest_problem(&request, state.settings.public_host.as_deref()) {
+    if let Some(why) = manifest_problem(&request, state.settings.public_url.as_deref()) {
         return Err(problem(Kind::Invalid, why));
     }
     let can_change = permission(cluster.as_ref(), "secrets")
         .await
         .and(permission(cluster.as_ref(), "configmaps").await);
-    if matches!(can_change, Permission::Denied) {
+    if can_change.is_denied() {
         return Err(problem(
             Kind::Forbidden,
             format!(
@@ -706,60 +704,29 @@ pub(crate) async fn manifest(
         .append_pair("state", &sealed)
         .finish();
     Ok(Json(GitHubManifest {
-        form_url: format!("/api/v1/cluster/github-app/form?{query}"),
+        form_url: format!("{CONTINUE_PATH}?{query}"),
     }))
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// The form page's only style, allowed by its hash.
-const FORM_STYLE: &str = "body{margin:0;min-height:100vh;display:grid;place-items:center;\
-font:15px/1.6 system-ui,sans-serif;color:#18181b;background:#fafafa}\
-form{max-width:26rem;margin:16px;padding:24px;border:1px solid #e4e4e7;border-radius:12px;\
-background:#fff}p{margin:0 0 16px}button{font:inherit;font-weight:500;padding:6px 14px;\
-border:0;border-radius:8px;color:#fff;background:#18181b;cursor:pointer}\
-@media(prefers-color-scheme:dark){body{color:#fafafa;background:#09090b}\
-form{border-color:#27272a;background:#18181b}button{color:#18181b;background:#fafafa}}";
-
-/// The page that sends the manifest to GitHub: a form with one button, no script, whose policy
-/// lets forms go to GitHub only.
+/// Where the page [`CONTINUE_PATH`] sends the manifest, and the manifest. Anyone with the
+/// `state` may read them; the conversion checks the person.
 #[utoipa::path(get, path = "/api/v1/cluster/github-app/form", tag = "cluster",
     operation_id = "getGitHubAppForm",
     params(("state" = String, Query, description = "The state `manifest` answered")),
-    responses((status = 200, content_type = "text/html", description = "The page"),
-              (status = 400, content_type = "text/html", description = "The state is not valid")))]
+    responses((status = 200, body = GitHubManifestForm),
+              Problems<400>))]
 pub(crate) async fn form(
     State(state): State<AppState>,
-    headers: HeaderMap,
     RawQuery(query): RawQuery,
-) -> Response {
-    let lang = Lang::of(&headers);
+) -> Result<Json<GitHubManifestForm>, ApiError> {
     let sealed = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
         .find(|(k, _)| k == "state")
         .map_or_default(|(_, v)| v.into_owned());
-    let opened = sealing(&state)
+    let claims = writes::plan_key(&state)
         .ok()
         .and_then(|key| token::open_as::<FlowState>(&key, STATE_PREFIX, &sealed).ok())
-        .filter(|c| (state.clock)().as_second() < c.expires_at);
-    let Some(claims) = opened else {
-        let text = match lang {
-            Lang::En => "This link has expired. Go back to Zeabur and start again.",
-            Lang::ZhTw => "這個連結已經失效，請回到 Zeabur 重新開始。",
-            Lang::ZhCn => "这个链接已经失效，请回到 Zeabur 重新开始。",
-        };
-        return page::html(
-            StatusCode::BAD_REQUEST,
-            lang,
-            "",
-            None,
-            &format!("<p>{text}</p>"),
-        );
-    };
+        .filter(|c| (state.clock)().as_second() < c.expires_at)
+        .ok_or_else(flow_problem)?;
     let web = state.settings.github.web_url.trim_end_matches('/');
     let organization = claims.request.organization.as_str();
     let path = if organization.is_empty() {
@@ -770,64 +737,36 @@ pub(crate) async fn form(
     let query: String = form_urlencoded::Serializer::new(String::new())
         .append_pair("state", &sealed)
         .finish();
-    let action = format!("{web}{path}?{query}");
-    let (lead, button) = match lang {
-        Lang::En => (
-            "GitHub asks you to confirm the new App. Zeabur brings you back when it is made.",
-            "Continue on GitHub",
-        ),
-        Lang::ZhTw => (
-            "接下來會到 GitHub 確認建立 App，建好後會自動回到 Zeabur。",
-            "前往 GitHub",
-        ),
-        Lang::ZhCn => (
-            "接下来会到 GitHub 确认创建 App，创建后会自动回到 Zeabur。",
-            "前往 GitHub",
-        ),
-    };
-    let body = format!(
-        "<style>{FORM_STYLE}</style><form method=\"post\" action=\"{}\"><p>{lead}</p>\
-<input type=\"hidden\" name=\"manifest\" value=\"{}\"><button type=\"submit\">{button}</button></form>",
-        escape(&action),
-        escape(&manifest_of(&claims.request).to_string()),
-    );
-    let mut response = page::html(StatusCode::OK, lang, "", None, &body);
-    let style = STANDARD.encode(Sha256::digest(FORM_STYLE.as_bytes()));
-    let policy = format!(
-        "default-src 'none'; style-src 'sha256-{style}'; base-uri 'none'; form-action {web}; \
-frame-ancestors 'none'"
-    );
-    if let Ok(value) = HeaderValue::from_str(&policy) {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, value);
-    }
-    response
+    Ok(Json(GitHubManifestForm {
+        name: claims.request.name.clone(),
+        organization: organization.to_owned(),
+        action: format!("{web}{path}?{query}"),
+        manifest: serde_json::to_string(&manifest_of(&claims.request)).unwrap_or_default(),
+    }))
 }
 
 /// Turns the code GitHub sent back into the App, and plans storing it in Builder's Secret;
-/// writes nothing. The private key and the webhook secret travel only sealed in the token.
+/// writes nothing. The private key and the webhook secret travel only sealed.
 #[utoipa::path(post, path = "/api/v1/cluster/github-app/conversion", tag = "cluster",
     operation_id = "convertGitHubApp", request_body = GitHubConversionRequest,
     responses((status = 200, body = GitHubAppPlan),
-              (status = 400, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 503, body = Problem, content_type = PROBLEM)))]
+              Problems<400>,
+              Problems<403>,
+              Problems<503>))]
 pub(crate) async fn conversion(
     State(state): State<AppState>,
     Person(cluster): Person,
     Json(request): Json<GitHubConversionRequest>,
 ) -> Result<Json<GitHubAppPlan>, ApiError> {
-    let opened: FlowState = token::open_as(&*sealing(&state)?, STATE_PREFIX, &request.state)
-        .map_err(|_error| flow_problem())?;
+    let opened: FlowState =
+        token::open_as(&*writes::plan_key(&state)?, STATE_PREFIX, &request.state)
+            .map_err(|_error| flow_problem())?;
     if (state.clock)().as_second() >= opened.expires_at {
         return Err(flow_problem());
     }
-    let identity = cluster
-        .whoami()
-        .await
-        .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
-    if (identity.username.as_str(), identity.groups.as_slice())
+    let sealer = Sealer::new(&state, cluster.as_ref()).await?;
+    let person = sealer.person();
+    if (person.username.as_str(), person.groups.as_slice())
         != (opened.person.as_str(), opened.groups.as_slice())
     {
         return Err(person_mismatch());
@@ -840,8 +779,12 @@ pub(crate) async fn conversion(
     .convert(&request.code)
     .await
     .map_err(|e| github_problem(&e))?;
-    let intent = Intent::Save { app, api_url: api };
-    planned(&state, cluster.as_ref(), identity, intent).await
+    let (writes, warnings) = save(cluster.as_ref(), &sealer, &app, &api).await?;
+    Ok(Json(GitHubAppPlan {
+        writes,
+        expires_at: Some(sealer.expires_at()),
+        warnings,
+    }))
 }
 
 /// Plans granting an installation to projects: Builder's grant, and the repositories it can read
@@ -849,9 +792,9 @@ pub(crate) async fn conversion(
 #[utoipa::path(post, path = "/api/v1/cluster/github-app/plan", tag = "cluster",
     operation_id = "planGitHubApp", request_body = GitHubGrantRequest,
     responses((status = 200, body = GitHubAppPlan),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 422, body = Problem, content_type = PROBLEM),
-              (status = 503, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<422>,
+              Problems<503>))]
 pub(crate) async fn plan(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -864,17 +807,13 @@ pub(crate) async fn plan(
         .collect();
     if request.installation_id <= 0
         || namespaces.len() > 500
-        || !namespaces.iter().all(|n| dns_label(n))
+        || !namespaces.iter().all(|n| is_dns_label(n))
     {
         return Err(problem(
             Kind::Invalid,
             "Choose an installation and projects by their names.",
         ));
     }
-    let identity = cluster
-        .whoami()
-        .await
-        .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
     let (issuer, key, api) = credentials(cluster.as_ref(), &state.settings.github.api_url).await?;
     let now = (state.clock)();
     let jwt = github::jwt(&issuer, &key, now.as_second()).map_err(|e| problem(Kind::Invalid, e))?;
@@ -901,147 +840,68 @@ pub(crate) async fn plan(
                 private: r.private,
             })
             .collect(),
-        refreshed_at: now.to_string(),
+        refreshed_at: now,
     };
-    let intent = Intent::Grant {
-        installation,
-        namespaces: namespaces.into_iter().collect(),
-    };
-    planned(&state, cluster.as_ref(), identity, intent).await
-}
-
-async fn planned(
-    state: &AppState,
-    cluster: &dyn Cluster,
-    identity: zeabur_kube::Identity,
-    intent: Intent,
-) -> Result<Json<GitHubAppPlan>, ApiError> {
-    let Computed {
-        versions,
-        writes,
-        warnings,
-    } = compute(cluster, &intent).await?;
-    let expires_at = (state.clock)().as_second().saturating_add(LIFETIME_SECONDS);
-    let claims = Claims {
-        person: identity.username,
-        groups: identity.groups,
-        intent,
-        versions,
-        expires_at,
-    };
+    let namespaces: Vec<String> = namespaces.into_iter().collect();
+    let (writes, warnings) = grant(cluster.as_ref(), &installation, &namespaces).await?;
     Ok(Json(GitHubAppPlan {
-        token: sealed(state, PLAN_PREFIX, &claims)?,
-        expires_at: Timestamp::from_second(expires_at)
-            .unwrap_or(Timestamp::UNIX_EPOCH)
-            .to_string(),
-        writes: writes
-            .iter()
-            .map(|w| GitHubAppWrite {
-                action: w.action,
-                kind: w.target.kind.clone(),
-                name: w.target.name.clone(),
-                namespace: w.target.namespace.clone(),
-                before_yaml: w.before.as_ref().and_then(yaml),
-                after_yaml: yaml(&w.shown),
-            })
-            .collect(),
+        writes,
+        expires_at: None,
         warnings,
     }))
 }
 
-struct Planned {
-    target: ObjectTarget,
-    body: WriteBody,
-    action: GitHubAppWriteAction,
-    before: Option<Value>,
-    shown: Value,
-}
-
-struct Computed {
-    versions: BTreeMap<String, String>,
-    writes: Vec<Planned>,
-    warnings: Vec<GitHubAppWarning>,
-}
-
-fn target(kind: &str, namespace: &str, name: &str) -> ObjectTarget {
-    ObjectTarget {
-        api_version: "v1".to_owned(),
-        kind: kind.to_owned(),
-        plural: if kind == "Secret" {
-            "secrets"
-        } else {
-            "configmaps"
-        }
-        .to_owned(),
-        namespace: namespace.to_owned(),
-        name: name.to_owned(),
-    }
-}
-
-fn version(object: Option<&Value>) -> String {
-    object.map_or_default(|o| text(o, "/metadata/resourceVersion").to_owned())
-}
-
-/// The write that makes `after` of `kind` exist, replacing `/data` of `before`; `shown` is what
-/// the plan shows.
-fn put(
-    kind: &str,
-    before: Option<&Value>,
-    after: Value,
-    shown: Value,
-    extra: Vec<Value>,
-) -> Planned {
-    let namespace = text(&after, "/metadata/namespace").to_owned();
-    let name = text(&after, "/metadata/name").to_owned();
-    let target = target(kind, &namespace, &name);
-    match before {
-        None => Planned {
-            target,
-            body: WriteBody::Create(after),
-            action: GitHubAppWriteAction::Create,
-            before: None,
-            shown,
-        },
-        Some(before) => {
-            let mut ops = vec![
-                json!({"op": "test", "path": "/metadata/resourceVersion", "value": version(Some(before))}),
-                json!({"op": "add", "path": "/data", "value": after.get("data").cloned().unwrap_or_else(|| json!({}))}),
-            ];
-            ops.extend(extra);
-            Planned {
-                target,
-                body: WriteBody::JsonPatch(Value::Array(ops)),
-                action: GitHubAppWriteAction::Patch,
-                before: (kind != "Secret").then(|| before.clone()),
-                shown,
-            }
-        }
-    }
-}
-
-fn data_of(object: Option<&Value>) -> serde_json::Map<String, Value> {
+#[expect(
+    clippy::disallowed_types,
+    reason = "the object as the cluster port answers it, for its `data` and version"
+)]
+fn version(object: Option<&DynamicObject>) -> String {
     object
-        .and_then(|o| o.get("data"))
-        .and_then(Value::as_object)
-        .cloned()
+        .and_then(|o| o.metadata.resource_version.clone())
         .unwrap_or_default()
 }
 
-async fn compute(cluster: &dyn Cluster, intent: &Intent) -> Result<Computed, ApiError> {
-    match intent {
-        Intent::Save { app, api_url } => save(cluster, app, api_url).await,
-        Intent::Grant {
-            installation,
-            namespaces,
-        } => grant(cluster, installation, namespaces).await,
-    }
+/// The write that makes `after` exist at `target`: its creation, or a patch of `before` that
+/// replaces `/data` with `data` and then adds `extra`. `shown` is what the plan shows.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the object as the cluster port answers it, for its `data` and version"
+)]
+fn put(
+    target: WriteTarget,
+    before: Option<&DynamicObject>,
+    after: Value,
+    data: &impl Serialize,
+    shown: &Value,
+    extra: Vec<Value>,
+) -> Result<ClusterWrite, ApiError> {
+    Ok(match before {
+        None => ClusterWrite::create(target, after, shown),
+        Some(before) => {
+            let mut operations = vec![
+                json!({"op": "test", "path": "/metadata/resourceVersion", "value": version(Some(before))}),
+                json!({"op": "add", "path": "/data", "value": to_json(data)?}),
+            ];
+            operations.extend(extra);
+            let before = (target.kind != "Secret")
+                .then(|| to_json(before))
+                .transpose()?;
+            ClusterWrite::new(
+                target,
+                Write::Patch { operations },
+                before.as_ref(),
+                Some(shown),
+            )
+        }
+    })
 }
 
 async fn save(
     cluster: &dyn Cluster,
+    sealer: &Sealer,
     app: &Conversion,
     api_url: &str,
-) -> Result<Computed, ApiError> {
+) -> Result<(Vec<ClusterWrite>, Vec<GitHubAppWarning>), ApiError> {
     let namespace = ResourceRef::new("", "v1", "namespaces", "Namespace");
     if find(cluster, &namespace, "", NAMESPACE).await?.is_none() {
         return Err(problem(
@@ -1050,67 +910,84 @@ async fn save(
         ));
     }
     let before = find(cluster, &secrets(), NAMESPACE, SECRET).await?;
+    // The private key and the webhook secret were never shown, so they travel sealed.
+    let mut unseen = BTreeMap::from([("private-key", app.pem.clone())]);
+    if let Some(secret) = app.webhook_secret.as_ref().filter(|s| !s.is_empty()) {
+        unseen.insert("webhook-secret", secret.clone());
+    }
     let mut values = BTreeMap::from([
         ("app-id", app.id.to_string()),
         ("client-id", app.client_id.clone()),
-        ("private-key", app.pem.clone()),
     ]);
-    if let Some(secret) = app.webhook_secret.as_ref().filter(|s| !s.is_empty()) {
-        values.insert("webhook-secret", secret.clone());
-    }
     if api_url.trim_end_matches('/') != crate::settings::GITHUB_API {
         values.insert("api-url", api_url.to_owned());
     }
-    let metadata = |annotations: Value| json!({"name": SECRET, "namespace": NAMESPACE, "annotations": annotations});
-    let annotations = json!({PAGE_ANNOTATION: app.html_url});
-    let after = if before.is_none() {
-        json!({
-            "apiVersion": "v1", "kind": "Secret", "metadata": metadata(annotations.clone()),
-            "type": "Opaque", "stringData": values,
-        })
-    } else {
-        let data: serde_json::Map<String, Value> = values
+    let string_data = |value: &dyn Fn(&str) -> String| -> BTreeMap<String, String> {
+        values
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), json!(STANDARD.encode(v))))
-            .collect();
-        json!({"metadata": metadata(annotations.clone()), "data": data})
+            .map(|(k, v)| ((*k).to_owned(), value(v)))
+            .chain(
+                unseen
+                    .keys()
+                    .map(|k| ((*k).to_owned(), value(zeabur_plan::FILLED_AT_APPLY))),
+            )
+            .collect()
     };
-    let shown = json!({
-        "apiVersion": "v1", "kind": "Secret", "metadata": metadata(annotations),
-        "type": "Opaque",
-        "data": values.keys().map(|k| ((*k).to_owned(), json!(HIDDEN))).collect::<serde_json::Map<_, _>>(),
-    });
-    let mut kept = before
-        .as_ref()
-        .and_then(|b| b.pointer("/metadata/annotations"))
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    kept.insert(PAGE_ANNOTATION.to_owned(), json!(app.html_url));
-    let extra = vec![json!({"op": "add", "path": "/metadata/annotations", "value": kept})];
+    let secret = |string_data: BTreeMap<String, String>| Secret {
+        metadata: ObjectMeta {
+            name: Some(SECRET.to_owned()),
+            namespace: Some(NAMESPACE.to_owned()),
+            annotations: Some(BTreeMap::from([(
+                PAGE_ANNOTATION.to_owned(),
+                app.html_url.clone(),
+            )])),
+            ..ObjectMeta::default()
+        },
+        type_: Some("Opaque".to_owned()),
+        string_data: Some(string_data),
+        ..Secret::default()
+    };
+    let shown = to_json(&secret(string_data(&|_| HIDDEN.to_owned())))?;
+    let written = string_data(&str::to_owned);
+    let target = WriteTarget::of(&secrets(), NAMESPACE, SECRET);
+    let mut write = match before.as_ref() {
+        None => ClusterWrite::create(target, to_json(&secret(written))?, &shown),
+        Some(before) => {
+            let mut kept = before.metadata.annotations.clone().unwrap_or_default();
+            kept.insert(PAGE_ANNOTATION.to_owned(), app.html_url.clone());
+            // `data` empties first, so keys this App does not have go.
+            let operations = vec![
+                json!({"op": "test", "path": "/metadata/resourceVersion", "value": version(Some(before))}),
+                json!({"op": "add", "path": "/data", "value": {}}),
+                json!({"op": "add", "path": "/stringData", "value": written}),
+                json!({"op": "add", "path": "/metadata/annotations", "value": kept}),
+            ];
+            ClusterWrite::new(target, Write::Patch { operations }, None, Some(&shown))
+        }
+    };
     let mut warnings = Vec::new();
     if before.is_some() {
         warnings.push(GitHubAppWarning::ReplacesApp);
     }
-    if !values.contains_key("webhook-secret") {
+    if !unseen.contains_key("webhook-secret") {
         warnings.push(GitHubAppWarning::NoWebhook);
     }
-    Ok(Computed {
-        versions: BTreeMap::from([("Secret".to_owned(), version(before.as_ref()))]),
-        writes: vec![put("Secret", before.as_ref(), after, shown, extra)],
-        warnings,
-    })
+    sealer.seal(
+        &mut write,
+        unseen.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+    )?;
+    Ok((vec![write], warnings))
 }
 
 async fn grant(
     cluster: &dyn Cluster,
     installation: &ProjectInstallation,
     namespaces: &[String],
-) -> Result<Computed, ApiError> {
+) -> Result<(Vec<ClusterWrite>, Vec<GitHubAppWarning>), ApiError> {
     let key = installation.id.to_string();
     let grants = find(cluster, &config_maps(), NAMESPACE, GRANTS).await?;
     let mut data = data_of(grants.as_ref());
-    let (old, every) = grant_of(data.get(&key).and_then(Value::as_str).unwrap_or_default());
+    let (old, every) = grant_of(data.get(&key).map_or("", String::as_str));
     let mut warnings = Vec::new();
     if every {
         warnings.push(GitHubAppWarning::WasEveryNamespace);
@@ -1127,20 +1004,19 @@ async fn grant(
     if namespaces.is_empty() {
         data.remove(&key);
     } else {
-        data.insert(key.clone(), json!(namespaces.join(", ")));
+        data.insert(key.clone(), namespaces.join(", "));
     }
-    let mut versions = BTreeMap::from([("ConfigMap".to_owned(), version(grants.as_ref()))]);
     let mut writes = Vec::new();
-    let after = json!({"apiVersion": "v1", "kind": "ConfigMap",
-        "metadata": {"name": GRANTS, "namespace": NAMESPACE}, "data": data});
+    let after = to_json(&config_map(GRANTS, NAMESPACE, None, &data))?;
     if data_of(grants.as_ref()) != data || grants.is_none() && !namespaces.is_empty() {
         writes.push(put(
-            "ConfigMap",
+            WriteTarget::of(&config_maps(), NAMESPACE, GRANTS),
             grants.as_ref(),
             after.clone(),
-            after,
+            &data,
+            &after,
             Vec::new(),
-        ));
+        )?);
     }
     let snapshot = serde_json::to_string(installation).unwrap_or_default();
     for namespace in namespaces
@@ -1149,116 +1025,89 @@ async fn grant(
         .chain(removed.iter().copied())
     {
         let before = find(cluster, &config_maps(), namespace, PROJECT_CONFIG_MAP).await?;
-        versions.insert(format!("ConfigMap/{namespace}"), version(before.as_ref()));
         let mut data = data_of(before.as_ref());
         if chosen.contains(namespace) {
-            data.insert(key.clone(), json!(snapshot));
+            data.insert(key.clone(), snapshot.clone());
         } else if data.remove(&key).is_none() {
             continue;
         }
-        let after = json!({"apiVersion": "v1", "kind": "ConfigMap",
-            "metadata": {"name": PROJECT_CONFIG_MAP, "namespace": namespace, "labels": {LABEL: "true"}},
-            "data": data});
+        let labels = BTreeMap::from([(LABEL.to_owned(), "true".to_owned())]);
+        let after = to_json(&config_map(
+            PROJECT_CONFIG_MAP,
+            namespace,
+            Some(labels),
+            &data,
+        ))?;
         writes.push(put(
-            "ConfigMap",
+            WriteTarget::of(&config_maps(), namespace, PROJECT_CONFIG_MAP),
             before.as_ref(),
             after.clone(),
-            after,
+            &data,
+            &after,
             Vec::new(),
-        ));
+        )?);
     }
-    Ok(Computed {
-        versions,
-        writes,
-        warnings,
-    })
+    Ok((writes, warnings))
 }
 
-fn yaml(object: &Value) -> Option<String> {
-    zeabur_graph::manifest::to_yaml(&zeabur_graph::manifest::clean(object)).ok()
+fn config_map(
+    name: &str,
+    namespace: &str,
+    labels: Option<BTreeMap<String, String>>,
+    data: &BTreeMap<String, String>,
+) -> ConfigMap {
+    ConfigMap {
+        metadata: ObjectMeta {
+            name: Some(name.to_owned()),
+            namespace: Some(namespace.to_owned()),
+            labels,
+            ..ObjectMeta::default()
+        },
+        data: Some(data.clone()),
+        ..ConfigMap::default()
+    }
 }
 
-async fn send(cluster: &dyn Cluster, write: &Planned, dry_run: bool) -> Result<(), ApiError> {
-    let request = WriteRequest {
-        target: write.target.clone(),
-        body: write.body.clone(),
-        dry_run,
-    };
+/// Whether a GitHub App plan makes `write`: Builder's Secret and grants, and a project's
+/// installations.
+fn out_of_scope(write: &ClusterWrite) -> Option<&'static str> {
     let target = &write.target;
-    let create = write.action == GitHubAppWriteAction::Create;
-    let denied = Denied {
-        verb: if create { "create" } else { "patch" }.to_owned(),
-        group: String::new(),
-        resource: target.plural.clone(),
-        name: (!create).then(|| target.name.clone()),
-        namespace: Some(target.namespace.clone()),
+    let ours = match (target.plural.as_str(), target.name.as_str()) {
+        ("secrets", SECRET) | ("configmaps", GRANTS) => target.namespace == NAMESPACE,
+        ("configmaps", PROJECT_CONFIG_MAP) => !target.namespace.is_empty(),
+        _ => false,
     };
-    cluster.write(&request).await.map(|_| ()).map_err(|error| {
-        read_problem(
-            error,
-            &format!("{} {} in {}", target.kind, target.name, target.namespace),
-            denied,
-        )
-    })
+    let made = matches!(write.write, Write::Create { .. } | Write::Patch { .. });
+    (!(target.group().is_empty() && ours && made))
+        .then_some("the GitHub App does not make that write")
 }
 
-/// Carries out a GitHub App plan by its token: checks it, dry-runs every write, then writes.
+/// Sends the writes of a GitHub App plan as the person: dry-runs every write, then writes.
 #[utoipa::path(post, path = "/api/v1/cluster/github-app/apply", tag = "cluster",
     operation_id = "applyGitHubApp", request_body = GitHubAppApply,
     responses((status = 200, body = GitHubAppApplied),
-              (status = 400, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM),
-              (status = 422, body = Problem, content_type = PROBLEM)))]
+              Problems<400>,
+              Problems<403>,
+              Problems<409>,
+              Problems<422>))]
 pub(crate) async fn apply(
     State(state): State<AppState>,
     Person(cluster): Person,
-    Json(request): Json<GitHubAppApply>,
+    Json(apply): Json<GitHubAppApply>,
 ) -> Result<Json<GitHubAppApplied>, ApiError> {
-    let claims: Claims =
-        token::open_as(&*sealing(&state)?, PLAN_PREFIX, &request.token).map_err(token_problem)?;
-    if (state.clock)().as_second() >= claims.expires_at {
-        return Err(token_problem(TokenError::Expired));
-    }
-    let identity = cluster
-        .whoami()
-        .await
-        .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
-    if (identity.username.as_str(), identity.groups.as_slice())
-        != (claims.person.as_str(), claims.groups.as_slice())
-    {
-        return Err(person_mismatch());
-    }
-    let Computed {
-        versions, writes, ..
-    } = compute(cluster.as_ref(), &claims.intent).await?;
-    if versions != claims.versions {
-        return Err(problem(
-            Kind::Conflict,
-            "The GitHub App or a project's grant changed after the plan was made.",
-        ));
-    }
-    for write in &writes {
-        send(cluster.as_ref(), write, true).await?;
-    }
-    for write in &writes {
-        send(cluster.as_ref(), write, false).await?;
-    }
-    Ok(Json(GitHubAppApplied {
-        written: writes
-            .iter()
-            .map(|w| format!("{}/{}/{}", w.target.kind, w.target.namespace, w.target.name))
-            .collect(),
-    }))
+    writes::in_scope(&apply.writes, out_of_scope)?;
+    let written = writes::apply(&state, cluster.as_ref(), apply.writes).await?;
+    crate::used::tell(&state, zeabur_telemetry::Feature::GithubAppConnected);
+    Ok(Json(GitHubAppApplied { written }))
 }
 
 /// The installations granted to the project, and the repositories each could read when it was
 /// granted; read as the person from the project's ConfigMap [`PROJECT_CONFIG_MAP`].
 #[utoipa::path(get, path = "/api/v1/projects/{project}/github-app", tag = "projects",
     operation_id = "getProjectGitHubApp",
-    params(("project" = String, Path, description = "The project's namespace")),
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
     responses((status = 200, body = ProjectGitHubApp),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+              Problems<403>))]
 pub(crate) async fn project(
     Person(cluster): Person,
     Path(project): Path<String>,
@@ -1272,7 +1121,6 @@ pub(crate) async fn project(
     .await?;
     let mut installations: Vec<ProjectInstallation> = data_of(object.as_ref())
         .values()
-        .filter_map(Value::as_str)
         .filter_map(|v| serde_json::from_str(v).ok())
         .collect();
     installations.sort_by(|a, b| a.account.cmp(&b.account).then(a.id.cmp(&b.id)));
@@ -1294,11 +1142,13 @@ mod tests {
 
     #[test]
     fn the_manifest_asks_for_pushes_only_with_a_webhook() {
-        let without = manifest_of(&request(""));
+        let json_of =
+            |r: &GitHubManifestRequest| serde_json::to_value(manifest_of(r)).unwrap_or_default();
+        let without = json_of(&request(""));
         assert_eq!(without["default_permissions"]["contents"], "read");
         assert!(without.get("hook_attributes").is_none());
         assert!(without.get("default_events").is_none());
-        let with = manifest_of(&request("https://hooks.example.com/hooks/github-app"));
+        let with = json_of(&request("https://hooks.example.com/hooks/github-app"));
         assert_eq!(with["default_events"], json!(["push"]));
         assert_eq!(
             with["hook_attributes"]["url"],
@@ -1308,12 +1158,32 @@ mod tests {
 
     #[test]
     fn github_sends_people_back_to_zeabur_only() {
-        let host = Some("zeabur.example.com");
-        assert_eq!(manifest_problem(&request(""), host), None);
-        let mut elsewhere = request("");
-        elsewhere.redirect_url = "https://evil.example.com/settings/github-app".to_owned();
-        assert!(manifest_problem(&elsewhere, host).is_some());
-        assert!(manifest_problem(&request("http://hooks.example.com"), host).is_some());
+        let public = Some("https://zeabur.example.com");
+        assert_eq!(manifest_problem(&request(""), public), None);
+        let redirect_to = |url: &str| GitHubManifestRequest {
+            redirect_url: url.to_owned(),
+            ..request("")
+        };
+        for (url, same) in [
+            ("https://zeabur.example.com:443/settings/github-app", true),
+            ("https://evil.example.com/settings/github-app", false),
+            ("http://zeabur.example.com/settings/github-app", false),
+            ("https://zeabur.example.com:8443/settings/github-app", false),
+            ("https://zeabur.example.com.evil.example/settings", false),
+            ("ftp://zeabur.example.com/settings/github-app", false),
+        ] {
+            assert_eq!(
+                manifest_problem(&redirect_to(url), public).is_none(),
+                same,
+                "{url}"
+            );
+        }
+        assert!(manifest_problem(&request("http://hooks.example.com"), public).is_some());
+        // Without a public URL any http or https address is taken.
+        assert_eq!(
+            manifest_problem(&redirect_to("http://127.0.0.1:8080/settings"), None),
+            None
+        );
     }
 
     #[test]

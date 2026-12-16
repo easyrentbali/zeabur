@@ -2,7 +2,7 @@ import { useForm } from "@tanstack/react-form"
 
 import type { Schemas } from "@/api/client"
 import { FormField } from "@/components/form-field"
-import { GateTip, useHintGate } from "@/components/gate"
+import { GateTip, gateOf } from "@/components/gate"
 import { usePlanner } from "@/components/plan/planner"
 import { useT } from "@/i18n"
 import {
@@ -12,7 +12,7 @@ import {
   type BuildLimit,
 } from "@/model/project"
 import { Button } from "@zeabur-oss/design-system/components/button"
-import { Card, CardFooter, CardRow, SectionLabel } from "@zeabur-oss/design-system/components/card"
+import { SettingRow, SettingRows } from "@/components/settings-rows"
 import { Input } from "@zeabur-oss/design-system/components/input"
 
 /** The memory and CPU one build of the project may use; empty uses Builder's default. */
@@ -29,7 +29,7 @@ export function BuildLimits({ namespace }: { namespace: Schemas.ProjectNamespace
 function LimitsForm({ namespace }: { namespace: Schemas.ProjectNamespace }) {
   const t = useT()
   const planner = usePlanner(namespace.name)
-  const gate = useHintGate("changeBuildLimits", namespace.canAdopt)
+  const gate = gateOf("changeBuildLimits", namespace.canAdopt, "project")
   const closed = !gate.open
   const ceiling = buildCeiling(namespace)
   const initial = { buildMemory: namespace.buildMemory ?? "", buildCpu: namespace.buildCpu ?? "" }
@@ -65,19 +65,22 @@ function LimitsForm({ namespace }: { namespace: Schemas.ProjectNamespace }) {
     },
   ]
   return (
-    <section id="builds" className="scroll-mt-20">
-      <SectionLabel>{t("projectSettings.builds")}</SectionLabel>
+    <section>
       <form
         onSubmit={(event) => {
           event.preventDefault()
           if (!closed) void form.handleSubmit()
         }}
       >
-        <Card variant="list">
+        <SettingRows>
           {rows.map((row) => (
             <form.Field key={row.name} name={row.name} validators={{ onChange: check(row.name) }}>
               {(f) => (
-                <CardRow label={row.label} description={row.hint} className="max-sm:items-stretch">
+                <SettingRow
+                  label={row.label}
+                  description={row.hint}
+                  className="max-sm:items-stretch"
+                >
                   <FormField
                     label={row.label}
                     hideLabel
@@ -94,7 +97,7 @@ function LimitsForm({ namespace }: { namespace: Schemas.ProjectNamespace }) {
                       onBlur={f.handleBlur}
                     />
                   </FormField>
-                </CardRow>
+                </SettingRow>
               )}
             </form.Field>
           ))}
@@ -109,7 +112,7 @@ function LimitsForm({ namespace }: { namespace: Schemas.ProjectNamespace }) {
           >
             {([changed, valid]) =>
               closed || changed ? (
-                <CardFooter className="justify-end">
+                <div className="flex items-center justify-end gap-2 py-3">
                   {closed ? null : (
                     <Button type="button" variant="ghost" size="sm" onClick={() => form.reset()}>
                       {t("draft.discard")}
@@ -120,11 +123,11 @@ function LimitsForm({ namespace }: { namespace: Schemas.ProjectNamespace }) {
                       {t("action.saveBuildLimits")}
                     </Button>
                   </GateTip>
-                </CardFooter>
+                </div>
               ) : null
             }
           </form.Subscribe>
-        </Card>
+        </SettingRows>
       </form>
       {planner.dialog}
     </section>

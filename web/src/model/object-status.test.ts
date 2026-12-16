@@ -56,6 +56,17 @@ describe("conditionHealth", () => {
     expect(conditionHealth({ type: "DiskPressure", status: "False" })).toBe("ok")
     expect(conditionHealth({ type: "Ready", status: "Unknown" })).toBe("idle")
   })
+
+  test("the condition the server names as the failure is not healthy", () => {
+    const completed = { type: "Completed", status: "True" }
+    expect(conditionHealth(completed, "Completed")).toBe("warn")
+    expect(conditionHealth(completed, null)).toBe("ok")
+  })
+
+  test("kstatus: Reconciling is in progress and Stalled fails", () => {
+    expect(conditionHealth({ type: "Reconciling", status: "True" })).toBe("progress")
+    expect(conditionHealth({ type: "Stalled", status: "True" })).toBe("warn")
+  })
 })
 
 describe("toYaml", () => {

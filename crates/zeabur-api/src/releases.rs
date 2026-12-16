@@ -1,7 +1,7 @@
 //! Zeabur's releases on GitHub and which of them is newer than a running version: the update
 //! check of the server and of `zeaburctl` (docs/reference/telemetry.mdx, "Update check").
 //!
-//! [`ask`] makes one request. The server keeps its answer for an hour (`cluster::update`), and
+//! [`ask`] makes one request. The server keeps its answer for an hour (`cluster::upgrade`), and
 //! `zeaburctl` asks on each command.
 
 use std::time::{Duration, SystemTime};
@@ -9,9 +9,10 @@ use std::time::{Duration, SystemTime};
 use axum::http::{self, HeaderMap, HeaderValue, Request};
 use semver::Version;
 use serde::Deserialize;
+use zeabur_http::Https;
+use zeabur_model::Health;
 
-use crate::images::https::Https;
-use crate::views::{ZeaburNewer, ZeaburRelease};
+use crate::views::{InstallMethod, ZeaburNewer, ZeaburRelease};
 
 /// Zeabur's releases, newest first. One page is enough.
 pub const RELEASES_URL: &str = "https://api.github.com/repos/zeabur-oss/zeabur/releases";
@@ -162,14 +163,31 @@ pub fn newer(releases: &[ZeaburRelease], running: &str) -> Option<ZeaburNewer> {
         .collect();
     newer.sort_by(|a, b| b.0.cmp_precedence(&a.0));
     let (_, latest) = newer.first()?;
+    let security: Vec<ZeaburRelease> = newer
+        .iter()
+        .filter(|(_, r)| r.security && !r.prerelease)
+        .map(|(_, r)| (*r).clone())
+        .collect();
     Some(ZeaburNewer {
         latest: (*latest).clone(),
-        security: newer
-            .iter()
-            .filter(|(_, r)| r.security && !r.prerelease)
-            .map(|(_, r)| (*r).clone())
-            .collect(),
+        health: if security.is_empty() {
+            Health::Warn
+        } else {
+            Health::Fail
+        },
+        security,
+        upgrade: Vec::new(),
     })
+}
+
+/// The commands that upgrade to `version`, where the way Zeabur was installed has them.
+pub(crate) fn upgrade_commands(by: Option<InstallMethod>, version: &str) -> Vec<String> {
+    match by {
+        Some(InstallMethod::Helm) => vec![format!(
+            "helm upgrade zeabur oci://ghcr.io/zeabur-oss/charts/zeabur \\\n  --version {version} \\\n  --namespace zeabur --reset-then-reuse-values"
+        )],
+        _ => Vec::new(),
+    }
 }
 
 /// `1.2.3`, `v1.2.3-beta.1` or `1.2.3+build`.
@@ -180,6 +198,15 @@ fn version(tag: &str) -> Option<Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_helm_release_has_an_upgrade_command() {
+        let helm = upgrade_commands(Some(InstallMethod::Helm), "0.2.0");
+        assert!(helm[0].contains("--version 0.2.0"), "{helm:?}");
+        for by in [None, Some(InstallMethod::ArgoCd), Some(InstallMethod::Flux)] {
+            assert_eq!(upgrade_commands(by, "0.2.0").len(), 0);
+        }
+    }
 
     fn release(version: &str, security: bool) -> ZeaburRelease {
         ZeaburRelease {
@@ -231,11 +258,13 @@ mod tests {
     #[test]
     fn drafts_are_left_out_and_security_notes_are_marked() {
         let list = parse(
-            br#####"[
+            serde_json::json!([
                 {"tag_name":"v0.1.2","html_url":"https://example.test/0.1.2","body":"## 0.1.2\n\n### Security\n- x"},
                 {"tag_name":"v0.1.3","html_url":"https://example.test/0.1.3","draft":true},
                 {"tag_name":"v0.1.2-beta.0","html_url":"https://example.test/b0","prerelease":true,"body":"#### Security"}
-            ]"#####,
+            ])
+            .to_string()
+            .as_bytes(),
         )
         .unwrap();
         let versions: Vec<_> = list.iter().map(|r| r.version.as_str()).collect();

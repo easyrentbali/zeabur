@@ -1,6 +1,6 @@
 // Objects written as YAML, created through a plan: the editor with templates, what the server
-// would refuse found before planning and pointed at its line, the order of creation beside it, and
-// after a refusal part way, what was created with a plan to delete exactly that.
+// refuses pointed at its line, the order of creation beside it, and after a refusal part way, what
+// was created with a plan to delete exactly that.
 import { useQuery } from "@tanstack/react-query"
 import { getRouteApi, Link, useNavigate } from "@tanstack/react-router"
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react"
@@ -12,26 +12,16 @@ import WarningFillIcon from "~icons/ph/warning-fill"
 import XIcon from "~icons/ph/x"
 
 import type { Problem as ProblemBody, Schemas } from "@/api/client"
-import { creatableQuery, objectsQuery } from "@/api/queries"
+import { creatableQuery } from "@/api/queries"
 import { Hint } from "@/components/bits"
 import { usePlanner } from "@/components/plan/planner"
 import { Problem } from "@/components/problem"
 import { StatusDot } from "@/components/status"
 import type { LineMark, YamlEditorHandle } from "@/components/yaml-editor"
-import { useT, type Translate } from "@/i18n"
+import { useT } from "@/i18n"
 import { cn } from "@/lib/utils"
-import {
-  blocking,
-  check,
-  creates,
-  documentsOf,
-  inCreateOrder,
-  lineOf,
-  servedKind,
-  type Found,
-  type YamlDocument,
-} from "@/model/create"
-import { deletionOf } from "@/model/risk"
+import { check, creates, documentsOf, lineOf, type Found, type YamlDocument } from "@/model/create"
+import { deletionOf } from "@/model/undo"
 import { dropHandoff, handedOff } from "@/lib/adding"
 import { appended, offered, templateOf } from "@/model/templates"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
@@ -60,30 +50,31 @@ const deployment: Schemas.CreatableKind = {
   resource: "deployments",
   kind: "Deployment",
   custom: false,
-  access: "unknown",
+  access: { allowed: false },
 }
 
-const keyOf = (group: string, resource: string) => `${group || "core"}/${resource}`
+function whereOf(t: ReturnType<typeof useT>, at: Schemas.ProblemAt, line: number | undefined) {
+  if (line === undefined) return ""
+  return at.field
+    ? t("create.docLineField", at.change + 1, line, at.field)
+    : t("create.docLine", at.change + 1, line)
+}
 
-function foundText(t: Translate, found: Found, project: string): string {
-  switch (found.code) {
-    case "invalidYaml":
-      return t("create.found.invalidYaml")
-    case "missingField":
-      return t("create.found.missingField", found.field)
-    case "clusterScoped":
-      return t("create.found.clusterScoped", found.kind)
-    case "notServed":
-      return t("create.found.notServed", found.kind, found.apiVersion)
-    case "rights":
-      return t("create.found.rights", found.kind, project)
-    case "otherNamespace":
-      return t("create.found.otherNamespace", found.namespace, project)
-    case "duplicate":
-      return t("create.found.duplicate", found.kind, found.name)
-    case "exists":
-      return t("create.found.exists", found.kind, found.name)
-  }
+function marksOf(
+  t: ReturnType<typeof useT>,
+  project: string,
+  found: Found[],
+  refusedLine: number | undefined,
+  refusal: string | undefined,
+): LineMark[] {
+  const marks: LineMark[] = found.map((f) => ({
+    line: f.line,
+    tone: "warn",
+    message: t("create.found.rights", f.kind, project),
+  }))
+  if (refusedLine !== undefined && refusal)
+    marks.push({ line: refusedLine, tone: "fail", message: refusal })
+  return marks
 }
 
 export function CreatePage() {
@@ -96,23 +87,7 @@ export function CreatePage() {
   useEffect(() => dropHandoff(project), [project])
   const [text, setText] = useState(initial)
   const docs = useMemo(() => documentsOf(text), [text])
-  const kinds = useMemo(() => {
-    const keys = new Set<string>()
-    for (const d of docs) {
-      const served = servedKind(creatable.data, d)
-      if (served) keys.add(keyOf(served.group, served.resource))
-    }
-    return [...keys].toSorted()
-  }, [docs, creatable.data])
-  const objects = useQuery({ ...objectsQuery(project, { kinds }), enabled: kinds.length > 0 })
-  const existing = useMemo(() => {
-    const names = new Set<string>()
-    for (const kind of objects.data?.items ?? [])
-      for (const item of kind.items) names.add(`${keyOf(kind.group, kind.resource)}/${item.name}`)
-    return names
-  }, [objects.data])
-  const found = check(docs, project, { creatable: creatable.data, existing })
-  const stopped = found.some(blocking)
+  const found = check(docs, creatable.data)
 
   const editor = useRef<YamlEditorHandle | undefined>(undefined)
   const jump = (line: number) => editor.current?.jump(line)
@@ -125,13 +100,7 @@ export function CreatePage() {
     return at.line ? doc.line + at.line - 1 : lineOf(doc, at.field ?? undefined)
   }
   const planner = usePlanner(project, toObjects, true, {
-    where: (at) => {
-      const line = lineAt(at)
-      if (line === undefined) return ""
-      return at.field
-        ? t("create.docLineField", at.change + 1, line, at.field)
-        : t("create.docLine", at.change + 1, line)
-    },
+    where: (at) => whereOf(t, at, lineAt(at)),
     onPartial: setPartial,
   })
   const refusedAt = reviewed === text ? planner.refusal?.at : undefined
@@ -140,23 +109,16 @@ export function CreatePage() {
     if (refusedLine !== undefined) editor.current?.jump(refusedLine)
   }, [refusedLine])
 
-  const marks: LineMark[] = found.map((f) => ({
-    line: f.line,
-    tone: blocking(f) ? "fail" : "warn",
-    message: foundText(t, f, project),
-  }))
-  if (refusedLine !== undefined && planner.refusal)
-    marks.push({ line: refusedLine, tone: "fail", message: planner.refusal.title })
+  const marks = marksOf(t, project, found, refusedLine, planner.refusal?.title)
 
   const review = () => {
-    const ordered = inCreateOrder(docs)
     const [only] = docs
     setReviewed(text)
     planner.plan({
       title:
         docs.length === 1 && only
           ? t("create.planOne", only.kind ?? "", only.name ?? "")
-          : t("create.planMany", ordered.length, project),
+          : t("create.planMany", docs.length, project),
       changes: creates(docs),
     })
   }
@@ -203,15 +165,11 @@ export function CreatePage() {
             ) : null}
             {found.length > 0 ? <FoundList project={project} found={found} jump={jump} /> : null}
           </div>
-          <Order docs={docs} found={found} jump={jump} />
+          <Order ordered={docs} found={found} jump={jump} />
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span className="type-meta text-muted-foreground">
-            {stopped
-              ? t("create.fixFirst")
-              : found.length > 0
-                ? t("create.notes", found.length)
-                : null}
+            {found.length > 0 ? t("create.notes", found.length) : null}
           </span>
           <span className="ml-auto flex flex-wrap items-center justify-end gap-2">
             <Link
@@ -221,7 +179,7 @@ export function CreatePage() {
             >
               {t("plan.cancel")}
             </Link>
-            <Button size="sm" disabled={stopped || docs.length === 0} onClick={review}>
+            <Button size="sm" disabled={docs.length === 0} onClick={review}>
               {t("create.review")}
               <CaretRightIcon aria-hidden="true" data-icon="inline-end" />
             </Button>
@@ -232,7 +190,7 @@ export function CreatePage() {
       {partial ? (
         <Partial
           problem={partial}
-          docs={docs}
+          ordered={docs}
           onKeep={() => {
             setPartial(undefined)
             toObjects()
@@ -303,30 +261,18 @@ function FoundList({
   return (
     <ul
       className="flex shrink-0 flex-col rounded-xl border bg-card"
-      aria-label={t("create.problems", found.length)}
+      aria-label={t("create.notes", found.length)}
     >
       {found.map((f) => (
         <li
-          key={`${f.line}/${f.code}`}
+          key={f.line}
           className="flex flex-wrap items-start gap-x-3 gap-y-1 border-b px-4 py-2.5 text-sm last:border-b-0"
         >
-          <StatusDot health={blocking(f) ? "fail" : "warn"} className="mt-1.5" />
-          <span className="min-w-0 flex-1">{foundText(t, f, project)}</span>
-          <span className="flex items-center gap-2">
-            <Button variant="ghost" size="xs" onClick={() => jump(f.line)}>
-              {t("create.docLine", f.document + 1, f.line)}
-            </Button>
-            {f.code === "exists" ? (
-              <Link
-                to="/projects/$project/objects"
-                params={{ project }}
-                search={{ object: f.id }}
-                className={cn(buttonVariants({ variant: "outline", size: "xs" }))}
-              >
-                {t("create.edit", f.name)}
-              </Link>
-            ) : null}
-          </span>
+          <StatusDot health="warn" className="mt-1.5" />
+          <span className="min-w-0 flex-1">{t("create.found.rights", f.kind, project)}</span>
+          <Button variant="ghost" size="xs" onClick={() => jump(f.line)}>
+            {t("create.docLine", f.document + 1, f.line)}
+          </Button>
         </li>
       ))}
     </ul>
@@ -334,19 +280,17 @@ function FoundList({
 }
 
 function Order({
-  docs,
+  ordered,
   found,
   jump,
 }: {
-  docs: YamlDocument[]
+  ordered: YamlDocument[]
   found: Found[]
   jump: (line: number) => void
 }) {
   const t = useT()
-  const toneOf = (d: YamlDocument) => {
-    const own = found.filter((f) => f.document === d.index)
-    return own.some(blocking) ? "fail" : own.length > 0 ? "warn" : undefined
-  }
+  const toneOf = (d: YamlDocument) =>
+    found.some((f) => f.document === d.index) ? "warn" : undefined
   return (
     <aside className="hidden w-64 shrink-0 flex-col self-start rounded-xl border bg-card lg:flex">
       <header className="flex h-10 items-center gap-1.5 border-b px-4">
@@ -354,7 +298,7 @@ function Order({
         <Hint label={t("create.inOrder")}>{t("create.inOrderHint")}</Hint>
       </header>
       <ol className="flex flex-col py-1">
-        {inCreateOrder(docs).map((d, i) => {
+        {ordered.map((d, i) => {
           const tone = toneOf(d)
           return (
             <li key={d.index}>
@@ -387,18 +331,17 @@ function Order({
 /** A create refused part way: what was created, what was refused, what was not tried. */
 function Partial({
   problem,
-  docs,
+  ordered,
   onKeep,
   onDelete,
 }: {
   problem: ProblemBody
-  docs: YamlDocument[]
+  ordered: YamlDocument[]
   onKeep: () => void
   onDelete: (changes: Schemas.Change[]) => void
 }) {
   const t = useT()
   const applied = problem.applied ?? []
-  const ordered = inCreateOrder(docs)
   const refused = problem.at?.change
   const created = (d: YamlDocument) => applied.some((a) => a.kind === d.kind && a.name === d.name)
   const deletes = applied

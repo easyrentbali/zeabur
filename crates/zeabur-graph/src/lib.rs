@@ -1,4 +1,12 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "tests build JSON fixtures; the non-test build checks production code"
+    )
+)]
 
 mod attribution;
 mod connections;
@@ -8,7 +16,9 @@ mod health;
 pub mod manifest;
 mod mounts;
 mod network;
-pub mod pod_security;
+mod owners;
+mod ownership;
+pub mod placement;
 mod pods;
 mod project;
 mod restart;
@@ -20,11 +30,13 @@ pub use connections::{connections, data_store, named_hosts, names_host};
 pub use env::{env, env_from};
 pub use health::{crash_looping, failing, pod_health, status};
 pub use mounts::mounts;
-pub use network::{port_protocol, ports};
-pub use pods::{pods_of, summary as pod_summary};
+pub use network::{port_protocol, ports, with_node_addresses};
+pub use owners::owners;
+pub use ownership::{ObjectKey, OwnerGraph};
+pub use pods::{PodUse, pod_uses, pods_of, summary as pod_summary};
 pub use project::{endpoint, project, project_with, provenance, with_http_routes};
-pub use snapshot::Snapshot;
+pub use snapshot::{DeclaredObject, OtherObject, OwnerObject, Snapshot};
 pub use workload::{
-    Workload, classify, classify_with, deployment_phase, phase, replicas, summarise,
-    summarise_with, workloads,
+    Stage, Workload, classify, classify_with, conditions, deployment_stage, on_delete, readiness,
+    replicas, rolled_out, stage, stalled, summarise, summarise_with, workloads,
 };

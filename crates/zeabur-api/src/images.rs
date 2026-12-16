@@ -1,36 +1,43 @@
 //! What an image says about itself: `POST /projects/{p}/images/inspect` reads its configuration
 //! from the registry, so the form that deploys it can offer the port it listens on.
 //!
-//! Public images are read anonymously. A private one is read with the credentials the person
-//! typed, or with a pull Secret of the project, which Zeabur reads as the person; credentials go
-//! only to the registry they name. The architectures of the cluster's nodes, where the person
-//! may list nodes, choose among an index's platforms; else `amd64`, then `arm64`.
+//! Only a person who may create Deployments in the project, as a `SelfSubjectAccessReview`
+//! answers, makes Zeabur read a registry. Public images are read anonymously. A private one is
+//! read with the credentials the person typed, or with a pull Secret of the project, which Zeabur
+//! reads as the person; credentials go only to the registry they name. The architectures of the
+//! cluster's nodes, where the person may list nodes, choose among an index's platforms; else
+//! `amd64`, then `arm64`.
+//!
+//! An image in the build registry, such as Zeabur Builder's zot, is read trusting, on top, the CA
+//! that the catalog component providing it names in `provides.registry.ca`, read as the person.
+//! Only connections to that registry's host trust it.
 //!
 //! A registry that cannot be read is an answer, not an error: deploying never waits on it.
 //! Answers are kept for a few minutes, per credential.
 
-pub mod https;
 mod reference;
 pub mod registry;
+mod transport;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use reference::{Reference, registry_name};
 use registry::{Credential, Inspected, Transport, Unreadable};
 use secrecy::zeroize::Zeroizing;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use utoipa::ToSchema;
-use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem};
-use zeabur_kube::ClusterExt as _;
+use zeabur_core::problem::{Denied, Kind, Problem};
 use zeabur_kube::k8s_openapi::api::core::v1::Node;
+use zeabur_kube::{Cluster, ClusterExt as _};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, Problems, read_problem};
+use crate::extract::{Json, Path};
 use crate::handlers::{AppState, Person};
 
 /// How long the whole read may take.
@@ -49,7 +56,17 @@ pub struct Inspector {
     insecure: Vec<String>,
     kept: Mutex<HashMap<String, (Instant, Inspected)>>,
     /// Which addresses the server may connect to.
-    reach: https::Reach,
+    reach: zeabur_http::Reach,
+    /// How a read that brings its own CA connects.
+    extra: Extra,
+}
+
+/// How a read that brings the build registry's CA connects.
+enum Extra {
+    /// Through the given transport, as any other read.
+    Given,
+    /// Over HTTPS to the registry's host, trusting the platform's roots, `trusted_ca` and the CA.
+    Https { trusted_ca: Option<Vec<u8>> },
 }
 
 impl std::fmt::Debug for Inspector {
@@ -68,41 +85,67 @@ impl Inspector {
             transport,
             insecure,
             kept: Mutex::new(HashMap::new()),
-            reach: https::Reach::Any,
+            reach: zeabur_http::Reach::Any,
+            extra: Extra::Given,
         }
     }
 
     /// Which addresses the server may connect to.
     #[must_use]
-    pub const fn reach(&self) -> https::Reach {
+    pub const fn reach(&self) -> zeabur_http::Reach {
         self.reach
     }
 
-    /// Through [`https::Https`] reaching `reach`, trusting what `tls` trusts (see
-    /// [`https::tls`]); the registry of Zeabur Builder is read over HTTPS like any other.
+    /// Through [`zeabur_http::Https`] reaching `reach`, trusting what `tls` trusts (see
+    /// [`zeabur_http::tls`]), which is the platform's roots and `trusted_ca`.
     #[must_use]
-    pub fn connected(reach: https::Reach, tls: &Result<Arc<rustls::ClientConfig>, String>) -> Self {
+    pub fn connected(
+        reach: zeabur_http::Reach,
+        tls: &Result<Arc<rustls::ClientConfig>, String>,
+        trusted_ca: Option<Vec<u8>>,
+    ) -> Self {
         let transport: Arc<dyn Transport> = match tls {
-            Ok(tls) => Arc::new(https::Https::new(reach, tls)),
+            Ok(tls) => Arc::new(zeabur_http::Https::new(reach, tls)),
             Err(error) => Arc::new(Broken(error.clone())),
         };
         let mut insecure: Vec<String> = Vec::new();
-        if reach == https::Reach::Any {
+        if reach == zeabur_http::Reach::Any {
             insecure.extend(["localhost".to_owned(), "127.0.0.1".to_owned()]);
         }
         Self {
             reach,
+            extra: Extra::Https { trusted_ca },
             ..Self::new(transport, insecure)
         }
     }
 
-    fn base(&self, reference: &Reference) -> String {
+    /// The registry's API; a registry with a CA of its own speaks HTTPS.
+    fn base(&self, reference: &Reference, has_ca: bool) -> String {
         let host = reference.api_host();
         let bare = host.rsplit_once(':').map_or(host, |(h, _)| h);
-        if self.insecure.iter().any(|i| i == host || i == bare) {
+        if !has_ca && self.insecure.iter().any(|i| i == host || i == bare) {
             format!("http://{host}")
         } else {
             format!("https://{host}")
+        }
+    }
+
+    /// The transport for a read of `reference` that also trusts the PEM `ca`, at its host only.
+    fn trusting(&self, reference: &Reference, ca: &[u8]) -> Option<Pinned> {
+        let Extra::Https { trusted_ca } = &self.extra else {
+            return None;
+        };
+        let bundle = [trusted_ca.as_deref().unwrap_or_default(), b"\n", ca].concat();
+        match zeabur_http::tls(Some(&bundle)) {
+            Ok(tls) => Some(Pinned {
+                host: reference.api_host().to_ascii_lowercase(),
+                trusting: zeabur_http::Https::new(self.reach, &tls),
+                other: Arc::clone(&self.transport),
+            }),
+            Err(error) => {
+                tracing::debug!(%error, "the build registry's CA is not usable");
+                None
+            }
         }
     }
 
@@ -111,14 +154,16 @@ impl Inspector {
         reference: &Reference,
         credential: Option<&Credential>,
         architectures: &[String],
+        ca: Option<&[u8]>,
     ) -> Result<Inspected, Unreadable> {
         let key = format!(
-            "{}/{}@{}|{}|{}",
+            "{}/{}@{}|{}|{}|{}",
             reference.registry,
             reference.repository,
             reference.tag,
             architectures.join(","),
-            credential.map_or_default(Credential::fingerprint)
+            credential.map_or_default(Credential::fingerprint),
+            ca.map_or_default(|ca| hex::encode(Sha256::digest(ca)))
         );
         if let Some(found) = self.kept.lock().ok().and_then(|kept| {
             kept.get(&key)
@@ -127,12 +172,17 @@ impl Inspector {
         }) {
             return Ok(found);
         }
+        let pinned = ca.and_then(|ca| self.trusting(reference, ca));
+        let transport: &dyn Transport = match &pinned {
+            Some(pinned) => pinned,
+            None => self.transport.as_ref(),
+        };
         let read = tokio::time::timeout(
             DEADLINE,
             registry::inspect(
-                self.transport.as_ref(),
+                transport,
                 reference,
-                self.base(reference),
+                self.base(reference, ca.is_some()),
                 credential,
                 architectures,
             ),
@@ -152,6 +202,35 @@ impl Inspector {
     }
 }
 
+/// Sends a request to `host` through `trusting`, and any other through `other`.
+struct Pinned {
+    host: String,
+    trusting: zeabur_http::Https,
+    other: Arc<dyn Transport>,
+}
+
+impl Transport for Pinned {
+    fn get<'a>(
+        &'a self,
+        get: registry::Get,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<registry::Answer, String>> + Send + 'a>> {
+        let to_host = get
+            .url
+            .parse::<axum::http::Uri>()
+            .ok()
+            .and_then(|uri| {
+                uri.authority()
+                    .map(|a| a.as_str().eq_ignore_ascii_case(&self.host))
+            })
+            .unwrap_or_default();
+        if to_host {
+            Transport::get(&self.trusting, get)
+        } else {
+            self.other.get(get)
+        }
+    }
+}
+
 struct Broken(String);
 
 impl Transport for Broken {
@@ -161,28 +240,6 @@ impl Transport for Broken {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<registry::Answer, String>> + Send + 'a>> {
         let error = format!("Zeabur could not set up TLS: {}", self.0);
         Box::pin(async move { Err(error) })
-    }
-}
-
-/// Credentials for the image's registry.
-#[derive(Clone, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct RegistryLogin {
-    /// The registry, such as `ghcr.io`; used only when it is the image's.
-    pub server: String,
-    /// The username.
-    pub username: String,
-    /// The password or access token.
-    #[schema(value_type = String)]
-    pub password: SecretString,
-}
-
-impl std::fmt::Debug for RegistryLogin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RegistryLogin")
-            .field("server", &self.server)
-            .field("username", &self.username)
-            .finish_non_exhaustive()
     }
 }
 
@@ -198,7 +255,7 @@ pub struct InspectRequest {
     pub pull_secret: Option<String>,
     /// Credentials typed in, used instead of `pullSecret`.
     #[serde(default)]
-    pub registry: Option<RegistryLogin>,
+    pub registry: Option<zeabur_plan::RegistryLogin>,
 }
 
 /// A port the image declares (`EXPOSE`).
@@ -274,13 +331,15 @@ impl ImageInspection {
 }
 
 /// Reads an image's configuration from its registry: the ports it declares and the user it runs
-/// as. A registry that cannot be read answers `200` with `unreadable`.
+/// as. Refused with `403` unless the person may create Deployments in the project. A registry
+/// that cannot be read answers `200` with `unreadable`.
 #[utoipa::path(post, path = "/api/v1/projects/{project}/images/inspect", tag = "projects",
     operation_id = "inspectImage",
-    params(("project" = String, Path, description = "The project's namespace")),
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
     request_body = InspectRequest,
     responses((status = 200, body = ImageInspection),
-              (status = 400, body = Problem, content_type = PROBLEM)))]
+              Problems<400>,
+              Problems<403>))]
 pub(crate) async fn inspect(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -296,11 +355,12 @@ pub(crate) async fn inspect(
             ),
         ))
     })?;
+    may_deploy(cluster.as_ref(), &project).await?;
     let credential = match (&request.registry, &request.pull_secret) {
         (Some(login), _) => {
             (registry_name(&login.server) == reference.registry).then(|| Credential {
                 username: login.username.clone(),
-                password: login.password.clone(),
+                password: SecretString::from(login.password.clone()),
             })
         }
         (None, Some(secret)) => match cluster.reveal_secret(&project, secret).await {
@@ -336,9 +396,15 @@ pub(crate) async fn inspect(
     } else {
         architectures
     };
+    let ca = published_ca(cluster.as_ref(), &state, &reference.registry).await;
     let answer = match state
         .images
-        .inspect(&reference, credential.as_ref(), &architectures)
+        .inspect(
+            &reference,
+            credential.as_ref(),
+            &architectures,
+            ca.as_deref(),
+        )
         .await
     {
         Ok(read) => {
@@ -371,6 +437,61 @@ pub(crate) async fn inspect(
         }
     };
     Ok(Json(answer))
+}
+
+/// Refused unless kube-apiserver says the person may create Deployments in `project`, so only
+/// someone who may deploy there makes Zeabur read a registry.
+async fn may_deploy(cluster: &dyn Cluster, project: &str) -> Result<(), ApiError> {
+    let right = Denied::new("create", "apps", "deployments", Some(project), None);
+    match cluster.review_access(&right).await {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            let mut problem = Problem::new(
+                Kind::Forbidden,
+                format!("The cluster does not let you deploy to project {project}."),
+            );
+            problem.deny(right);
+            Err(ApiError::from(problem))
+        }
+        Err(error) => Err(read_problem(
+            error,
+            "whether you may deploy to the project",
+            right,
+        )),
+    }
+}
+
+/// The CA of the build registry (`builds.registry`), when `server` is it: the Secret key that the
+/// catalog component providing that registry names in `provides.registry.ca`, read as the person.
+/// The declaration comes from the catalog Zeabur reads. Zeabur Builder lets every signed-in user
+/// read its CA-only Secret `registry-ca`, so a Developer of one project reads it too. `None` keeps
+/// the server's own trust: no component provides that registry, or the person may not read the
+/// Secret, or it is not there.
+pub(crate) async fn published_ca(
+    cluster: &dyn Cluster,
+    state: &AppState,
+    server: &str,
+) -> Option<Vec<u8>> {
+    let registry = registry_name(server);
+    if registry_name(state.settings.builds.registry.as_deref()?) != registry {
+        return None;
+    }
+    let snapshot = crate::cluster::catalog::current(state).await.snapshot?;
+    let ca = snapshot
+        .components
+        .values()
+        .filter_map(|file| file.declaration.provides.as_ref()?.registry.as_ref())
+        .find(|provided| registry_name(&provided.host) == registry)?
+        .ca_secret_ref
+        .clone();
+    let namespace = ca.namespace.unwrap_or_default();
+    match cluster.reveal_secret(&namespace, &ca.name).await {
+        Ok(mut values) => values.remove(&ca.key),
+        Err(error) => {
+            tracing::debug!(%error, %namespace, secret = %ca.name, "the registry CA is unreadable");
+            None
+        }
+    }
 }
 
 /// The nodes' architectures, the most common first.
@@ -478,7 +599,9 @@ mod tests {
         assert!(from_pull_secret(&values, "quay.io").is_none());
         let old = BTreeMap::from([(
             ".dockercfg".to_owned(),
-            br#"{"quay.io": {"auth": "dTpw"}}"#.to_vec(),
+            serde_json::json!({"quay.io": {"auth": "dTpw"}})
+                .to_string()
+                .into_bytes(),
         )]);
         assert_eq!(from_pull_secret(&old, "quay.io").unwrap().username, "u");
     }
@@ -491,9 +614,19 @@ mod tests {
         // The fake answers at registry.test.
         let reference = Reference::parse("registry.test/library/nginx").unwrap();
         let amd64 = vec!["amd64".to_owned()];
-        assert!(inspector.inspect(&reference, None, &amd64).await.is_ok());
+        assert!(
+            inspector
+                .inspect(&reference, None, &amd64, None)
+                .await
+                .is_ok()
+        );
         let sent = fake.sent().len();
-        assert!(inspector.inspect(&reference, None, &amd64).await.is_ok());
+        assert!(
+            inspector
+                .inspect(&reference, None, &amd64, None)
+                .await
+                .is_ok()
+        );
         assert_eq!(fake.sent().len(), sent, "read again instead of kept");
         let credential = Credential {
             username: "me".to_owned(),
@@ -501,7 +634,7 @@ mod tests {
         };
         assert!(
             inspector
-                .inspect(&reference, Some(&credential), &amd64)
+                .inspect(&reference, Some(&credential), &amd64, None)
                 .await
                 .is_ok()
         );
@@ -511,13 +644,38 @@ mod tests {
         );
     }
 
+    /// A token service or redirect on another host is reached with the server's own trust.
+    #[tokio::test]
+    async fn only_the_build_registrys_host_trusts_its_ca() {
+        let fake = Arc::new(nginx());
+        let other: Arc<dyn Transport> = Arc::<registry::fake::Registry>::clone(&fake);
+        let pinned = Pinned {
+            host: "127.0.0.1:1".to_owned(),
+            trusting: zeabur_http::Https::new(
+                zeabur_http::Reach::Any,
+                &zeabur_http::tls(None).unwrap(),
+            ),
+            other,
+        };
+        let get = |url: &str| registry::Get {
+            url: url.to_owned(),
+            accept: None,
+            authorization: None,
+            limit: 1024,
+        };
+        assert!(pinned.get(get("https://127.0.0.1:1/v2/")).await.is_err());
+        assert!(fake.sent().is_empty(), "the registry's host went elsewhere");
+        let _answer = pinned.get(get("https://registry.test/token")).await;
+        assert_eq!(fake.sent().len(), 1, "another host trusted the CA");
+    }
+
     #[test]
     fn plain_http_only_for_the_registries_named() {
         let inspector = Inspector::new(
             Arc::new(Broken(String::new())),
             vec!["zot.zot.svc".to_owned()],
         );
-        let base = |image: &str| inspector.base(&Reference::parse(image).unwrap());
+        let base = |image: &str| inspector.base(&Reference::parse(image).unwrap(), false);
         assert_eq!(base("zot.zot.svc:5000/shop/web"), "http://zot.zot.svc:5000");
         assert_eq!(base("nginx"), "https://registry-1.docker.io");
         assert_eq!(base("ghcr.io/acme/web"), "https://ghcr.io");

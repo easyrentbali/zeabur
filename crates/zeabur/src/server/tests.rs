@@ -13,7 +13,7 @@ use http_body_util::BodyExt as _;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
-use zeabur_api::plan_token::PlanKey;
+use zeabur_api::sealing::PlanKey;
 use zeabur_auth::client::{ClientConfig, ExtraRoots, OAuthClient};
 use zeabur_auth::flow::FlowKey;
 use zeabur_auth::session::{Limits, Sessions};
@@ -54,6 +54,7 @@ fn cluster(user: &str) -> MemoryCluster {
         identity: Identity {
             username: user.to_owned(),
             groups,
+            ..Identity::default()
         },
         namespaces: vec![namespace],
         objects: BTreeMap::from([(
@@ -83,6 +84,10 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
+        Self::with(crate::telemetry::Telemetry::off()).await
+    }
+
+    async fn with(telemetry: crate::telemetry::Telemetry) -> Self {
         let issuer = FakeIssuer::start().await;
         let public = BaseUrl::parse_root(PUBLIC).unwrap();
         let oauth = Arc::new(
@@ -122,13 +127,12 @@ impl Rig {
         ));
         let auth = Arc::new(Auth {
             public,
-            issuer: issuer.url(),
             oauth,
             sessions,
             connect,
             flow_key: FlowKey::random().unwrap(),
             clock,
-            telemetry: Arc::new(crate::telemetry::Telemetry::off()),
+            telemetry: Arc::new(telemetry),
         });
         Self {
             issuer,
@@ -198,6 +202,8 @@ impl Rig {
         cookie_pair(&back, "__Host-zeabur")
     }
 
+    /// Plans and applies a change as `session`: the answer of the apply, or of the plan when the
+    /// plan is refused.
     async fn plan_and_apply(&self, session: &str) -> (StatusCode, Value) {
         let change = json!({"changes": [{"op": "env",
             "workload": {"kind": "Deployment", "name": "web"},
@@ -205,11 +211,13 @@ impl Rig {
         let (status, plan) = self
             .post_json("/api/v1/projects/shop/plan", session, &change)
             .await;
-        assert_eq!(status, StatusCode::OK, "{plan}");
+        if status != StatusCode::OK {
+            return (status, plan);
+        }
         self.post_json(
             "/api/v1/projects/shop/apply",
             session,
-            &json!({"token": plan["token"]}),
+            &json!({"changes": change["changes"], "writes": plan["objects"]}),
         )
         .await
     }
@@ -232,7 +240,7 @@ fn encode(bytes: &[u8]) -> String {
 fn jwt(claims: &Value) -> String {
     format!(
         "{}.{}.signature",
-        encode(br#"{"alg":"RS256","typ":"JWT"}"#),
+        encode(json!({"alg":"RS256","typ":"JWT"}).to_string().as_bytes()),
         encode(claims.to_string().as_bytes())
     )
 }
@@ -306,6 +314,25 @@ async fn the_health_check_needs_no_host_or_session() {
         .send(Method::GET, "/api/healthz", &[("host", "10.42.0.7:8080")])
         .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_sign_in_is_sent_once_and_later_requests_send_nothing() {
+    let names = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&names);
+    let show: zeabur_telemetry::Show = Arc::new(move |body| {
+        let body: Value = serde_json::from_str(body).unwrap();
+        log.lock()
+            .unwrap()
+            .push(body["batch"][0]["event"].as_str().unwrap().to_owned());
+    });
+    let rig = Rig::with(crate::telemetry::Telemetry::debug(show)).await;
+    let cookie = rig.sign_in("alice").await;
+    for _ in 0..2 {
+        let (status, _) = rig.get_json("/api/v1/whoami", &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(*names.lock().unwrap(), ["signed_in"]);
 }
 
 #[tokio::test]
@@ -490,80 +517,23 @@ async fn a_signed_in_person_uses_the_api_as_themselves() {
     assert_eq!(view["signsIn"], true);
 }
 
-/// A command-line client presents the person's own token instead of a cookie: it acts as that
-/// person, with that person's rights, and the guard still wants a change to say where it comes
-/// from.
+/// Zeabur signs people in with a session cookie only. A token in `Authorization`, even one
+/// Zeabur Identity issued, signs nothing in.
 #[tokio::test]
-async fn a_bearer_token_acts_as_the_person_who_holds_it() {
+async fn a_bearer_token_without_a_session_is_signed_out() {
     let rig = Rig::new().await;
-    let get = |token: String| {
-        let authorization = format!("Bearer {token}");
-        let rig = &rig;
-        async move {
-            let response = rig
-                .send(
-                    Method::GET,
-                    "/api/v1/whoami",
-                    &[HOST, ("authorization", &authorization)],
-                )
-                .await;
-            (response.status(), json_of(response).await)
-        }
-    };
-    let (status, whoami) = get(rig.token("alice")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(whoami["username"], "alice");
-    let (status, problem) = get(rig.token("mallory")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{problem}");
-
-    let alice = format!("Bearer {}", rig.token("alice"));
-    let plan = json!({"changes": [{"op": "env",
-        "workload": {"kind": "Deployment", "name": "web"},
-        "changes": [{"op": "set", "name": "MODE", "value": "maintenance"}]}]});
-    let post = |headers: &[(&str, &str)]| {
-        let mut request = Request::post("/api/v1/projects/shop/plan")
-            .header("host", HOST.1)
-            .header("authorization", alice.as_str())
-            .header("content-type", "application/json");
-        for (name, value) in headers {
-            request = request.header(*name, *value);
-        }
-        let request = request.body(Body::from(plan.to_string())).unwrap();
-        let app = rig.app.clone();
-        async move { app.oneshot(request).await.unwrap().status() }
-    };
-    assert_eq!(post(&[]).await, StatusCode::FORBIDDEN);
-    assert_eq!(
-        post(&[("origin", PUBLIC), ("zeabur-request", "1")]).await,
-        StatusCode::OK
-    );
-}
-
-/// Zeabur uses only a token from Zeabur Identity. A ServiceAccount token, a token of another
-/// issuer or a static token is signed out, also when kube-apiserver accepts it.
-#[tokio::test]
-async fn a_bearer_token_of_another_issuer_is_signed_out() {
-    let rig = Rig::new().await;
-    for token in [
-        jwt(
-            &json!({"iss": "https://kubernetes.default.svc.cluster.local",
-            "sub": "system:serviceaccount:shop:default"}),
-        ),
-        jwt(&json!({"iss": "kubernetes/serviceaccount", "sub": "alice"})),
-        jwt(&json!({"iss": "https://accounts.google.com", "sub": "alice"})),
-        jwt(&json!({"sub": "alice"})),
-        "alice:1".to_owned(),
-    ] {
-        let response = rig
-            .send(
-                Method::GET,
-                "/api/v1/whoami",
-                &[HOST, ("authorization", &format!("Bearer {token}"))],
-            )
-            .await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{token}");
-        assert_eq!(json_of(response).await["type"], "/problems/signed-out");
-    }
+    let response = rig
+        .send(
+            Method::GET,
+            "/api/v1/whoami",
+            &[
+                HOST,
+                ("authorization", &format!("Bearer {}", rig.token("alice"))),
+            ],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json_of(response).await["type"], "/problems/signed-out");
 }
 
 /// A request with a session cookie uses only the session. When the session ended, a bearer
@@ -586,41 +556,6 @@ async fn an_ended_session_does_not_fall_back_to_a_bearer_token() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-/// A bearer token is not kept, so a tools pod or Zeabur Proxy (log history) never gets it.
-#[tokio::test]
-async fn a_bearer_token_starts_no_tools_pod() {
-    let rig = Rig::new().await;
-    let request = Request::post("/api/v1/cluster/tools/plan")
-        .header("host", HOST.1)
-        .header("authorization", format!("Bearer {}", rig.token("root")))
-        .header("origin", PUBLIC)
-        .header("zeabur-request", "1")
-        .header("content-type", "application/json")
-        .body(Body::from("{}"))
-        .unwrap();
-    let response = rig.app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(json_of(response).await["type"], "/problems/bad-request");
-}
-
-#[test]
-fn a_bearer_token_is_never_handed_on() {
-    use zeabur_api::access::ClusterAccess as _;
-
-    use super::{SessionAccess, Signed};
-
-    let access = SessionAccess {
-        origin: PUBLIC.to_owned(),
-    };
-    let mut parts = Request::builder().body(()).unwrap().into_parts().0;
-    parts.extensions.insert(Signed::Token(Connection {
-        cluster: Arc::new(cluster("alice")),
-        token: UserToken::new(SecretString::from("alice:1")).unwrap(),
-    }));
-    assert!(access.for_request(&parts).is_ok());
-    assert!(access.handoff(&parts).is_none());
 }
 
 #[tokio::test]
@@ -735,7 +670,7 @@ async fn changes_from_other_sites_and_hosts_are_refused() {
 }
 
 /// No admin step: an admin account changes the project and reads the nodes directly, and a
-/// regular account gets a plain refusal.
+/// regular account gets a plain refusal, from the plan's dry run of the write.
 #[tokio::test]
 async fn an_admin_account_acts_directly_and_a_regular_one_is_refused() {
     let rig = Rig::new().await;

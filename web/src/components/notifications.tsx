@@ -1,7 +1,6 @@
 // Notifications: where a project's alerts go, or the cluster's. Each channel is a
 // VMAlertmanagerConfig and a Secret; every change is a plan.
 import { useMutation, useQuery } from "@tanstack/react-query"
-import { Link } from "@tanstack/react-router"
 import { useId, useState } from "react"
 import { toast } from "sonner"
 import DotsThreeIcon from "~icons/ph/dots-three"
@@ -11,24 +10,23 @@ import { isStatus, type Schemas } from "@/api/client"
 import {
   applyNotifications,
   notificationsQuery,
-  planNotifications,
-  queryClient,
+  notificationsPlanQuery,
+  refresh as refreshQuery,
 } from "@/api/queries"
-import { PlanDiffs, PlanFrame } from "@/components/cluster-plan"
+import { PlanDiffs, PlanFrame, writeAction } from "@/components/cluster-plan"
+import { OpenComponentButton } from "@/components/component-installs"
 import { FormField } from "@/components/form-field"
-import { GateTip, useHintGate } from "@/components/gate"
+import { gateOf, GateTip, type Gate } from "@/components/gate"
 import { Frame } from "@/components/members/frame"
 import { LoadingRows } from "@/components/page"
 import { Problem } from "@/components/problem"
-import { permission, Refused } from "@/components/refused"
+import { permission, Refused, Unusable } from "@/components/refused"
 import { StatusDot, StatusPill } from "@/components/status"
 import { useT } from "@/i18n"
 import {
   FIELDS,
-  fixOf,
   formOf,
   KINDS,
-  METRICS_COMPONENT,
   missing,
   missingInEdit,
   NAME_MAX,
@@ -37,13 +35,12 @@ import {
   settingsOf,
   STORED_FIELDS,
   statusHealth,
-  verdict,
   type ChannelForm,
   type ChannelKind,
   type Event,
   type Field,
 } from "@/model/notifications"
-import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
+import { Alert, AlertAction, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 import { Button, buttonVariants } from "@zeabur-oss/design-system/components/button"
 import { Card, CardRow } from "@zeabur-oss/design-system/components/card"
 import { Checkbox } from "@zeabur-oss/design-system/components/checkbox"
@@ -60,13 +57,13 @@ import { Input } from "@zeabur-oss/design-system/components/input"
 import { Label } from "@zeabur-oss/design-system/components/label"
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@zeabur-oss/design-system/components/menu"
 import { Select } from "@zeabur-oss/design-system/components/select"
+import { isNotInstalled, isRefused } from "@/lib/status"
 
 type Data = Schemas.Notifications
 type Channel = Schemas.AlertmanagerChannel
 type Request = Schemas.NotificationsPlanRequest
 
 const GROUP = "operator.victoriametrics.com"
-const verdictHealth = { none: "idle", rejected: "fail", waiting: "idle", ok: "ok" } as const
 
 /** A project's channels, or the cluster's when `project` is absent. */
 export function Notifications({ project }: { project?: string }) {
@@ -74,7 +71,7 @@ export function Notifications({ project }: { project?: string }) {
   const query = useQuery(notificationsQuery(project))
   const data = query.data
   if (query.isPending) return <LoadingRows label={t("notify.title")} rows={2} />
-  if (data?.state === "refused" || (query.isError && isStatus(query.error, 403)))
+  if (isRefused(data?.error) || (query.isError && isStatus(query.error, 403)))
     return (
       <Refused
         refusal="unreadable"
@@ -84,11 +81,11 @@ export function Notifications({ project }: { project?: string }) {
       />
     )
   if (query.isError) return <Problem error={query.error} />
-  if (data?.state === "not-installed") return <NotInstalled />
+  if (data && isNotInstalled(data.error)) return <NotInstalled component={data.component} />
   return data ? <Channels data={data} project={project} /> : null
 }
 
-function NotInstalled() {
+function NotInstalled({ component }: { component?: Schemas.ComponentRef | null }) {
   const t = useT()
   return (
     <Empty variant="outline">
@@ -99,15 +96,13 @@ function NotInstalled() {
         <EmptyTitle>{t("notify.notInstalled")}</EmptyTitle>
         <EmptyDescription>{t("notify.notInstalledBody")}</EmptyDescription>
       </EmptyHeader>
-      <EmptyContent>
-        <Link
-          to="/cluster/components"
-          search={{ component: METRICS_COMPONENT }}
-          className={buttonVariants({ size: "sm" })}
-        >
-          {t("notify.install")}
-        </Link>
-      </EmptyContent>
+      {component ? (
+        <EmptyContent>
+          <OpenComponentButton id={component.id} className={buttonVariants({ size: "sm" })}>
+            {t("notify.install")}
+          </OpenComponentButton>
+        </EmptyContent>
+      ) : null}
     </Empty>
   )
 }
@@ -117,37 +112,53 @@ type Open =
   | { as: "edit"; channel: Channel }
   | { as: "plan"; request: Request; title: string }
 
+function VerdictLine({ data }: { data: Data }) {
+  const t = useT()
+  const v = data.verdict
+  return (
+    <p
+      className="flex min-w-0 flex-1 items-center gap-2 type-body font-medium text-main"
+      role="status"
+    >
+      <StatusDot health={v.health} />
+      {v.outcome === "none" ? t("notify.verdict.none") : t(`notify.verdict.${v.outcome}`, v.count)}
+    </p>
+  )
+}
+
 function Channels({ data, project }: { data: Data; project?: string }) {
   const t = useT()
-  const change = useHintGate(
-    project ? "changeNotifications" : "changeClusterNotifications",
-    data.canChange,
-  )
-  const test = useHintGate(project ? "testNotifications" : "testClusterNotifications", data.canTest)
+  const ask = project ? "project" : "cluster"
+  const change = gateOf("changeNotifications", data.canChange, ask)
+  const test = gateOf("testNotifications", data.canTest, ask)
   const [open, setOpen] = useState<Open>()
   const close = () => setOpen(undefined)
   const plan = (request: Request, title: string) => setOpen({ as: "plan", request, title })
-  const v = verdict(data.channels)
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <p
-          className="flex min-w-0 flex-1 items-center gap-2 type-body font-medium text-main"
-          role="status"
-        >
-          <StatusDot health={verdictHealth[v.as]} />
-          {v.as === "none" ? t("notify.verdict.none") : t(`notify.verdict.${v.as}`, v.count)}
-        </p>
+        <VerdictLine data={data} />
         <GateTip gate={change}>
           <Button size="sm" variant="outline" onClick={() => setOpen({ as: "add" })}>
             {t("notify.add")}
           </Button>
         </GateTip>
       </div>
-      {data.rulesInstalled === false ? (
+      {data.rules === "missing" || data.rules === "outdated" ? (
         <Alert variant="warn" role="note">
           <WarningIcon aria-hidden="true" />
-          <AlertDescription>{t("notify.noRules")}</AlertDescription>
+          <AlertDescription>{t(`notify.rules.${data.rules}`)}</AlertDescription>
+          <AlertAction>
+            <GateTip gate={change}>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => plan({ op: "rules" }, t("notify.plan.rules"))}
+              >
+                {t(`notify.rules.${data.rules}Apply`)}
+              </Button>
+            </GateTip>
+          </AlertAction>
         </Alert>
       ) : null}
       {data.channels.length > 0 ? (
@@ -170,6 +181,7 @@ function Channels({ data, project }: { data: Data; project?: string }) {
           ))}
         </Card>
       ) : null}
+      <Unusable errors={data.errors} />
       {open ? (
         <OpenDialog open={open} data={data} project={project} onClose={close} onPlan={plan} />
       ) : null}
@@ -178,9 +190,8 @@ function Channels({ data, project }: { data: Data; project?: string }) {
 }
 
 /** What to do, when Zeabur knows the reason; the operator's words when not. */
-function Reason({ reason }: { reason: string }) {
+function Reason({ reason, fix }: { reason: string; fix?: Schemas.AlertmanagerChannelFix | null }) {
   const t = useT()
-  const fix = fixOf(reason)
   return fix ? (
     <span className="type-meta text-fail-strong">{t(`notify.fix.${fix}`)}</span>
   ) : (
@@ -250,8 +261,8 @@ function ChannelRow({
 }: {
   channel: Channel
   offered: Event[]
-  change: ReturnType<typeof useHintGate>
-  test: ReturnType<typeof useHintGate>
+  change: Gate
+  test: Gate
   onTest: () => void
   onEdit: () => void
   onRemove: () => void
@@ -284,7 +295,7 @@ function ChannelRow({
           <span className="type-meta text-muted-foreground">
             {channel.managed ? events : t("notify.unmanaged")}
           </span>
-          {channel.reason ? <Reason reason={channel.reason} /> : null}
+          {channel.reason ? <Reason reason={channel.reason} fix={channel.fix} /> : null}
         </span>
       }
     >
@@ -399,6 +410,7 @@ function ChannelDialog({
     >
       <form
         id={formId}
+        noValidate
         className="flex flex-col gap-4"
         onSubmit={(event) => {
           event.preventDefault()
@@ -505,7 +517,7 @@ function ChannelField({
     >
       <Input
         size="sm"
-        type={SECRET_FIELDS.includes(field) ? "password" : "text"}
+        type={fieldType(field)}
         inputMode={field === "chatId" ? "numeric" : undefined}
         autoComplete="off"
         spellCheck={false}
@@ -515,6 +527,13 @@ function ChannelField({
       />
     </FormField>
   )
+}
+
+function fieldType(field: Field) {
+  if (SECRET_FIELDS.includes(field)) return "password"
+  if (field === "to" || field === "from") return "email"
+  if (field === "server") return "url"
+  return "text"
 }
 
 function hintOf(kind: ChannelKind, field: Field, t: ReturnType<typeof useT>) {
@@ -544,17 +563,11 @@ function PlanDialog({
   onClose: () => void
 }) {
   const t = useT()
-  const key = notificationsQuery(project).queryKey
-  const refresh = () => void queryClient.invalidateQueries({ queryKey: key })
-  const plan = useQuery({
-    queryKey: [...key, "plan", request],
-    queryFn: ({ signal }) => planNotifications(project, request, signal),
-    retry: false,
-    staleTime: Infinity,
-    gcTime: 0,
-  })
+  const refresh = () => void refreshQuery(notificationsQuery(project))
+  const plan = useQuery(notificationsPlanQuery(project, request))
   const apply = useMutation({
-    mutationFn: (token: string) => applyNotifications(project, token),
+    mutationFn: (planned: Schemas.NotificationsPlan) =>
+      applyNotifications(project, { request, writes: planned.writes }),
     onSuccess: () => {
       if (request.op === "test") toast.success(t("notify.testSent", request.name))
       refresh()
@@ -576,26 +589,28 @@ function PlanDialog({
   )
 }
 
-function Planned({ request, writes }: { request: Request; writes: Schemas.NotificationWrite[] }) {
+function Planned({ request, writes }: { request: Request; writes: Schemas.ClusterWrite[] }) {
   const t = useT()
   if (writes.length === 0) return <p>{t("notify.plan.nothing")}</p>
-  const thing = (write: Schemas.NotificationWrite) =>
-    write.kind === "Secret"
+  const thing = ({ target }: Schemas.ClusterWrite) =>
+    target.kind === "Secret"
       ? t("notify.thing.secret")
-      : write.kind === "Job"
+      : target.kind === "Job"
         ? t("notify.thing.job")
-        : t("notify.thing.channel", request.name)
+        : request.op === "rules"
+          ? t("notify.thing.rules")
+          : t("notify.thing.channel", request.name)
   return (
     <>
       {request.op === "test" ? <p>{t("notify.plan.testHow")}</p> : null}
       <ul className="flex flex-col gap-1">
         {writes.map((write) => (
-          <li key={`${write.kind}/${write.name}`}>
-            {t(`notify.plan.${write.action}`, thing(write))}
+          <li key={`${write.target.kind}/${write.target.name}`}>
+            {t(`notify.plan.${writeAction(write)}`, thing(write))}
           </li>
         ))}
       </ul>
-      {writes.some((write) => write.kind === "Secret" && write.action !== "delete") ? (
+      {writes.some((write) => write.target.kind === "Secret" && write.write.type !== "delete") ? (
         <p className="type-meta text-muted-foreground">{t("notify.plan.hidden")}</p>
       ) : null}
       <PlanDiffs writes={writes} />

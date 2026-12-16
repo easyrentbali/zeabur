@@ -9,16 +9,26 @@
 //!
 //! [builder]: https://github.com/zeabur-oss/builder
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use zeabur_kube::DynamicObject;
+use zeabur_builder_api::build::{Build, ConditionReason, NotifyType, SourceKind};
+use zeabur_builder_api::build_run::{self, BuildRun};
+use zeabur_builder_api::cluster_builder::{ClusterBuilder, Credential, Planner};
+use zeabur_builder_api::common::{Condition, ConditionStatus, ConditionType};
+use zeabur_builder_api::{GROUP, annotations, labels};
+use zeabur_model::readiness::{self, Condition as SentCondition, GenericStatus, Readiness};
+use zeabur_model::{Health, placement};
 
-use crate::{Module, Read, text};
+use crate::{Module, Read, filled};
+
+pub mod phases;
 
 /// The module.
 pub static MODULE: Module = Module {
     id: "zeabur-builder",
+    component: Some("zeabur-builder"),
     capability: "builds",
     reads: &[BUILDS, BUILD_RUNS],
     http: &[],
@@ -26,7 +36,7 @@ pub static MODULE: Module = Module {
 
 /// `builder.zeabur.com/v1alpha1` `Build`, in the project's namespace.
 pub const BUILDS: Read = Read {
-    group: "builder.zeabur.com",
+    group: GROUP,
     version: "v1alpha1",
     resource: "builds",
     kind: "Build",
@@ -34,18 +44,32 @@ pub const BUILDS: Read = Read {
 
 /// `builder.zeabur.com/v1alpha1` `BuildRun`, in the project's namespace.
 pub const BUILD_RUNS: Read = Read {
-    group: "builder.zeabur.com",
+    group: GROUP,
     version: "v1alpha1",
     resource: "buildruns",
     kind: "BuildRun",
 };
 
 /// The label a `BuildRun` and its pod carry with the `BuildRun`'s name.
-pub const RUN_LABEL: &str = "builder.zeabur.com/buildrun";
+/// `builder.zeabur.com/v1alpha1` `ClusterBuilder`, cluster-wide.
+pub const CLUSTER_BUILDERS: Read = Read {
+    group: GROUP,
+    version: "v1alpha1",
+    resource: "clusterbuilders",
+    kind: "ClusterBuilder",
+};
+
+/// The `ClusterBuilder` whose model writes a Dockerfile, which the chart installs when
+/// `agent.enabled` is set.
+pub const AGENT: &str = "agent";
+
+/// The label a `BuildRun` and its pod carry with the `BuildRun`'s name.
+pub const RUN_LABEL: &str = labels::BUILD_RUN;
 
 /// A `Build`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[expect(clippy::struct_excessive_bools, reason = "each is a fact of its own")]
 pub struct ZeaburBuilderBuild {
     /// Its name.
     pub name: String,
@@ -54,7 +78,7 @@ pub struct ZeaburBuilderBuild {
     pub repository: Option<String>,
     /// The Git repository; none for an uploaded folder.
     pub git_url: Option<String>,
-    /// Built from an uploaded folder (`spec.source.archive`) instead of a Git ref.
+    /// Built from an uploaded folder (`spec.source.type: archive`) instead of a Git ref.
     pub archive: bool,
     /// The uploaded folder's manifest digest, once it is named.
     pub archive_digest: Option<String>,
@@ -64,14 +88,16 @@ pub struct ZeaburBuilderBuild {
     /// (`status.uploadToken.request`).
     pub upload_request: Option<String>,
     /// When that upload token expires.
-    pub upload_expires: Option<String>,
+    pub upload_expires_at: Option<Timestamp>,
     /// The branch or tag it follows; `HEAD` (or none) follows the repository's default branch.
     pub git_ref: Option<String>,
     /// The ref the newest commit came from, such as `refs/heads/master`, when the controller
     /// reports it.
     pub resolved_ref: Option<String>,
     /// The Secret it reads the repository's credentials from.
-    pub credentials: Option<String>,
+    pub credentials: Option<BuildCredentials>,
+    /// How it reads the repository; none for an uploaded folder.
+    pub access: Option<BuildGitAccess>,
     /// The build context inside the repository or folder; none for its root.
     pub context_dir: Option<String>,
     /// The Dockerfile, relative to the context; none for `Dockerfile`.
@@ -91,54 +117,52 @@ pub struct ZeaburBuilderBuild {
     pub latest_revision: Option<String>,
     /// The commit the ref points at.
     pub remote_revision: Option<String>,
-    /// The `Ready` condition: `True`, `False` or `Unknown`.
-    pub ready: Option<String>,
-    /// Its reason and message, as the controller wrote them.
-    pub reason: Option<String>,
-    /// The message.
-    pub message: Option<String>,
+    /// Its kstatus readiness.
+    pub readiness: Readiness,
+    /// Its `status.conditions`, as the controller writes them.
+    pub conditions: Vec<SentCondition>,
     /// Why it cannot build: `SourceReady` or `BuilderReady` when `False`.
     pub problem: Option<ZeaburBuilderProblem>,
     /// The Keel webhooks it tells of new images.
     pub keel_webhooks: Vec<String>,
     /// The value of the rebuild annotation, when set.
     pub rebuild_requested: Option<String>,
+    /// `builder.zeabur.com/plan: fresh` is set: every run asks the model for a new Dockerfile.
+    #[serde(default)]
+    pub fresh_plan: bool,
 }
 
 /// A build variable of a `Build`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ZeaburBuilderEnv {
     /// The name.
     pub name: String,
     /// The Secret the value comes from; none for a literal value.
-    pub secret: Option<String>,
+    pub secret_name: Option<String>,
     /// The key in that Secret.
     pub key: Option<String>,
 }
 
-fn env(object: &DynamicObject) -> Vec<ZeaburBuilderEnv> {
-    object
-        .data
-        .pointer("/spec/env")
-        .and_then(serde_json::Value::as_array)
-        .map_or_else(Vec::new, |env| {
-            env.iter()
-                .filter_map(|e| {
-                    let from = e.pointer("/valueFrom/secretKeyRef");
-                    Some(ZeaburBuilderEnv {
-                        name: e["name"].as_str()?.to_owned(),
-                        secret: field(from, "name"),
-                        key: field(from, "key"),
-                    })
-                })
-                .collect()
+fn env(build: &Build) -> Vec<ZeaburBuilderEnv> {
+    build
+        .spec
+        .env
+        .iter()
+        .map(|e| {
+            let from = e.value_from.as_ref().map(|v| &v.secret_key_ref);
+            ZeaburBuilderEnv {
+                name: e.name.clone(),
+                secret_name: from.and_then(|r| filled(Some(&r.name))),
+                key: from.and_then(|r| filled(Some(&r.key))),
+            }
         })
+        .collect()
 }
 
 /// A `Build` that cannot build: the ref cannot be resolved (`SourceReady`) or its
 /// `ClusterBuilder` is missing (`BuilderReady`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ZeaburBuilderProblem {
     /// `SourceReady` or `BuilderReady`.
@@ -148,7 +172,7 @@ pub struct ZeaburBuilderProblem {
     /// The controller's message.
     pub message: Option<String>,
     /// When the condition turned `False`.
-    pub since: Option<String>,
+    pub started_at: Option<Timestamp>,
     /// Whether it needs someone to act. Only `ResolveFailed` (a timeout or a server error) may
     /// clear by itself, so it counts once it has lasted [`TRANSIENT`].
     pub lasting: bool,
@@ -157,42 +181,44 @@ pub struct ZeaburBuilderProblem {
 /// How long a `ResolveFailed` may last before it counts as a failure.
 pub const TRANSIENT: SignedDuration = SignedDuration::from_mins(5);
 
-/// The reason of `SourceReady` while an uploaded folder has no digest yet.
-const WAITING_FOR_UPLOAD: &str = "WaitingForUpload";
-
-fn awaiting_upload(object: &DynamicObject) -> bool {
-    object.data.pointer("/spec/source/archive").is_some()
-        && object.data.pointer("/spec/source/archive/digest").is_none()
+const fn awaiting_upload(build: &Build) -> bool {
+    matches!(&build.spec.source.kind, SourceKind::Archive { archive } if archive.digest.is_none())
 }
 
-fn problem(object: &DynamicObject, now: Option<Timestamp>) -> Option<ZeaburBuilderProblem> {
-    ["SourceReady", "BuilderReady"]
+/// The `Build`'s condition of type `kind`.
+fn condition(build: &Build, kind: ConditionType) -> Option<&Condition> {
+    build
+        .status
+        .as_ref()
+        .and_then(|s| s.conditions.iter().find(|c| c.kind == kind))
+}
+
+fn problem(build: &Build, now: Option<Timestamp>) -> Option<ZeaburBuilderProblem> {
+    let waiting = ConditionReason::WaitingForUpload.to_string();
+    let transient = ConditionReason::ResolveFailed.to_string();
+    [ConditionType::SourceReady, ConditionType::BuilderReady]
         .into_iter()
         .find_map(|kind| {
-            let found = condition(object, kind)
-                .filter(|c| c["status"] == "False" && c["reason"] != WAITING_FOR_UPLOAD)?;
-            let reason = field(Some(found), "reason");
-            let since = field(Some(found), "lastTransitionTime");
-            let lasting = reason.as_deref() != Some("ResolveFailed")
-                || match (
-                    now,
-                    since.as_deref().and_then(|s| s.parse::<Timestamp>().ok()),
-                ) {
+            let found = condition(build, kind)
+                .filter(|c| c.status == ConditionStatus::False && c.reason != waiting)?;
+            let since = Some(found.last_transition_time);
+            let lasting = found.reason != transient
+                || match (now, since) {
                     (Some(now), Some(since)) => now.duration_since(since) >= TRANSIENT,
                     _ => true,
                 };
             Some(ZeaburBuilderProblem {
-                condition: kind.to_owned(),
-                reason,
-                message: field(Some(found), "message"),
-                since,
+                condition: written(kind).unwrap_or_default(),
+                reason: filled(Some(&found.reason)),
+                message: filled(Some(&found.message)),
+                started_at: since,
                 lasting,
             })
         })
 }
 
 /// A `BuildRun`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ZeaburBuilderRun {
     /// Its name, also its Job's and its pod's label.
@@ -212,15 +238,152 @@ pub struct ZeaburBuilderRun {
     /// Details, at most 1 KiB of the Job's output.
     pub message: Option<String>,
     /// When it was created.
-    pub created: Option<String>,
+    pub created_at: Option<Timestamp>,
     /// When it started.
-    pub started: Option<String>,
+    pub started_at: Option<Timestamp>,
     /// When it finished.
-    pub finished: Option<String>,
+    pub finished_at: Option<Timestamp>,
     /// The tags pushed.
     pub tags: Vec<String>,
     /// The pushed manifest's digest.
     pub digest: Option<String>,
+    /// What the `agent` builder's planner reported (`status.plan`); none for another builder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanReport>,
+    /// How many build steps it ran and how many of them came from the cache, once it finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_stats: Option<CacheStats>,
+}
+
+/// A finished run's build steps (`status.cacheStats`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+    /// Distinct steps.
+    pub total: u32,
+    /// Steps answered from the cache.
+    pub cached: u32,
+}
+
+/// What the `agent` builder's planner reported for a run: where the Dockerfile came from, or why
+/// it stopped, and what the model used.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PlanReport {
+    /// `repository` (the repository's own), `previous` (the Dockerfile an earlier run saved) or
+    /// `agent` (the model wrote it in this run); none when it stopped.
+    pub dockerfile: Option<String>,
+    /// Why it stopped without a Dockerfile, such as `ModelKeyMissing` or `NoAppFound`.
+    pub stopped: Option<String>,
+    /// What the person must do, when it stopped.
+    pub detail: Option<String>,
+    /// Whether the model was called.
+    pub model_called: bool,
+    /// Input tokens over every model call.
+    pub input_tokens: u64,
+    /// Output tokens over every model call.
+    pub output_tokens: u64,
+    /// The port the app listens on, when the model wrote the Dockerfile.
+    pub port: Option<u16>,
+    /// The language, such as `Node.js`.
+    pub language: Option<String>,
+    /// Its version, such as `24.9`.
+    pub version: Option<String>,
+    /// Variables the build reads.
+    pub build_variables: Vec<String>,
+    /// Variables the app reads when it starts.
+    pub runtime_variables: Vec<String>,
+}
+
+/// The `agent` `ClusterBuilder`: whether it builds, and how its runs sign in to the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBuilder {
+    /// What its status dot shows; the controller always writes `Ready`.
+    pub health: Health,
+    /// Its kstatus readiness.
+    pub readiness: Readiness,
+    /// Its `status.conditions`, as the controller writes them.
+    pub conditions: Vec<SentCondition>,
+    /// The model provider, such as `anthropic`.
+    pub provider: Option<String>,
+    /// The model, such as `claude-opus-5-5`.
+    pub model: Option<String>,
+    /// What each project whose services build with it needs, to sign in to the model.
+    pub credential: Option<AgentCredential>,
+}
+
+/// What a project needs for the `agent` builder's runs to sign in to the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", tag = "type")]
+pub enum AgentCredential {
+    /// A Secret with the API key.
+    #[serde(rename_all = "camelCase")]
+    Secret {
+        /// The Secret.
+        name: String,
+        /// Its key.
+        key: String,
+    },
+    /// A ServiceAccount whose token the provider exchanges for an access token.
+    #[serde(rename_all = "camelCase")]
+    ServiceAccount {
+        /// The ServiceAccount.
+        name: String,
+    },
+}
+
+/// The `agent` `ClusterBuilder` among `objects`; none when the chart did not install it, or when
+/// it does not plan with an agent.
+#[must_use]
+pub fn agent_builder(objects: &[ClusterBuilder]) -> Option<AgentBuilder> {
+    let builder = objects
+        .iter()
+        .find(|o| o.metadata.name.as_deref() == Some(AGENT))?;
+    let Planner::Agent { agent } = &builder.spec.planner else {
+        return None;
+    };
+    let model = &agent.model;
+    let credential = match model.auth.credential() {
+        Credential::Secret(key) => AgentCredential::Secret {
+            name: key.name.clone(),
+            key: key.key.clone(),
+        },
+        Credential::ServiceAccount(name) => AgentCredential::ServiceAccount {
+            name: name.to_owned(),
+        },
+    };
+    let (readiness, conditions) = kstatus(
+        &builder.metadata,
+        None,
+        builder.status.as_ref().map_or(&[][..], |s| &s.conditions),
+    );
+    Some(AgentBuilder {
+        health: placement::health_once_ready(Some(readiness)),
+        readiness,
+        conditions,
+        provider: filled(Some(&model.provider)),
+        model: filled(Some(&model.model)),
+        credential: Some(credential),
+    })
+}
+
+impl From<build_run::PlanReport> for PlanReport {
+    fn from(report: build_run::PlanReport) -> Self {
+        Self {
+            dockerfile: report.dockerfile.and_then(written),
+            stopped: report.stopped.and_then(written),
+            detail: report.detail.filter(|d| !d.is_empty()),
+            model_called: report.model_called,
+            input_tokens: u64::try_from(report.input_tokens).unwrap_or_default(),
+            output_tokens: u64::try_from(report.output_tokens).unwrap_or_default(),
+            port: report.port.and_then(|p| u16::try_from(p).ok()),
+            language: filled(Some(&report.language)),
+            version: filled(Some(&report.version)),
+            build_variables: report.build_variables,
+            runtime_variables: report.runtime_variables,
+        }
+    }
 }
 
 /// The repository of an image reference: without its digest and tag.
@@ -233,124 +396,204 @@ pub fn repository(image: &str) -> &str {
     }
 }
 
-fn condition<'a>(object: &'a DynamicObject, kind: &str) -> Option<&'a serde_json::Value> {
-    object
-        .data
-        .pointer("/status/conditions")
-        .and_then(serde_json::Value::as_array)?
-        .iter()
-        .find(|c| c["type"] == kind)
+/// How a `Build` reads its Git repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum BuildGitAccess {
+    /// Over HTTP or HTTPS with no credentials.
+    Public,
+    /// Over HTTP or HTTPS with a token or password in a Secret.
+    Token,
+    /// Over SSH, with a deploy key.
+    DeployKey,
 }
 
-fn strings(object: &DynamicObject, pointer: &str) -> Option<Vec<String>> {
-    let found: Vec<String> = object
-        .data
-        .pointer(pointer)?
-        .as_array()?
-        .iter()
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
-    (!found.is_empty()).then_some(found)
+fn access_of(url: Option<&str>, credentials: bool) -> Option<BuildGitAccess> {
+    let url = url?.trim();
+    let web = ["http:", "https:"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    });
+    Some(if !web {
+        BuildGitAccess::DeployKey
+    } else if credentials {
+        BuildGitAccess::Token
+    } else {
+        BuildGitAccess::Public
+    })
 }
 
-fn field(value: Option<&serde_json::Value>, key: &str) -> Option<String> {
-    value
-        .and_then(|v| v[key].as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+/// The Secret a `Build` reads its repository's credentials from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BuildCredentials {
+    /// Its name.
+    pub name: String,
+    /// Whether it is the one Zeabur made for this `Build` (`<name>-git`), which goes with it.
+    pub own: bool,
+}
+
+/// The Secret Zeabur makes for a `Build`'s repository credentials.
+#[must_use]
+pub fn credentials_name(build: &str) -> String {
+    format!("{build}-git")
+}
+
+/// How a value of Zeabur Builder's types is written in its objects, such as `Succeeded`.
+fn written<T: Serialize>(value: T) -> Option<String> {
+    crate::wire_name(&value)
+}
+
+/// The kstatus readiness of a builder object by the generic rule, and its conditions as the API
+/// sends them. A condition of a type this version does not know is left out: the typed read lost
+/// its name.
+fn kstatus(
+    metadata: &ObjectMeta,
+    observed_generation: Option<i64>,
+    conditions: &[Condition],
+) -> (Readiness, Vec<SentCondition>) {
+    let status = GenericStatus {
+        observed_generation,
+        conditions: conditions
+            .iter()
+            .filter(|c| c.kind != ConditionType::Unknown)
+            .filter_map(|c| {
+                Some(SentCondition {
+                    type_: written(c.kind)?,
+                    status: written(c.status)?,
+                    reason: filled(Some(&c.reason)),
+                    message: filled(Some(&c.message)),
+                    last_transition_time: Some(c.last_transition_time),
+                })
+            })
+            .collect(),
+    };
+    (
+        readiness::generic(metadata, &status).readiness,
+        status.conditions,
+    )
 }
 
 /// The `Build`s, sorted by name, read at `now` (see [`ZeaburBuilderProblem::lasting`]).
 #[must_use]
-pub fn builds(objects: &[DynamicObject], now: Option<Timestamp>) -> Vec<ZeaburBuilderBuild> {
-    let mut out: Vec<ZeaburBuilderBuild> = objects
-        .iter()
-        .map(|b| {
-            let latest_image = text(b, "/status/latestImage");
-            let ready = condition(b, "Ready");
-            ZeaburBuilderBuild {
-                name: b.metadata.name.clone().unwrap_or_default(),
-                repository: text(b, "/spec/output/image")
-                    .or_else(|| latest_image.as_deref().map(|i| repository(i).to_owned())),
-                git_url: text(b, "/spec/source/git/url"),
-                git_ref: text(b, "/spec/source/git/ref"),
-                resolved_ref: text(b, "/status/resolvedRef"),
-                credentials: text(b, "/spec/source/credentialsRef/name"),
-                archive: b.data.pointer("/spec/source/archive").is_some(),
-                archive_digest: text(b, "/spec/source/archive/digest"),
-                awaiting_upload: awaiting_upload(b),
-                upload_request: text(b, "/status/uploadToken/request"),
-                upload_expires: text(b, "/status/uploadToken/expiresAt"),
-                context_dir: text(b, "/spec/source/git/contextDir")
-                    .or_else(|| text(b, "/spec/source/archive/contextDir")),
-                dockerfile: text(b, "/spec/source/git/dockerfile")
-                    .or_else(|| text(b, "/spec/source/archive/dockerfile")),
-                env: env(b),
-                builder: text(b, "/spec/builderRef"),
-                suspended: b
-                    .data
-                    .pointer("/spec/suspend")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                latest_image,
-                exposed_ports: strings(b, "/status/exposedPorts"),
-                latest_revision: text(b, "/status/latestRevision"),
-                remote_revision: text(b, "/status/remoteRevision"),
-                ready: field(ready, "status"),
-                reason: field(ready, "reason"),
-                message: field(ready, "message"),
-                problem: problem(b, now),
-                keel_webhooks: b
-                    .data
-                    .pointer("/spec/notify")
-                    .and_then(serde_json::Value::as_array)
-                    .map_or_else(Vec::new, |targets| {
-                        targets
-                            .iter()
-                            .filter(|t| t["type"] == "keel")
-                            .filter_map(|t| t["url"].as_str().map(str::to_owned))
-                            .collect()
-                    }),
-                rebuild_requested: b
-                    .metadata
-                    .annotations
-                    .as_ref()
-                    .and_then(|a| a.get("builder.zeabur.com/rebuild").cloned()),
-            }
-        })
-        .collect();
+pub fn builds(objects: &[Build], now: Option<Timestamp>) -> Vec<ZeaburBuilderBuild> {
+    let mut out: Vec<ZeaburBuilderBuild> =
+        objects.iter().map(|build| read_build(build, now)).collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
+fn read_build(build: &Build, now: Option<Timestamp>) -> ZeaburBuilderBuild {
+    let (spec, status) = (&build.spec, build.status.clone().unwrap_or_default());
+    let source = &spec.source;
+    let git = source.git();
+    let archive = match &source.kind {
+        SourceKind::Archive { archive } => Some(archive),
+        SourceKind::Git { .. } => None,
+    };
+    let latest_image = filled(status.latest_image.as_ref());
+    let (readiness, conditions) = kstatus(
+        &build.metadata,
+        status.observed_generation,
+        &status.conditions,
+    );
+    let name = build.metadata.name.clone().unwrap_or_default();
+    let credentials = source
+        .credentials_ref()
+        .and_then(|c| filled(Some(&c.name)))
+        .map(|secret| BuildCredentials {
+            own: secret == credentials_name(&name),
+            name: secret,
+        });
+    let upload_token = status.upload_token.as_ref();
+    let text = |value: Option<&str>| value.filter(|v| !v.is_empty()).map(str::to_owned);
+    let git_url = git.and_then(|g| filled(Some(&g.url)));
+    ZeaburBuilderBuild {
+        access: access_of(git_url.as_deref(), credentials.is_some()),
+        credentials,
+        name,
+        repository: spec
+            .output
+            .as_ref()
+            .and_then(|o| filled(o.image.as_ref()))
+            .or_else(|| latest_image.as_deref().map(|i| repository(i).to_owned())),
+        git_url,
+        git_ref: git.and_then(|g| filled(Some(&g.git_ref))),
+        resolved_ref: filled(status.resolved_ref.as_ref()),
+        archive: archive.is_some(),
+        archive_digest: filled(archive.and_then(|a| a.digest.as_ref())),
+        awaiting_upload: awaiting_upload(build),
+        upload_request: upload_token.and_then(|t| filled(Some(&t.request))),
+        upload_expires_at: upload_token.map(|t| t.expires_at),
+        context_dir: text(source.context_dir.as_deref()),
+        dockerfile: text(source.dockerfile.as_deref()),
+        env: env(build),
+        builder: filled(Some(&spec.builder_ref)),
+        suspended: spec.suspend,
+        latest_image,
+        exposed_ports: (!status.exposed_ports.is_empty()).then(|| status.exposed_ports.clone()),
+        latest_revision: filled(status.latest_revision.as_ref()),
+        remote_revision: filled(status.remote_revision.as_ref()),
+        readiness,
+        conditions,
+        problem: problem(build, now),
+        keel_webhooks: spec
+            .notify
+            .iter()
+            .filter(|t| match t.kind {
+                NotifyType::Keel => true,
+            })
+            .map(|t| t.url.clone())
+            .collect(),
+        rebuild_requested: build
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(annotations::REBUILD).cloned()),
+        fresh_plan: build
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(annotations::PLAN))
+            .is_some_and(|v| v == annotations::PLAN_FRESH),
+    }
+}
+
 /// The `BuildRun`s, newest first.
 #[must_use]
-pub fn runs(objects: &[DynamicObject]) -> Vec<ZeaburBuilderRun> {
+pub fn runs(objects: &[BuildRun]) -> Vec<ZeaburBuilderRun> {
     let mut out: Vec<ZeaburBuilderRun> = objects
         .iter()
-        .filter_map(|r| {
+        .cloned()
+        .filter_map(|run| {
+            let BuildRun {
+                metadata,
+                spec,
+                status,
+            } = run;
+            let status = status.unwrap_or_default();
             Some(ZeaburBuilderRun {
-                name: r.metadata.name.clone()?,
-                build: text(r, "/spec/buildRef")?,
-                revision: text(r, "/spec/revision"),
-                git_ref: text(r, "/spec/ref"),
-                trigger: text(r, "/spec/trigger"),
-                phase: text(r, "/status/phase"),
-                reason: text(r, "/status/reason"),
-                message: text(r, "/status/message"),
-                created: r
-                    .metadata
-                    .creation_timestamp
-                    .as_ref()
-                    .map(|t| t.0.to_string()),
-                started: text(r, "/status/startTime"),
-                finished: text(r, "/status/completionTime"),
-                tags: crate::strings(r, "/status/tags"),
-                digest: text(r, "/status/imageDigest"),
+                name: metadata.name?,
+                build: filled(Some(&spec.build_ref))?,
+                revision: filled(Some(&spec.revision)),
+                git_ref: filled(spec.git_ref.as_ref()),
+                trigger: spec.trigger.and_then(written),
+                phase: status.phase.and_then(written),
+                reason: status.reason.and_then(written),
+                message: filled(status.message.as_ref()),
+                created_at: metadata.creation_timestamp.map(|t| t.0),
+                started_at: status.start_time,
+                finished_at: status.completion_time,
+                tags: status.tags,
+                digest: filled(status.image_digest.as_ref()),
+                plan: status.plan.map(PlanReport::from),
+                cache_stats: status.cache_stats.map(|c| CacheStats {
+                    total: u32::try_from(c.total).unwrap_or_default(),
+                    cached: u32::try_from(c.cached).unwrap_or_default(),
+                }),
             })
         })
         .collect();
-    out.sort_by(|a, b| (b.created.as_deref(), &b.name).cmp(&(a.created.as_deref(), &a.name)));
+    out.sort_by(|a, b| (b.created_at, &b.name).cmp(&(a.created_at, &a.name)));
     out
 }
 
@@ -359,20 +602,14 @@ pub const BUILD_FAILED: &str = "BuildFailed";
 
 /// Gives a service that runs a `Build`'s image the build's status when it matters.
 ///
-/// A container runs a `Build`'s image when the repositories match, the `Build`'s own
-/// (`spec.output.image`), as a service deployed from Git has. The build has failed when the
-/// newest run failed, or nothing runs and the `Build` is not ready or has a lasting
-/// [`ZeaburBuilderProblem`], such as a branch that does not exist or a deploy key the host
-/// refuses.
+/// A container runs a `Build`'s image when the repositories match the `Build`'s own
+/// (`spec.output.image`). The build has failed when the newest run failed, or nothing runs and the
+/// `Build` is not ready or has a lasting [`ZeaburBuilderProblem`]. A `Build` that waits for its
+/// folder to be uploaded has not failed.
 ///
-/// A `Build` that waits for its folder to be uploaded has not failed. Its service is waiting for
-/// the upload, not building.
-///
-/// Before the first image the service is building, not failing to pull an image that does not
-/// exist, or it has failed with [`BUILD_FAILED`]; its diagnoses go, since the missing image and
-/// the replicas it leaves unready both come from the build. After it, a failed build fails a
-/// service that is otherwise well with [`BUILD_FAILED`] too: what it serves stays, but no new
-/// commit reaches it until someone acts.
+/// Before the first image the service is building, or has failed with [`BUILD_FAILED`], and its
+/// diagnoses go, as the build causes them. After it, a failed build fails an otherwise well service
+/// with [`BUILD_FAILED`] too.
 pub fn built_image(
     service: &mut zeabur_model::Service,
     builds: &[ZeaburBuilderBuild],
@@ -400,15 +637,19 @@ pub fn built_image(
     let failed = newest.is_some_and(|run| run.phase.as_deref() == Some("Failed"))
         || (!running
             && !build.awaiting_upload
-            && (build.ready.as_deref() == Some("False")
+            && (build
+                .conditions
+                .iter()
+                .any(|c| c.type_ == "Ready" && c.status == "False")
                 || build.problem.as_ref().is_some_and(|p| p.lasting)));
     let build_failed = |word| zeabur_model::ServiceStatus {
-        health: zeabur_model::Health::Fail,
+        health: Health::Fail,
         word,
         reason: Some(BUILD_FAILED.to_owned()),
+        cause: Some(zeabur_model::PodCause::BuildFailed),
     };
     if build.latest_image.is_some() {
-        if failed && service.status.health != zeabur_model::Health::Fail {
+        if failed && service.status.health != Health::Fail {
             service.status = build_failed(zeabur_model::StatusWord::RolloutStuck);
         }
         return;
@@ -417,15 +658,17 @@ pub fn built_image(
         build_failed(zeabur_model::StatusWord::Failed)
     } else if build.awaiting_upload && !running {
         zeabur_model::ServiceStatus {
-            health: zeabur_model::Health::Idle,
+            health: Health::Idle,
             word: zeabur_model::StatusWord::WaitingUpload,
             reason: None,
+            cause: None,
         }
     } else {
         zeabur_model::ServiceStatus {
-            health: zeabur_model::Health::Progress,
+            health: Health::Progress,
             word: zeabur_model::StatusWord::Building,
             reason: None,
+            cause: None,
         }
     };
     service.diagnoses.clear();
@@ -433,9 +676,54 @@ pub fn built_image(
 
 #[cfg(test)]
 mod tests {
+    use zeabur_kube::DynamicObject;
+    use zeabur_model::readiness::Reason;
+
     use super::*;
 
-    fn object(value: serde_json::Value) -> DynamicObject {
+    #[test]
+    fn a_build_and_a_cluster_builder_send_their_readiness_and_conditions_as_written() {
+        for (conditions, readiness) in crate::cases::conditions() {
+            let status = crate::cases::with(serde_json::json!({}), conditions.as_ref());
+            let build: Build = object(serde_json::json!({
+                "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
+                "metadata": {"name": "web", "namespace": "demo"},
+                "spec": {"builderRef": "railpack",
+                    "source": {"type": "git", "git": {"url": "https://example.com/acme/web"}}},
+                "status": status
+            }));
+            let found = &builds(&[build], None)[0];
+            assert_eq!((found.readiness.status, found.readiness.reason), readiness);
+            assert_eq!(found.conditions, crate::cases::sent(conditions.as_ref()));
+            let agent: ClusterBuilder = object(serde_json::json!({
+                "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "ClusterBuilder",
+                "metadata": {"name": "agent"},
+                "spec": {"type": "agent", "agent": {"image": "planner:1", "model": {
+                    "provider": "anthropic", "model": "claude-opus-5-5",
+                    "auth": {"type": "apiKey", "apiKey": {"name": "model", "key": "anthropic"}}}},
+                    "frontend": {"type": "dockerfile.v0"}},
+                "status": status
+            }));
+            let found = agent_builder(&[agent]).unwrap();
+            assert_eq!((found.readiness.status, found.readiness.reason), readiness);
+            assert_eq!(found.conditions, crate::cases::sent(conditions.as_ref()));
+        }
+    }
+
+    #[test]
+    fn a_condition_type_this_version_does_not_know_is_left_out() {
+        let build: Build = object(serde_json::json!({
+            "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
+            "metadata": {"name": "web", "namespace": "demo"},
+            "spec": {"builderRef": "railpack",
+                "source": {"type": "git", "git": {"url": "https://example.com/acme/web"}}},
+            "status": {"conditions": [{"type": "Mirrored", "status": "True", "reason": "Done",
+                "lastTransitionTime": "2026-10-23T08:00:00Z"}]}
+        }));
+        assert_eq!(builds(&[build], None)[0].conditions, []);
+    }
+
+    fn object<K: serde::de::DeserializeOwned>(value: serde_json::Value) -> K {
         serde_json::from_value(value).unwrap()
     }
 
@@ -459,8 +747,8 @@ mod tests {
             "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
             "metadata": {"name": "web", "namespace": "demo"},
             "spec": {"builderRef": "dockerfile",
-                "source": {"git": {"url": "https://example.com/acme/web",
-                    "contextDir": "apps/web", "dockerfile": "Dockerfile.prod"}},
+                "source": {"type": "git", "git": {"url": "https://example.com/acme/web"},
+                    "contextDir": "apps/web", "dockerfile": "Dockerfile.prod"},
                 "env": [{"name": "NODE_ENV", "value": "production"},
                         {"name": "NPM_TOKEN", "valueFrom": {"secretKeyRef":
                             {"name": "web-build-env", "key": "NPM_TOKEN"}}}]}
@@ -473,12 +761,12 @@ mod tests {
             [
                 ZeaburBuilderEnv {
                     name: "NODE_ENV".to_owned(),
-                    secret: None,
+                    secret_name: None,
                     key: None
                 },
                 ZeaburBuilderEnv {
                     name: "NPM_TOKEN".to_owned(),
-                    secret: Some("web-build-env".to_owned()),
+                    secret_name: Some("web-build-env".to_owned()),
                     key: Some("NPM_TOKEN".to_owned()),
                 },
             ]
@@ -491,22 +779,79 @@ mod tests {
     }
 
     #[test]
+    fn a_build_says_how_it_reads_its_repository() {
+        assert_eq!(access_of(None, false), None);
+        assert_eq!(
+            access_of(Some("https://h/a"), false),
+            Some(BuildGitAccess::Public)
+        );
+        assert_eq!(
+            access_of(Some("HTTP://h/a"), true),
+            Some(BuildGitAccess::Token)
+        );
+        assert_eq!(
+            access_of(Some("git@h:a/b"), true),
+            Some(BuildGitAccess::DeployKey)
+        );
+        assert_eq!(
+            access_of(Some("ssh://git@h/a"), false),
+            Some(BuildGitAccess::DeployKey)
+        );
+    }
+
+    #[test]
+    fn only_the_secret_made_for_a_build_is_its_own() {
+        let build = |name: &str, secret: &str| {
+            object(serde_json::json!({
+                "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
+                "metadata": {"name": name, "namespace": "demo"},
+                "spec": {"builderRef": "dockerfile",
+                    "source": {"type": "git", "git": {"url": "ssh://git@example.com/acme/web",
+                        "credentialsRef": {"name": secret}}}}
+            }))
+        };
+        let found = builds(&[build("api", "shared-git"), build("web", "web-git")], None);
+        let own = |b: &ZeaburBuilderBuild| b.credentials.as_ref().map(|c| c.own);
+        assert_eq!(own(&found[0]), Some(false));
+        assert_eq!(own(&found[1]), Some(true));
+    }
+
+    #[test]
     fn a_build_waiting_for_its_folder_has_not_failed() {
         let build = object(serde_json::json!({
             "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
             "metadata": {"name": "site", "namespace": "demo"},
-            "spec": {"builderRef": "railpack", "source": {"archive": {}},
+            "spec": {"builderRef": "railpack", "source": {"type": "archive", "archive": {}},
                 "output": {"image": "zot:5000/demo/site"}},
             "status": {"uploadToken": {"request": "u1", "secretName": "site-upload",
                     "expiresAt": "2026-10-23T08:15:00Z"},
                 "conditions": [
-                    {"type": "SourceReady", "status": "False", "reason": "WaitingForUpload"},
-                    {"type": "Ready", "status": "False", "reason": "SourceNotReady"}]}
+                    {"type": "SourceReady", "status": "False", "reason": "WaitingForUpload",
+                        "lastTransitionTime": "2026-10-23T08:00:00Z"},
+                    {"type": "Ready", "status": "False", "reason": "NotBuilt",
+                        "lastTransitionTime": "2026-10-23T08:00:00Z"}]}
         }));
         let found = builds(&[build], None);
         assert!(found[0].archive && found[0].awaiting_upload);
         assert_eq!(found[0].upload_request.as_deref(), Some("u1"));
         assert!(found[0].problem.is_none());
+    }
+
+    #[test]
+    fn an_object_this_release_does_not_know_fails_the_read_by_name() {
+        let build = |name: &str, notify: &str| -> DynamicObject {
+            object(serde_json::json!({
+                "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
+                "metadata": {"name": name},
+                "spec": {"builderRef": "railpack",
+                    "source": {"type": "git", "git": {"url": "https://example.com/acme/web"}},
+                    "notify": [{"type": notify, "url": "https://example.com/hook"}]}
+            }))
+        };
+        let error = crate::try_parsed_all::<Build>(&[build("new", "slack"), build("web", "keel")])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Build new"), "{error}");
     }
 
     #[test]
@@ -516,9 +861,8 @@ mod tests {
             "metadata": {"name": "web", "namespace": "demo",
                 "annotations": {"builder.zeabur.com/rebuild": "2026-10-23T08:00:00Z"}},
             "spec": {"builderRef": "railpack",
-                "source": {"git": {"url": "https://example.com/acme/web", "ref": "main"}},
-                "notify": [{"type": "keel", "url": "http://keel:9300/v1/webhooks/native"},
-                           {"type": "generic", "url": "https://example.com/hook"}]},
+                "source": {"type": "git", "git": {"url": "https://example.com/acme/web", "ref": "main"}},
+                "notify": [{"type": "keel", "url": "http://keel:9300/v1/webhooks/native"}]},
             "status": {"latestImage": "zot:5000/demo/web:main-1-abc@sha256:00",
                 "exposedPorts": ["3000/tcp", "53/udp"],
                 "conditions": [{"type": "Ready", "status": "True", "reason": "Succeeded",
@@ -526,7 +870,7 @@ mod tests {
         }));
         let found = builds(&[build], None);
         assert_eq!(found[0].repository.as_deref(), Some("zot:5000/demo/web"));
-        assert_eq!(found[0].ready.as_deref(), Some("True"));
+        assert_eq!(found[0].readiness.reason, Reason::Ready);
         assert_eq!(
             found[0].exposed_ports.as_deref(),
             Some(&["3000/tcp".to_owned(), "53/udp".to_owned()][..])
@@ -547,7 +891,7 @@ mod tests {
             "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
             "metadata": {"name": "api"},
             "spec": {"builderRef": "dockerfile", "output": {"image": "ghcr.io/acme/api"},
-                "source": {"git": {"url": "https://example.com/acme/api", "ref": "main"}}}
+                "source": {"type": "git", "git": {"url": "https://example.com/acme/api", "ref": "main"}}}
         }));
         assert_eq!(
             builds(&[build], None)[0].repository.as_deref(),
@@ -576,12 +920,14 @@ mod tests {
                 "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
                 "metadata": {"name": "web"},
                 "spec": {"builderRef": "railpack",
-                    "source": {"git": {"url": "https://example.com/acme/web", "ref": "HEAD"}}},
+                    "source": {"type": "git", "git": {"url": "https://example.com/acme/web", "ref": "HEAD"}}},
                 "status": {"resolvedRef": "refs/heads/master", "conditions": [
-                    {"type": "BuilderReady", "status": "True", "reason": "Found"},
+                    {"type": "BuilderReady", "status": "True", "reason": "Found",
+                        "lastTransitionTime": "2026-10-23T08:00:00Z"},
                     {"type": "SourceReady", "status": "False", "reason": reason,
                         "message": "no branch or tag `main`", "lastTransitionTime": since},
-                    {"type": "Ready", "status": "Unknown", "reason": "NotBuilt"}]}
+                    {"type": "Ready", "status": "Unknown", "reason": "NotBuilt",
+                        "lastTransitionTime": "2026-10-23T08:00:00Z"}]}
             }))
         };
         let now: Timestamp = "2026-10-23T08:10:00Z".parse().unwrap();
@@ -601,14 +947,95 @@ mod tests {
         let missing = object(serde_json::json!({
             "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
             "metadata": {"name": "web"},
-            "spec": {"builderRef": "nope", "source": {"git": {"url": "https://example.com/a/b"}}},
+            "spec": {"builderRef": "nope", "source": {"type": "git", "git": {"url": "https://example.com/a/b"}}},
             "status": {"conditions": [{"type": "BuilderReady", "status": "False",
-                "reason": "BuilderNotFound", "message": "no ClusterBuilder `nope`"}]}
+                "reason": "BuilderNotFound", "message": "no ClusterBuilder `nope`",
+                "lastTransitionTime": "2026-10-23T08:00:00Z"}]}
         }));
         let found = builds(&[missing], Some(now));
         let problem = found[0].problem.as_ref().unwrap();
         assert_eq!(problem.condition, "BuilderReady");
         assert!(problem.lasting);
-        assert_eq!(found[0].git_ref, None);
+        assert_eq!(found[0].git_ref.as_deref(), Some("HEAD"));
+    }
+    fn cluster_builder(name: &str, auth: &serde_json::Value, ready: &str) -> DynamicObject {
+        object(serde_json::json!({
+            "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "ClusterBuilder",
+            "metadata": {"name": name},
+            "spec": {"type": "agent", "agent": {"image": "planner:1", "model": {
+                "provider": "anthropic", "model": "claude-opus-5-5", "auth": auth}},
+                "frontend": {"type": "dockerfile.v0"}},
+            "status": {"conditions": [{"type": "Ready", "status": ready, "reason": "Checked",
+                "lastTransitionTime": "2026-10-23T08:00:00Z"}]},
+        }))
+    }
+
+    #[test]
+    fn the_agent_builder_and_what_a_project_needs_to_sign_in() {
+        let key =
+            serde_json::json!({"type": "apiKey", "apiKey": {"name": "model", "key": "anthropic"}});
+        let found = agent_builder(
+            &crate::try_parsed_all(&[
+                cluster_builder("railpack", &serde_json::json!({"type": "apiKey", "apiKey": {"name": "model", "key": "anthropic"}}), "True"),
+                cluster_builder("agent", &key, "True"),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(found.health, Health::Ok);
+        assert_eq!(
+            (found.provider.as_deref(), found.model.as_deref()),
+            (Some("anthropic"), Some("claude-opus-5-5"))
+        );
+        assert_eq!(
+            found.credential,
+            Some(AgentCredential::Secret {
+                name: "model".to_owned(),
+                key: "anthropic".to_owned(),
+            })
+        );
+        let federation = serde_json::json!({"type": "anthropicFederation",
+            "anthropicFederation": {"serviceAccountName": "builder-agent", "federationRuleId": "r",
+                "organizationId": "o"}});
+        let found = agent_builder(
+            &crate::try_parsed_all(&[cluster_builder("agent", &federation, "False")]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(found.health, Health::Progress);
+        assert_eq!(
+            found.credential,
+            Some(AgentCredential::ServiceAccount {
+                name: "builder-agent".to_owned()
+            })
+        );
+        assert_eq!(
+            agent_builder(
+                &crate::try_parsed_all(&[cluster_builder(
+                    "railpack",
+                    &serde_json::json!({"type": "apiKey", "apiKey": {"name": "model", "key": "anthropic"}}),
+                    "True"
+                )])
+                .unwrap()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_run_carries_the_plan_report() {
+        let run = object(serde_json::json!({
+            "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "BuildRun",
+            "metadata": {"name": "web-1"},
+            "spec": {"buildRef": "web", "revision": "1ce75d01b6978863647da42557a707a479da3a51"},
+            "status": {"phase": "Succeeded", "planSource": "generated", "plan": {
+                "dockerfile": "agent", "modelCalled": true, "inputTokens": 10616,
+                "outputTokens": 704, "port": 5006, "language": "Node.js", "version": "24.9",
+                "runtimeVariables": ["PORT"]}},
+        }));
+        let plan = runs(&[run])[0].plan.clone().unwrap();
+        assert_eq!(plan.dockerfile.as_deref(), Some("agent"));
+        assert_eq!((plan.input_tokens, plan.output_tokens), (10616, 704));
+        assert_eq!(plan.port, Some(5006));
+        assert_eq!(plan.runtime_variables, ["PORT"]);
     }
 }

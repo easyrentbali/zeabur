@@ -1,0 +1,137 @@
+name: Verify and build ERB upstream sync
+
+on:
+  push:
+    branches: [erb-dashboard-install]
+    paths-ignore:
+      - crates/zeabur-api/openapi.yaml
+      - web/src/api/zeabur.ts
+      - web/src/api/rules.ts
+      - docs/**
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Generate reviewed API files, or publish the verified source
+        type: choice
+        default: schema
+        options: [schema, publish]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: erb-upstream-sync-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_CI_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      PHASE: ${{ inputs.phase || 'schema' }}
+      UPSTREAM_REVISION: 320ec319d0f263b03399171565c2dccd0e9c5ee1
+      IMAGE: ghcr.io/easyrentbali/zeabur-oss:sync-${{ github.sha }}
+    steps:
+      - name: Reclaim unused SDKs on the disposable hosted runner
+        run: |
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          for sdk in /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc; do
+            if [ -e "$sdk" ]; then sudo rm -rf -- "$sdk"; fi
+          done
+          df -h .
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the reviewed upstream ancestor
+        run: git merge-base --is-ancestor "$UPSTREAM_REVISION" HEAD
+      - uses: zeabur-oss/.github/actions/ci-setup@d0a0da9d56dee86beba7b02f933b47f80def9555
+        with:
+          # Publication trusts signed Nix substitutions, not an unsigned CI store.
+          nix-cache: 'false'
+      - name: Generate API files and run integration regressions
+        run: |
+          mkdir -p dist
+          nix develop --no-write-lock-file -c bash -euo pipefail -c '
+            bun ci
+            cargo fmt --all --check
+            cargo xtask openapi
+            cargo nextest run --locked -p zeabur-model -p zeabur-graph -p zeabur-kube -p zeabur-catalog -p zeabur-api
+            cd web
+            bun run typecheck
+            bun test --reporter=junit --reporter-outfile=../dist/frontend.xml src/model/service-name.test.ts src/model/node-health.test.ts src/model/service-rows.test.ts src/routes/projects.test.ts src/routes/cluster/components.test.ts src/model/component-button.test.ts src/model/component-state.test.ts
+            bun run fmt:check
+          '
+          git diff --check
+          git rev-parse HEAD > dist/SOURCE_COMMIT
+          sha256sum crates/zeabur-api/openapi.yaml web/src/api/zeabur.ts web/src/api/rules.ts > dist/SHA256SUMS
+      - name: Require committed generated files before publication
+        if: env.PHASE == 'publish'
+        run: git diff --exit-code -- crates/zeabur-api/openapi.yaml web/src/api/zeabur.ts web/src/api/rules.ts
+      - name: Build the exact verified dashboard source
+        if: env.PHASE == 'publish'
+        run: |
+          nix develop --no-write-lock-file -c bash scripts/build-image.sh "$IMAGE"
+          docker build --file Containerfile \
+            --label "org.opencontainers.image.source=https://github.com/easyrentbali/zeabur" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "com.easyrentbali.upstream.revision=$UPSTREAM_REVISION" \
+            --tag "$IMAGE" target/image
+          docker run --rm "$IMAGE" --version > dist/version.txt
+      - name: Publish the verified image
+        if: env.PHASE == 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE"
+          docker inspect "$IMAGE" --format '{{json .RepoDigests}}' > dist/repo-digests.json
+      - name: Sign the immutable image and source receipt
+        if: env.PHASE == 'publish'
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, urllib.request
+          from pathlib import Path
+          raw = urllib.request.urlopen('https://github.com/sigstore/cosign/releases/download/v3.1.4/cosign-linux-amd64', timeout=120).read()
+          if hashlib.sha256(raw).hexdigest() != '424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa':
+              raise SystemExit('Cosign checksum mismatch')
+          tool = Path(os.environ['RUNNER_TEMP']) / 'erb-cosign'
+          tool.write_bytes(raw)
+          tool.chmod(0o700)
+          digests = json.loads(Path('dist/repo-digests.json').read_text())
+          images = [i for i in digests if i.startswith('ghcr.io/easyrentbali/zeabur-oss@sha256:')]
+          if len(images) != 1:
+              raise SystemExit('One immutable ERB image required')
+          receipt = {'schema': 'erb.zeabur-upstream-build.v1', 'sourceCommit': os.environ['GITHUB_SHA'],
+                     'upstreamCommit': os.environ['UPSTREAM_REVISION'], 'image': images[0],
+                     'runId': os.environ['GITHUB_RUN_ID'], 'workflowRef': os.environ['GITHUB_WORKFLOW_REF'],
+                     'version': Path('dist/version.txt').read_text().strip(), 'clusterMutation': False}
+          Path('dist/build-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+          Path('dist/image-ref.txt').write_text(images[0] + '\n')
+          PY
+          "$RUNNER_TEMP/erb-cosign" sign --yes --bundle dist/image-signature.sigstore.json "$(cat dist/image-ref.txt)"
+          "$RUNNER_TEMP/erb-cosign" attest --yes --type https://easyrentbali.com/attestations/dashboard-install/v1 \
+            --predicate dist/build-receipt.json --bundle dist/image-provenance.sigstore.json "$(cat dist/image-ref.txt)"
+      - name: Close this job's registry login
+        if: always() && env.PHASE == 'publish'
+        run: docker logout ghcr.io
+      - name: Retain source generation and validation evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: erb-upstream-${{ env.PHASE }}-${{ github.sha }}
+          path: |
+            dist/
+            crates/zeabur-api/openapi.yaml
+            web/src/api/zeabur.ts
+            web/src/api/rules.ts
+          retention-days: 7
+          if-no-files-found: error

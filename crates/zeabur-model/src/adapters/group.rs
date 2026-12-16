@@ -3,55 +3,22 @@
 use std::collections::BTreeMap;
 
 use crate::adapters::{Conventions, label};
-/// Zeabur's label naming a workload's group explicitly. It always wins.
-pub use crate::kernel::names::LABEL_GROUP as GROUP_LABEL;
 
-/// The recommended label for a component's role in an application, such as `database`.
-pub const COMPONENT_LABEL: &str = "app.kubernetes.io/component";
+/// The Kubernetes recommended label that names the application a workload is part of.
+/// <https://kubernetes.io/docs/concepts/overview/working-with-objects/common-labels/>
+pub const PART_OF_LABEL: &str = "app.kubernetes.io/part-of";
 
-/// The recommended label for an application's name.
-pub const NAME_LABEL: &str = "app.kubernetes.io/name";
-
-/// The group of a workload that names none.
-pub const DEFAULT_GROUP: &str = "default";
-
-/// The group of workloads a database operator runs for a database cluster.
-pub const DATABASES_GROUP: &str = "databases";
-
-/// The group of the operators themselves.
-pub const OPERATORS_GROUP: &str = "operators";
-
-/// The group the labels name: the explicit [`GROUP_LABEL`] wins, the [`COMPONENT_LABEL`] is the
-/// fallback, and anything else is in the [`DEFAULT_GROUP`].
-///
-/// Zeabur only reads the component label: it belongs to whichever chart wrote the workload.
+/// The group the group label of `conventions` names; else the application `part-of` names.
+/// An empty group label puts the workload in no group, even with `part-of`.
 #[must_use]
-pub fn resolve_group(labels: Option<&BTreeMap<String, String>>) -> &str {
-    resolve_group_with(labels, &Conventions::ZEABUR)
-}
-
-/// [`resolve_group`] with the group label of `conventions`.
-#[must_use]
-pub fn resolve_group_with<'a>(
-    labels: Option<&'a BTreeMap<String, String>>,
-    conventions: &Conventions,
-) -> &'a str {
-    explicit_group_with(labels, conventions)
-        .or_else(|| label(labels, COMPONENT_LABEL))
-        .unwrap_or(DEFAULT_GROUP)
-}
-
-/// The group the [`GROUP_LABEL`] names, if it is set.
-#[must_use]
-pub fn explicit_group(labels: Option<&BTreeMap<String, String>>) -> Option<&str> {
-    explicit_group_with(labels, &Conventions::ZEABUR)
-}
-
-/// [`explicit_group`] with the group label of `conventions`.
-#[must_use]
-pub fn explicit_group_with<'a>(
+pub fn group_with<'a>(
     labels: Option<&'a BTreeMap<String, String>>,
     conventions: &Conventions,
 ) -> Option<&'a str> {
-    label(labels, &conventions.group_label)
+    labels
+        .and_then(|labels| labels.get(conventions.group_label.as_ref()))
+        .map_or_else(
+            || label(labels, PART_OF_LABEL),
+            |group| Some(group.as_str()).filter(|group| !group.is_empty()),
+        )
 }

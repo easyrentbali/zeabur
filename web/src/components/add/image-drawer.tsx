@@ -4,26 +4,28 @@ import { useState } from "react"
 import CaretRightIcon from "~icons/ph/caret-right"
 
 import { clusterQuery, creatableQuery } from "@/api/queries"
+import { rules } from "@/api/rules"
+import * as zeabur from "@/api/zeabur"
 import { useTakenNames } from "@/components/add/taken"
 import { AmountInput } from "@/components/amount-input"
-import { FormField, quantity } from "@/components/form-field"
+import { FormField } from "@/components/form-field"
+import { parseQuantity } from "@/lib/amount"
 import { PlanDrawer } from "@/components/plan/plan-drawer"
 import { PortNoteHint, useImageInspection } from "@/components/add/image-port"
 import { Note, PortField, PublicUrlFields, Toggle } from "@/components/add/built-service"
-import { ImageSizeField } from "@/components/add/image-size"
 import { usePlanStep } from "@/components/plan/planner"
 import { SecurityProfileField } from "@/components/security-profile"
-import { growthWords, useStorage } from "@/components/storage-class"
+import { growthWords, newDiskSize, useStorage } from "@/components/storage-class"
+import { useTyped } from "@/lib/typed"
 import { useT } from "@/i18n"
-import { handOff } from "@/lib/adding"
+import { createdYaml, handOff } from "@/lib/adding"
 import { serviceLink } from "@/lib/place"
-import { toYaml } from "@/lib/yaml-out"
 import { portNote, shownPort } from "@/model/image-ports"
 import {
   createImageService,
   hasTag,
   hostProblem,
-  imageObjects,
+  imageChange,
   imageOptions,
   imageProblem,
   nameFromImage,
@@ -34,6 +36,7 @@ import {
   serviceNameProblem,
   suggestedHost,
   type ImageService,
+  publishChoice,
 } from "@/model/image-service"
 import { imageProfile, type Profile } from "@/model/pod-security"
 import { Button } from "@zeabur-oss/design-system/components/button"
@@ -47,7 +50,7 @@ import { Select } from "@zeabur-oss/design-system/components/select"
 import { Textarea } from "@zeabur-oss/design-system/components/textarea"
 
 const MOUNT_PATH = /^\/\S*$/
-const MAX_REPLICAS = 20
+const MAX_REPLICAS = rules["ImageServiceChange.replicas"].maximum
 
 interface Extras {
   env: string
@@ -60,11 +63,11 @@ interface Extras {
   password: string
 }
 
-const newExtras = (): Extras => ({
+const newExtras = (volumeSize: string): Extras => ({
   env: "",
   volume: false,
   mountPath: "/data",
-  volumeSize: "1Gi",
+  volumeSize,
   registry: false,
   server: "",
   username: "",
@@ -81,13 +84,12 @@ export function ImageDrawer({ project, onClose }: { project: string; onClose: ()
   const options = imageOptions(rightsOf(useQuery(creatableQuery(project)).data))
   const taken = useTakenNames(project)
   const [form, setForm] = useState<ImageService>(newImageService)
-  const [extras, setExtras] = useState<Extras>(newExtras)
+  const [extras, more] = useTyped(newExtras(newDiskSize(storage)))
   const [named, setNamed] = useState(false)
   const [hosted, setHosted] = useState(false)
   const [tried, setTried] = useState(false)
   const [moreShown, setMoreShown] = useState(false)
   const set = (patch: Partial<ImageService>) => setForm((f) => ({ ...f, ...patch }))
-  const more = (patch: Partial<Extras>) => setExtras((e) => ({ ...e, ...patch }))
 
   const name = named ? form.name : form.image.trim() ? nameFromImage(form.image, taken) : ""
   const [typedPort, setTypedPort] = useState<string>()
@@ -100,7 +102,8 @@ export function ImageDrawer({ project, onClose }: { project: string; onClose: ()
   const portValue = shownPort(typedPort, inspection)
   const note = portNote(portValue, inspection)
   const port = options.port ? portValue.trim() : ""
-  const publicUrl = options.publicUrl && port !== "" && form.publicUrl
+  const publish = publishChoice(form.publicChosen, form.publicUrl, domains.suffixes)
+  const publicUrl = options.publicUrl && port !== "" && publish
   const host = hosted ? form.host : suggestedHost(name, project, domains.suffixes?.[0])
   const env = parseEnv(extras.env)
   const secrets = options.secrets
@@ -132,7 +135,7 @@ export function ImageDrawer({ project, onClose }: { project: string; onClose: ()
     host: publicUrl ? hostProblem(host) : undefined,
     env: env.bad.length > 0,
     mountPath: volume && !MOUNT_PATH.test(extras.mountPath.trim()),
-    volumeSize: volume && !quantity.test(extras.volumeSize.trim()),
+    volumeSize: volume && parseQuantity(extras.volumeSize) === undefined,
     registry:
       registry && [extras.server, extras.username, extras.password].some((v) => v.trim() === ""),
   }
@@ -147,11 +150,12 @@ export function ImageDrawer({ project, onClose }: { project: string; onClose: ()
     if (blocked) return
     planner.plan({
       title: t("add.planImage", name),
-      changes: createImageService(service(), domains),
+      changes: createImageService(service()),
     })
   }
-  const editYaml = () => {
-    handOff(project, toYaml(imageObjects(service(), domains)))
+  const editYaml = async () => {
+    const { changes } = await zeabur.previewImageService(project, imageChange(service()))
+    handOff(project, createdYaml(changes))
     onClose()
     void navigate({ to: "/projects/$project/create", params: { project } })
   }
@@ -170,7 +174,7 @@ export function ImageDrawer({ project, onClose }: { project: string; onClose: ()
             variant="ghost"
             size="sm"
             className="-ml-3"
-            onClick={editYaml}
+            onClick={() => void editYaml().catch(() => setTried(true))}
             disabled={form.image.trim() === ""}
           >
             {t("add.editYaml")}
@@ -245,8 +249,8 @@ export function ImageDrawer({ project, onClose }: { project: string; onClose: ()
           project={project}
           port={port}
           canPublish={options.publicUrl}
-          on={form.publicUrl}
-          onToggle={(publicUrl) => set({ publicUrl })}
+          on={publish}
+          onToggle={(publicUrl) => set({ publicUrl, publicChosen: true })}
           host={host}
           onHost={(typed) => {
             setHosted(true)
@@ -255,6 +259,20 @@ export function ImageDrawer({ project, onClose }: { project: string; onClose: ()
           domains={domains}
           error={shown(problems.host, () => t(`add.problem.host.${problems.host ?? "empty"}`))}
         />
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <FormField label={t("add.replicas")} hint={volume ? t("add.replicasFixed") : undefined}>
+            <Select
+              size="sm"
+              value={String(volume ? 1 : form.replicas)}
+              disabled={volume}
+              onValueChange={(replicas) => set({ replicas: Number(replicas) })}
+              items={Array.from({ length: MAX_REPLICAS }, (_, i) => ({
+                value: String(i + 1),
+                label: String(i + 1),
+              }))}
+            />
+          </FormField>
+        </div>
         <Collapsible open={moreShown || moreOpen} onOpenChange={setMoreShown}>
           <CollapsibleTrigger variant="disclosure">
             <CaretRightIcon aria-hidden="true" />
@@ -330,24 +348,6 @@ export function ImageDrawer({ project, onClose }: { project: string; onClose: ()
               ) : (
                 <Note>{t("add.noVolume")}</Note>
               )}
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <ImageSizeField size={form.size} onSize={(size) => set({ size })} />
-                <FormField
-                  label={t("add.replicas")}
-                  hint={volume ? t("add.replicasFixed") : undefined}
-                >
-                  <Select
-                    size="sm"
-                    value={String(volume ? 1 : form.replicas)}
-                    disabled={volume}
-                    onValueChange={(replicas) => set({ replicas: Number(replicas) })}
-                    items={Array.from({ length: MAX_REPLICAS }, (_, i) => ({
-                      value: String(i + 1),
-                      label: String(i + 1),
-                    }))}
-                  />
-                </FormField>
-              </div>
               {secrets ? (
                 <div className="flex flex-col gap-3">
                   <Toggle

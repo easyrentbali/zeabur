@@ -18,10 +18,10 @@
 # earlier run left (clusters, images, tools installed by hand) can make a job pass here and fail
 # there: on a VM, snapshot its clean state and restore it after every run.
 #
-# A full disk fails jobs with no error of their own (a log cut off mid-line, a k3s node that
+# A full disk fails jobs with no error of their own (a log that stops mid-line, a k3s node that
 # stops scheduling pods), so the run refuses to start with less than CI_LOCAL_MIN_FREE_GB
 # (default 25) free; each running job's build directory takes several GB. The cluster jobs install
-# the Zeabur Identity release that ZEABUR_IDENTITY_PINNED names (scripts/dev-cluster.sh), or build
+# the Zeabur Identity release of the chart's identity dependency (scripts/dev-cluster.sh), or build
 # ZEABUR_IDENTITY_SRC when it is set.
 set -euo pipefail
 
@@ -32,7 +32,7 @@ min_free_gb="${CI_LOCAL_MIN_FREE_GB:-25}"
 mkdir -p "$out"
 
 # In this order, which puts the cluster jobs last.
-all=(lint test ui fuzz no-ui wording cluster e2e)
+all=(lint test ui desktop fuzz no-ui cluster e2e e2e-full canary)
 for t in "$@"; do
   [[ " ${all[*]} " == *" $t "* ]] || { echo "error: no job named $t" >&2; exit 1; }
 done
@@ -40,7 +40,7 @@ targets=()
 for t in "${all[@]}"; do
   [[ $# -gt 0 && " $* " != *" $t "* ]] || targets+=("$t")
 done
-is_cluster() { [[ "$1" == cluster || "$1" == e2e ]]; }
+is_cluster() { [[ "$1" == cluster || "$1" == e2e || "$1" == e2e-full || "$1" == canary ]]; }
 
 dirs=("$out")
 for t in "${targets[@]}"; do
@@ -72,7 +72,7 @@ run_job() { # $1 = job name
   rsync -a --exclude /target --exclude node_modules --exclude /web/dist --exclude /.direnv \
     "$root/" "$work/"
   local shell=default
-  [[ "$name" != wording ]] || shell=zh
+  [[ "$name" != desktop ]] || shell=desktop
   nix develop "$work#$shell" -c "$work/scripts/ci/$name.sh" >"$out/$name.log" 2>&1 </dev/null || result=FAIL
   [[ "$result" == PASS ]] && rm -rf "$work"
   printf '%-14s %-5s %5ss  %s\n' "$name" "$result" $(($(date +%s) - started)) "$out/$name.log" \
@@ -102,6 +102,6 @@ wait
 
 status=0
 for name in "${targets[@]}"; do
-  grep -q ' PASS ' "$out/$name.result" || status=1
+  rg -qF ' PASS ' "$out/$name.result" || status=1
 done
 exit $status

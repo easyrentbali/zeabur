@@ -11,6 +11,12 @@
 //! The write contract (`contract/mod.rs`) runs here against k3s as the person, as it runs against
 //! the in-memory cluster in `memory.rs`.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "tests build JSON fixtures"
+)]
+
 #[cfg(test)]
 mod contract;
 
@@ -19,9 +25,10 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use k8s_openapi::api::authentication::v1::SelfSubjectReview;
-    use k8s_openapi::api::core::v1::{ConfigMap, Node, Pod, ResourceQuota};
+    use k8s_openapi::api::core::v1::{ConfigMap, Namespace, Node, Pod, ResourceQuota};
     use k8s_openapi::api::rbac::v1::{ClusterRole, ClusterRoleBinding, Role, RoleBinding};
-    use kube::api::{Api, ListParams, PostParams};
+    use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+    use kube::api::{Api, ListParams, Patch, PatchParams, PostParams};
     use serde_json::json;
     use zeabur_kube::{
         Cluster as _, ClusterError, ClusterExt as _, ExecRequest, ExitStatus, ObjectTarget,
@@ -36,7 +43,7 @@ mod tests {
     fn rules() -> serde_json::Value {
         json!([
             {"apiGroups": [""], "resources": ["configmaps"],
-             "verbs": ["get", "list", "create", "patch", "delete"]},
+             "verbs": ["get", "list", "watch", "create", "patch", "delete"]},
             {"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]},
             {"apiGroups": ["apps"], "resources": ["deployments"],
              "verbs": ["get", "create", "patch"]}
@@ -71,6 +78,61 @@ mod tests {
         let elsewhere = Api::<ConfigMap>::namespaced(sandbox.user().kube().clone(), "default");
         let error = elsewhere.list(&ListParams::default()).await.unwrap_err();
         assert_eq!(status_code(&error), Some(403), "{error}");
+    }
+
+    /// One API group with two kinds: `Gadget` at `v1`, the group's preferred version, and
+    /// `Gizmo` at `v1beta1` only, as an operator serves kinds it has not moved to `v1` yet.
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
+    async fn a_kind_outside_the_preferred_version_is_served() {
+        let sandbox = Sandbox::new("zeabur-versions", rules()).await;
+        let group = format!("{}.example.com", sandbox.namespace());
+        let crds = Api::<CustomResourceDefinition>::all(sandbox.admin().clone());
+        for (plural, kind, version) in [("gadgets", "Gadget", "v1"), ("gizmos", "Gizmo", "v1beta1")]
+        {
+            let name = format!("{plural}.{group}");
+            sandbox.delete_crd(&name);
+            let crd = json!({
+                "metadata": {"name": name},
+                "spec": {
+                    "group": group,
+                    "scope": "Namespaced",
+                    "names": {"plural": plural, "singular": plural.trim_end_matches('s'), "kind": kind},
+                    "versions": [{
+                        "name": version, "served": true, "storage": true,
+                        "schema": {"openAPIV3Schema": {
+                            "type": "object", "x-kubernetes-preserve-unknown-fields": true}},
+                    }],
+                },
+            });
+            crds.create(
+                &PostParams::default(),
+                &serde_json::from_value(crd).unwrap(),
+            )
+            .await
+            .expect("custom resource definition");
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let ours = loop {
+            let served = sandbox.user().served_resources().await.expect("discovery");
+            let ours: Vec<(String, String)> = served
+                .into_iter()
+                .filter(|r| r.group == group)
+                .map(|r| (r.kind, r.version))
+                .collect();
+            if ours.len() == 2 || Instant::now() >= deadline {
+                break ours;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        assert_eq!(
+            ours,
+            [
+                ("Gadget".to_owned(), "v1".to_owned()),
+                ("Gizmo".to_owned(), "v1beta1".to_owned()),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -126,8 +188,7 @@ mod tests {
             .await;
         assert_eq!(refused.unwrap_err().code(), Some(403));
 
-        // The listing path skips discovery and may be served from the watch cache; the rules
-        // review hints at the same answer without a refusal.
+        // The listing path skips discovery and may be served from the watch cache.
         let cached: Vec<String> = user
             .list_served_metadata(&resource, sandbox.namespace())
             .await
@@ -137,12 +198,6 @@ mod tests {
             .filter_map(|m| m.name)
             .collect();
         assert!(cached.contains(&"app".to_owned()), "{cached:?}");
-        let rules = user
-            .access_rules(sandbox.namespace())
-            .await
-            .expect("rules review");
-        assert_eq!(rules.list(&resource), zeabur_kube::Access::Allowed);
-        assert_ne!(rules.list(&secrets), zeabur_kube::Access::Allowed);
     }
 
     /// The ConfigMap `name` of the sandbox, as a write addresses it.
@@ -228,6 +283,111 @@ mod tests {
         );
     }
 
+    /// The person's layer of a chart is the `spec.values` of its `HelmChartConfig`, which Zeabur
+    /// writes as `zeabur-settings`; Zeabur's own write of `spec.valuesContent` as `zeabur` leaves
+    /// it out. kube-apiserver tracks each key of `spec.values` (the CRD marks it
+    /// `x-kubernetes-preserve-unknown-fields`), so neither write removes a key that kubectl set,
+    /// and a key the person removes from a map goes without the other keys of the map. A forced
+    /// write of the person's layer takes a key that kubectl set.
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
+    async fn zeaburs_write_keeps_the_keys_another_manager_set_in_spec_values() {
+        use zeabur_kube::helm_controller::helmchartconfigs::HelmChartConfig;
+
+        let rules = json!([{"apiGroups": ["helm.cattle.io"], "resources": ["helmchartconfigs"],
+            "verbs": ["get", "create", "patch"]}]);
+        let sandbox = Sandbox::new("zeabur-values", rules).await;
+        let target = ObjectTarget {
+            api_version: "helm.cattle.io/v1".to_owned(),
+            kind: "HelmChartConfig".to_owned(),
+            plural: "helmchartconfigs".to_owned(),
+            namespace: sandbox.namespace().to_owned(),
+            name: "traefik".to_owned(),
+        };
+        let object = |spec: serde_json::Value| {
+            json!({"apiVersion": "helm.cattle.io/v1", "kind": "HelmChartConfig",
+                "metadata": {"name": "traefik", "namespace": sandbox.namespace()}, "spec": spec})
+        };
+        let write = |body| WriteRequest {
+            target: target.clone(),
+            body,
+            dry_run: false,
+        };
+        let settings_as = |values: serde_json::Value, force: bool| {
+            write(WriteBody::ApplyAs {
+                field_manager: "zeabur-settings",
+                object: object(json!({"values": values})),
+                force,
+            })
+        };
+        let settings = |values: serde_json::Value| settings_as(values, false);
+        sandbox
+            .user()
+            .write(&settings(json!({"a": 1, "nested": {"x": 1, "w": 1}})))
+            .await
+            .expect("the person's layer");
+        // kubectl edit: a merge patch by another manager.
+        sandbox
+            .admin_api::<HelmChartConfig>()
+            .patch(
+                "traefik",
+                &PatchParams {
+                    field_manager: Some("kubectl-edit".to_owned()),
+                    ..PatchParams::default()
+                },
+                &Patch::Merge(json!({"spec": {"values": {"b": 2, "nested": {"y": 2}}}})),
+            )
+            .await
+            .expect("kubectl's keys");
+        let zeabur = write(WriteBody::Apply(object(json!({"valuesContent": "z: 1\n"}))));
+        sandbox.user().write(&zeabur).await.expect("Zeabur's part");
+        let values = |config: HelmChartConfig| config.spec.values.unwrap_or_default();
+        let read = sandbox.user_api::<HelmChartConfig>();
+        let got = read.get("traefik").await.expect("read");
+        assert_eq!(got.spec.values_content.as_deref(), Some("z: 1\n"));
+        assert_eq!(
+            values(got),
+            json!({"a": 1, "b": 2, "nested": {"w": 1, "x": 1, "y": 2}})
+        );
+
+        // The person's layer without `a` and `nested.w`: only those keys go.
+        sandbox
+            .user()
+            .write(&settings(json!({"nested": {"x": 1}})))
+            .await
+            .expect("the person's layer again");
+        let got = read.get("traefik").await.expect("read again");
+        assert_eq!(values(got), json!({"b": 2, "nested": {"x": 1, "y": 2}}));
+        // A key kubectl set is kubectl's: another value is a conflict, not an overwrite.
+        let error = sandbox
+            .user()
+            .write(&settings(json!({"b": 3, "nested": {"x": 1}})))
+            .await
+            .unwrap_err();
+        let ClusterError::Status(status) = error else {
+            panic!("a status answer: {error:?}");
+        };
+        assert_eq!(status.code, 409, "{status:?}");
+        // Forced, the person's value wins, and the key becomes the person's.
+        sandbox
+            .user()
+            .write(&settings_as(json!({"b": 3, "nested": {"x": 1}}), true))
+            .await
+            .expect("the forced layer");
+        let got = read
+            .get("traefik")
+            .await
+            .expect("read after the forced write");
+        assert_eq!(values(got), json!({"b": 3, "nested": {"x": 1, "y": 2}}));
+        sandbox
+            .user()
+            .write(&settings_as(json!({"nested": {"x": 1}}), true))
+            .await
+            .expect("the layer without b");
+        let got = read.get("traefik").await.expect("read after the removal");
+        assert_eq!(values(got), json!({"nested": {"x": 1, "y": 2}}));
+    }
+
     #[tokio::test]
     #[ignore = "needs a disposable cluster"]
     async fn a_json_patch_writes_as_zeabur_and_its_tests_refuse_a_stale_plan() {
@@ -284,6 +444,137 @@ mod tests {
         };
         assert_eq!(status.code, 422, "{status:?}");
         assert_eq!(status.reason, "Invalid", "{status:?}");
+    }
+
+    /// kube-apiserver's `Warning` headers come back with the write: Pod Security admission in
+    /// `warn` mode admits a Pod that breaks the level and says why, a dry run included.
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
+    async fn a_write_returns_what_kube_apiserver_warns_about() {
+        let sandbox = Sandbox::new(
+            "zeabur-warnings",
+            json!([{"apiGroups": [""], "resources": ["pods"], "verbs": ["create"]}]),
+        )
+        .await;
+        Api::<Namespace>::all(sandbox.admin().clone())
+            .patch(
+                sandbox.namespace(),
+                &PatchParams::default(),
+                &Patch::Merge(json!({"metadata": {"labels": {
+                    "pod-security.kubernetes.io/warn": "restricted"
+                }}})),
+            )
+            .await
+            .expect("warn label");
+        let pod = WriteRequest {
+            target: ObjectTarget {
+                api_version: "v1".to_owned(),
+                kind: "Pod".to_owned(),
+                plural: "pods".to_owned(),
+                namespace: sandbox.namespace().to_owned(),
+                name: "web".to_owned(),
+            },
+            body: WriteBody::Create(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "web"},
+                "spec": {"containers": [{"name": "web", "image": "busybox"}]}
+            })),
+            dry_run: true,
+        };
+        let written = sandbox.user().write(&pod).await.expect("dry run");
+        assert!(
+            written
+                .warnings
+                .iter()
+                .any(|w| w.starts_with(r#"would violate PodSecurity "restricted:latest""#)),
+            "{:?}",
+            written.warnings
+        );
+    }
+
+    /// kube-apiserver folds a Secret's `stringData` into `data` and keeps no `stringData`. A plan
+    /// reads the Secret after a key change from the answer to a dry run, so that answer is already
+    /// folded, and holds no value.
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
+    async fn a_dry_run_answers_string_data_folded_into_data_without_values() {
+        use base64::Engine as _;
+        use k8s_openapi::api::core::v1::Secret;
+
+        let sandbox = Sandbox::new(
+            "zeabur-string-data",
+            json!([{"apiGroups": [""], "resources": ["secrets"],
+                    "verbs": ["get", "create", "patch"]}]),
+        )
+        .await;
+        let target = ObjectTarget {
+            api_version: "v1".to_owned(),
+            kind: "Secret".to_owned(),
+            plural: "secrets".to_owned(),
+            namespace: sandbox.namespace().to_owned(),
+            name: "db".to_owned(),
+        };
+        let encoded = |value: &str| base64::engine::general_purpose::STANDARD.encode(value);
+        let created = sandbox
+            .user()
+            .write(&WriteRequest {
+                target: target.clone(),
+                body: WriteBody::Create(json!({"apiVersion": "v1", "kind": "Secret",
+                    "metadata": {"name": "db"}, "data": {"user": encoded("admin-value")}})),
+                dry_run: false,
+            })
+            .await
+            .expect("create the Secret");
+        let patch = |dry_run| WriteRequest {
+            target: target.clone(),
+            body: WriteBody::JsonPatch(json!([
+                {"op": "test", "path": "/metadata/resourceVersion",
+                 "value": created.resource_version.clone().unwrap()},
+                {"op": "add", "path": "/stringData", "value": {"password": "hunter2-value"}}
+            ])),
+            dry_run,
+        };
+
+        let answer = sandbox
+            .user()
+            .write(&patch(true))
+            .await
+            .expect("dry run")
+            .object
+            .expect("the Secret as it would be");
+        assert_eq!(answer["data"], json!({"password": "", "user": ""}));
+        assert_eq!(answer.get("stringData"), None, "{answer}");
+        let text = answer.to_string();
+        for value in ["hunter2-value", "admin-value"] {
+            assert!(
+                !text.contains(value) && !text.contains(&encoded(value)),
+                "{text}"
+            );
+        }
+        let secrets = sandbox.user_api::<Secret>();
+        let stored = secrets.get("db").await.expect("read after the dry run");
+        assert_eq!(
+            stored
+                .data
+                .unwrap_or_default()
+                .into_keys()
+                .collect::<Vec<_>>(),
+            ["user"]
+        );
+
+        sandbox.user().write(&patch(false)).await.expect("write");
+        let stored = secrets.get("db").await.expect("read after the write");
+        assert_eq!(stored.string_data, None);
+        let data = stored.data.unwrap_or_default();
+        assert_eq!(
+            data.get("password").map(|v| v.0.as_slice()),
+            Some(&b"hunter2-value"[..])
+        );
+        assert_eq!(
+            data.get("user").map(|v| v.0.as_slice()),
+            Some(&b"admin-value"[..])
+        );
     }
 
     fn refused<T: std::fmt::Debug>(result: Result<T, ClusterError>) -> bool {
@@ -343,12 +634,14 @@ mod tests {
             "{status:?}"
         );
 
-        let request = |verb: &str, group: &str, resource: &str| zeabur_core::problem::Denied {
-            verb: verb.to_owned(),
-            group: group.to_owned(),
-            resource: resource.to_owned(),
-            name: None,
-            namespace: Some(sandbox.namespace().to_owned()),
+        let request = |verb: &str, group: &str, resource: &str| {
+            zeabur_core::problem::Denied::new(
+                verb,
+                group,
+                resource,
+                Some(sandbox.namespace()),
+                None,
+            )
         };
         let user = sandbox.user();
         assert!(
@@ -366,6 +659,60 @@ mod tests {
         assert!(refused(
             user.list::<ResourceQuota>(Some(sandbox.namespace())).await
         ));
+    }
+
+    /// A project is read-only from its rules review, which also lists the self reviews every
+    /// person may create. `cluster-admin` bound by a RoleBinding writes in that namespace only,
+    /// so a cluster-wide access review refuses a cluster action.
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
+    async fn read_only_and_cluster_actions_come_from_kube_apiserver_reviews() {
+        let sandbox = Sandbox::new(
+            "zeabur-rights",
+            json!([{"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list"]}]),
+        )
+        .await;
+        let (user, namespace) = (sandbox.user(), sandbox.namespace());
+        let read_only = || async {
+            user.access_rules(namespace)
+                .await
+                .expect("rules review")
+                .read_only()
+        };
+        assert_eq!(read_only().await, Some(true));
+
+        Api::<RoleBinding>::namespaced(sandbox.admin().clone(), namespace)
+            .create(
+                &PostParams::default(),
+                &serde_json::from_value(json!({
+                    "metadata": {"name": "cluster-admin"},
+                    "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                                "name": "cluster-admin"},
+                    "subjects": [{"kind": "ServiceAccount", "name": PERSON, "namespace": namespace}]
+                }))
+                .unwrap(),
+            )
+            .await
+            .expect("role binding");
+        // RBAC bindings take effect within moments.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while read_only().await != Some(false) {
+            assert!(
+                Instant::now() < deadline,
+                "still read-only 10 s after the binding"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let cluster_wide = |verb: &str, group: &str, resource: &str| {
+            zeabur_core::problem::Denied::new(verb, group, resource, None, None)
+        };
+        for request in [
+            cluster_wide("patch", "", "nodes"),
+            cluster_wide("create", "velero.io", "schedules"),
+        ] {
+            assert!(!user.review_access(&request).await.unwrap(), "{request:?}");
+        }
     }
 
     #[tokio::test]
@@ -616,6 +963,21 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs a disposable cluster"]
+    async fn contract_a_secret_read_generically_keeps_its_keys_but_not_its_values() {
+        let mut with_secrets = rules();
+        with_secrets.as_array_mut().unwrap().push(json!({
+            "apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "list", "create"]
+        }));
+        let sandbox = Sandbox::new("zeabur-contract", with_secrets).await;
+        contract::a_secret_read_generically_keeps_its_keys_but_not_its_values(
+            sandbox.user(),
+            sandbox.namespace(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
     async fn contract_a_dry_run_validates_strictly_and_stores_nothing() {
         let sandbox = Sandbox::new("zeabur-contract", rules()).await;
         contract::a_dry_run_validates_strictly_and_stores_nothing(
@@ -638,8 +1000,90 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs a disposable cluster"]
+    async fn contract_a_watch_follows_an_object_until_it_is_deleted() {
+        let sandbox = Sandbox::new("zeabur-contract", rules()).await;
+        contract::a_watch_follows_an_object_until_it_is_deleted(
+            sandbox.user(),
+            sandbox.namespace(),
+        )
+        .await;
+    }
+
+    /// Given a person who may list ConfigMaps but not watch them, a watch gives the ConfigMap
+    /// from the list, then `403` and nothing more; without `list`, the first state is `403`.
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
+    async fn a_watch_the_person_may_not_make_ends_with_the_refusal() {
+        use futures_util::StreamExt as _;
+
+        for (verbs, listed) in [
+            (json!(["get", "list", "create"]), true),
+            (json!(["create"]), false),
+        ] {
+            let rules = json!([{"apiGroups": [""], "resources": ["configmaps"], "verbs": verbs}]);
+            let sandbox = Sandbox::new("zeabur-watch-refused", rules).await;
+            let settings = ObjectTarget {
+                api_version: "v1".to_owned(),
+                kind: "ConfigMap".to_owned(),
+                plural: "configmaps".to_owned(),
+                namespace: sandbox.namespace().to_owned(),
+                name: "settings".to_owned(),
+            };
+            let body = json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "settings"}});
+            sandbox
+                .user()
+                .write(&WriteRequest {
+                    target: settings.clone(),
+                    body: WriteBody::Create(body),
+                    dry_run: false,
+                })
+                .await
+                .expect("create the ConfigMap");
+            let resource = settings.resource();
+            let states: Vec<_> = sandbox
+                .user()
+                .watch_object(
+                    &resource,
+                    settings.namespace(),
+                    &settings.name,
+                    Duration::from_secs(30),
+                )
+                .collect()
+                .await;
+            let codes: Vec<_> = states
+                .iter()
+                .map(|state| {
+                    state
+                        .as_ref()
+                        .map(Option::is_some)
+                        .map_err(ClusterError::code)
+                })
+                .collect();
+            let expected = if listed {
+                vec![Ok(true), Err(Some(403))]
+            } else {
+                vec![Err(Some(403))]
+            };
+            assert_eq!(codes, expected, "{states:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
     async fn contract_a_deletion_keeps_to_its_preconditions() {
         let sandbox = Sandbox::new("zeabur-contract", rules()).await;
         contract::a_deletion_keeps_to_its_preconditions(sandbox.user(), sandbox.namespace()).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
+    async fn contract_an_apply_conflicts_on_a_field_another_manager_owns_until_it_is_forced() {
+        let sandbox = Sandbox::new("zeabur-contract", rules()).await;
+        contract::an_apply_conflicts_on_a_field_another_manager_owns_until_it_is_forced(
+            sandbox.user(),
+            sandbox.namespace(),
+        )
+        .await;
     }
 }

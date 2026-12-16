@@ -5,22 +5,33 @@ import { Link } from "@tanstack/react-router"
 import type { Schemas } from "@/api/client"
 import { clusterIssuersQuery } from "@/api/queries"
 import { StatusPill } from "@/components/status"
+import { Unusable } from "@/components/refused"
 import { useT } from "@/i18n"
 import { solverLabel } from "@/model/cluster-issuers"
 import { Section } from "@/routes/cluster/section"
 import { Badge } from "@zeabur-oss/design-system/components/badge"
 import { buttonVariants } from "@zeabur-oss/design-system/components/button"
+import { isNotInstalled } from "@/lib/status"
 
 type Data = Schemas.ClusterIssuers
 
-const readyHealth = { ready: "ok", notReady: "fail", unknown: "idle" } as const
+const readyWord = {
+  ok: "ready",
+  fail: "notReady",
+  warn: "notReady",
+  progress: "notReady",
+  idle: "unknown",
+} as const
+
+const readyMessage = (issuer: Schemas.IssuerView) =>
+  issuer.health === "ok" ? undefined : issuer.conditions.find((c) => c.type === "Ready")?.message
 
 export function IssuersSection() {
   const t = useT()
   const issuers = useQuery(clusterIssuersQuery)
   const data = issuers.data
-  if (!data || data.state === "refused") return null
-  const installed = data.state === "installed"
+  if (!data || (data.error && !isNotInstalled(data.error))) return null
+  const installed = !data.error
   return (
     <Section
       id="cluster-certificates"
@@ -47,13 +58,14 @@ function Installed({ data }: { data: Data }) {
     <>
       <Verdict data={data} />
       {data.issuers.length > 0 ? <List data={data} /> : null}
+      <Unusable errors={[...data.errors, ...data.issuers.flatMap((i) => i.errors ?? [])]} />
     </>
   )
 }
 
 function Verdict({ data }: { data: Data }) {
   const t = useT()
-  const wildcard = data.issuers.find((i) => i.wildcards && i.ready === "ready")
+  const wildcard = data.issuers.find((i) => i.wildcards && i.health === "ok")
   return (
     <p className="type-body text-secondary">
       {wildcard ? t("issuers.wildcardsBy", wildcard.name) : t("issuers.noWildcards")}
@@ -71,8 +83,8 @@ function List({ data }: { data: Data }) {
             <span className="min-w-0 truncate type-mono font-medium" translate="no">
               {issuer.name}
             </span>
-            <StatusPill health={readyHealth[issuer.ready]} size="sm">
-              {t(`issuers.ready.${issuer.ready}`)}
+            <StatusPill health={issuer.health} size="sm">
+              {t(`issuers.ready.${readyWord[issuer.health]}`)}
             </StatusPill>
             {issuer.name === data.default ? (
               <Badge variant="outline">{t("issuers.default")}</Badge>
@@ -80,12 +92,16 @@ function List({ data }: { data: Data }) {
             {issuer.staging ? <Badge variant="warn">{t("issuers.staging")}</Badge> : null}
           </div>
           <p className="type-meta text-muted-foreground">
-            <span translate="no">{issuer.solvers.map(solverLabel).join(", ") || "—"}</span>
-            {t("common.sep")}
+            {issuer.solvers.length > 0 ? (
+              <>
+                <span translate="no">{issuer.solvers.map(solverLabel).join(", ")}</span>
+                {t("common.sep")}
+              </>
+            ) : null}
             {issuer.wildcards ? t("issuers.wildcards") : t("issuers.noWildcard")}
           </p>
-          {issuer.ready === "notReady" && issuer.message ? (
-            <p className="type-meta break-words text-muted-foreground">{issuer.message}</p>
+          {readyMessage(issuer) ? (
+            <p className="type-meta break-words text-muted-foreground">{readyMessage(issuer)}</p>
           ) : null}
         </li>
       ))}

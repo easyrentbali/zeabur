@@ -1,6 +1,11 @@
 // The cluster's Velero backups as the Backups tab tells them: one verdict first, then where
 // backups go, when they run, and how each went.
+import { type BackupTime, backupCron, backupTimeOf } from "@/lib/backup-time"
 import type { Schemas } from "@/api/client"
+import type { Translate } from "@/i18n"
+import { rules } from "@/api/rules"
+import { getDownloadClusterBackupUrl } from "@/api/zeabur"
+import { fits } from "@/model/rules"
 import { type Destination, joinFolder } from "@/model/s3-destinations"
 import type { Health } from "@/model/service"
 
@@ -9,57 +14,42 @@ type Backup = Schemas.VeleroBackup
 type Location = Schemas.VeleroLocation
 type Schedule = Schemas.VeleroSchedule
 
-export const VELERO_COMPONENT = "volume-backup/velero"
-export type Verdict =
-  | { as: "notInstalled" }
-  | { as: "refused" }
-  | { as: "noLocation" }
-  | { as: "locationUnavailable" }
-  | { as: "noSchedule" }
-  | { as: "paused" }
-  | { as: "waiting" }
-  | { as: "failed"; backup: Backup }
-  | { as: "running"; backup: Backup }
-  | { as: "ok"; backup: Backup }
-
 /** The location Zeabur edits: the default one, else the one named `default`. */
 export function mainLocation(data: Data): Location | undefined {
-  return data.locations.find((l) => l.default) ?? data.locations.find((l) => l.name === "default")
+  const readable = data.locations.filter((l) => !l.error)
+  return readable.find((l) => l.default) ?? readable.find((l) => l.name === "default")
+}
+
+/** The objects that do not match their definition, with why, as the page names them. */
+export function unreadableObjects(data: Data): { name: string; error: Schemas.Status }[] {
+  return [...data.locations, ...data.schedules, ...data.backups, ...data.restores].flatMap((o) =>
+    o.error ? [{ name: o.name, error: o.error }] : [],
+  )
 }
 
 /** The schedule Zeabur set up; another one is shown, not edited. */
 export function mainSchedule(data: Data): Schedule | undefined {
-  return data.schedules.find((s) => s.zeabur)
+  return data.schedules.find((s) => s.zeabur && !s.error)
 }
 
-export function verdict(data: Data): Verdict {
-  if (data.state === "not-installed") return { as: "notInstalled" }
-  if (data.state === "refused") return { as: "refused" }
-  const location = mainLocation(data)
-  if (!location) return { as: "noLocation" }
-  if (location.phase === "unavailable") return { as: "locationUnavailable" }
-  const active = data.schedules.filter((s) => !s.paused)
-  if (data.schedules.length === 0) return { as: "noSchedule" }
-  const latest = data.backups.find((b) => b.outcome !== "unknown")
-  if (latest?.outcome === "running") return { as: "running", backup: latest }
-  if (active.length === 0) return { as: "paused" }
-  if (!latest) return { as: "waiting" }
-  if (latest.outcome === "failed" || latest.outcome === "partiallyFailed")
-    return { as: "failed", backup: latest }
-  return { as: "ok", backup: latest }
-}
-
-export const verdictHealth: Record<Verdict["as"], Health> = {
-  notInstalled: "idle",
-  refused: "idle",
-  noLocation: "warn",
-  locationUnavailable: "fail",
-  noSchedule: "warn",
-  paused: "idle",
-  waiting: "progress",
-  failed: "fail",
-  running: "progress",
-  ok: "ok",
+/** How a location shows: the state the server worked out, never its reachability alone. */
+export function locationBadge(t: Translate, location: Location): { health: Health; label: string } {
+  switch (location.state) {
+    case "ok":
+      return { health: "ok", label: t("clusterBackups.phase.available") }
+    case "failing":
+      return location.phase === "Unavailable"
+        ? { health: "fail", label: t("clusterBackups.phase.unavailable") }
+        : { health: "fail", label: t("clusterBackups.phase.lastFailed") }
+    case "waiting":
+      return { health: "idle", label: t("clusterBackups.phase.noBackup") }
+    case "unknown":
+      return location.phase == null
+        ? { health: "idle", label: t("clusterBackups.phase.unknown") }
+        : { health: "idle", label: t("clusterBackups.phase.backupUnknown") }
+    default:
+      return { health: "idle", label: t("clusterBackups.phase.unknown") }
+  }
 }
 
 export const outcomeHealth: Record<Schemas.BackupOutcome, Health> = {
@@ -70,18 +60,6 @@ export const outcomeHealth: Record<Schemas.BackupOutcome, Health> = {
   unknown: "idle",
 }
 
-/** `0 <hour> * * *`: daily at a whole hour, the one shape the form writes. */
-function dailyCron(hour: number): string {
-  return `0 ${hour} * * *`
-}
-
-export function hourOf(cron: string): number | undefined {
-  const match = /^0 (\d{1,2}) \* \* \*$/.exec(cron.trim())
-  if (!match) return undefined
-  const hour = Number(match[1])
-  return hour <= 23 ? hour : undefined
-}
-
 export interface LocationForm {
   bucket: string
   prefix: string
@@ -89,7 +67,9 @@ export interface LocationForm {
   endpoint: string
   accessKeyId: string
   secretAccessKey: string
-  /** The S3 destination whose keys the plan copies; typed keys when absent. */
+  /** CA certificates in PEM with typed keys; empty keeps what the location trusts. */
+  caCert: string
+  /** The S3 destination whose keys and CA the plan copies; typed keys when absent. */
   destination?: string
 }
 
@@ -104,6 +84,7 @@ export const pickLocation = (destination?: Destination): Partial<LocationForm> =
         prefix: joinFolder(destination.prefix, "velero"),
         accessKeyId: "",
         secretAccessKey: "",
+        caCert: "",
       }
     : { destination: undefined }
 
@@ -115,6 +96,7 @@ export function locationForm(location: Location | undefined): LocationForm {
     endpoint: location?.endpoint ?? "",
     accessKeyId: "",
     secretAccessKey: "",
+    caCert: "",
   }
 }
 
@@ -123,7 +105,8 @@ export type LocationProblem = "bucket" | "endpoint" | "prefix" | "keys" | "bothK
 /** Keys are needed for a new location; when editing, both or neither (keep the ones it has). */
 export function locationProblems(form: LocationForm, editing: boolean): LocationProblem[] {
   const problems: LocationProblem[] = []
-  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(form.bucket.trim())) problems.push("bucket")
+  if (!fits(form.bucket.trim(), rules["BackupsPlanRequest.location.bucket"]))
+    problems.push("bucket")
   const endpoint = form.endpoint.trim()
   if (endpoint && !/^https?:\/\/[^\s/]+\S*$/.test(endpoint)) problems.push("endpoint")
   if (form.prefix.includes("..") || /\s/.test(form.prefix)) problems.push("prefix")
@@ -148,6 +131,7 @@ export function locationRequest(form: LocationForm): Schemas.BackupsPlanRequest 
     accessKeyId: form.accessKeyId.trim(),
     secretAccessKey: form.secretAccessKey.trim(),
     destination: form.destination,
+    caCert: form.destination === undefined && form.caCert.trim() ? form.caCert.trim() : undefined,
   }
 }
 
@@ -169,22 +153,27 @@ export function insideCluster(endpoint: string): boolean {
 type Scope = "cluster" | "projects"
 
 export interface ScheduleForm {
-  /** A whole hour in UTC, or `undefined` to keep a schedule written another way. */
-  hour: number | undefined
+  /** When it runs, or `undefined` to keep a schedule written another way. */
+  time: BackupTime | undefined
   keepDays: number
   scope: Scope
   namespaces: string[]
 }
 
-const DEFAULT_HOUR = 3
-const DEFAULT_KEEP_DAYS = 7
+const DEFAULT_CRON = rules["BackupsPlanRequest.schedule.cron"].default
+const KEEP_DAYS = rules["BackupsPlanRequest.schedule.keepDays"]
 
 export function scheduleForm(schedule: Schedule | undefined): ScheduleForm {
   if (!schedule)
-    return { hour: DEFAULT_HOUR, keepDays: DEFAULT_KEEP_DAYS, scope: "cluster", namespaces: [] }
+    return {
+      time: backupTimeOf(DEFAULT_CRON),
+      keepDays: KEEP_DAYS.default,
+      scope: "cluster",
+      namespaces: [],
+    }
   return {
-    hour: hourOf(schedule.cron),
-    keepDays: schedule.keepDays ?? DEFAULT_KEEP_DAYS,
+    time: backupTimeOf(schedule.cron),
+    keepDays: schedule.keepDays ?? KEEP_DAYS.default,
     scope: schedule.namespaces.length === 0 ? "cluster" : "projects",
     namespaces: schedule.namespaces,
   }
@@ -194,7 +183,8 @@ export type ScheduleProblem = "keep" | "projects"
 
 export function scheduleProblems(form: ScheduleForm): ScheduleProblem[] {
   const problems: ScheduleProblem[] = []
-  if (!Number.isInteger(form.keepDays) || form.keepDays < 1 || form.keepDays > 365)
+  const { minimum, maximum } = KEEP_DAYS
+  if (!Number.isInteger(form.keepDays) || form.keepDays < minimum || form.keepDays > maximum)
     problems.push("keep")
   if (form.scope === "projects" && form.namespaces.length === 0) problems.push("projects")
   return problems
@@ -206,15 +196,14 @@ export function scheduleRequest(
 ): Schemas.BackupsPlanRequest {
   return {
     op: "schedule",
-    cron:
-      form.hour === undefined ? (current?.cron ?? dailyCron(DEFAULT_HOUR)) : dailyCron(form.hour),
+    cron: form.time === undefined ? (current?.cron ?? DEFAULT_CRON) : backupCron(form.time),
     keepDays: form.keepDays,
     namespaces: form.scope === "cluster" ? [] : [...form.namespaces].sort(),
   }
 }
 
 /** When a backup was taken: when it finished, else when it started. */
-export const takenAt = (backup: Backup) => backup.finished ?? backup.started
+export const takenAt = (backup: Backup) => backup.finishedAt ?? backup.startedAt
 
 /** The newest backup that finished, with or without some items. */
 export function lastGood(backups: Backup[]): Backup | undefined {
@@ -231,27 +220,33 @@ export function covers(scope: { namespaces: string[]; excluded?: string[] }, nam
   )
 }
 
-export type ProjectCoverage =
-  | { as: "noVelero" }
-  | { as: "notCovered" }
-  | { as: "waiting" }
-  | { as: "last"; at: string | undefined; outcome: Schemas.BackupOutcome }
-
-/** What Project → Settings says about the cluster's backups, from the project's own read;
- * nothing when Velero could not be read. */
-export function projectCoverage(data: Schemas.ProjectBackups): ProjectCoverage | undefined {
-  const velero = data.providers.find((p) => p.module === "velero")
-  if (!velero || velero.state === "refused") return undefined
-  if (velero.state === "not-installed") return { as: "noVelero" }
-  const row = data.coverage.find((c) => c.target.kind === "namespace")
-  const run = row?.lastRun?.provider === "velero" ? row.lastRun : undefined
-  if (run) return { as: "last", at: run.finished ?? run.started ?? undefined, outcome: run.outcome }
-  return row?.scheduledBy.some((s) => s.startsWith("velero:"))
-    ? { as: "waiting" }
-    : { as: "notCovered" }
-}
-
 /** Where a backup's contents download from: Zeabur fetches them from the location and streams
  * them, so no signed URL or key reaches the page. */
-export const backupDownloadUrl = (backup: string) =>
-  `/api/v1/cluster/backups/${encodeURIComponent(backup)}/download`
+export const backupDownloadUrl = getDownloadClusterBackupUrl
+
+/** The backup provider of `module` (`k8up`, `velero`). */
+export const providerOf = (providers: Schemas.BackupProvider[] | undefined, module: string) =>
+  providers?.find((p) => p.module === module)
+
+/** The Secret a location's CA certificate is written to. */
+const CA_SECRET = "zeabur-backup-ca"
+
+/** What a plan's write is, as its line says it: "the storage keys", "project shop". */
+export function writeThing(t: Translate, { target: write }: Schemas.ClusterWrite): string {
+  switch (write.kind) {
+    case "Backup":
+    case "Restore":
+    case "Namespace":
+    case "ConfigMap":
+      return t(`clusterBackups.thing.${write.kind}`, write.name)
+    case "Ingress":
+    case "HTTPRoute":
+      return t("clusterBackups.thing.route", write.namespace ?? "", write.name)
+    case "Secret":
+      return t(
+        write.name === CA_SECRET ? "clusterBackups.thing.caSecret" : "clusterBackups.thing.Secret",
+      )
+    default:
+      return t(`clusterBackups.thing.${write.kind as "Secret"}`)
+  }
+}

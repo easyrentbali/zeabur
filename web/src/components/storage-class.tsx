@@ -14,13 +14,17 @@ import {
   type StorageClass,
 } from "@/model/storage"
 import { Select } from "@zeabur-oss/design-system/components/select"
+import { resourceOf } from "@/lib/status"
 
 const CLASSES = "storageclasses.storage.k8s.io"
 
 export const useStorage = (project: string) => useQuery(storageQuery(project)).data
 
+/** The size a new disk starts at, once the project's storage is read. */
+export const newDiskSize = (storage: ProjectStorage | undefined) => storage?.newDiskSize ?? ""
+
 const classesRefused = (storage: ProjectStorage | undefined) =>
-  storage?.unreadable.some((u) => u.resource === CLASSES) ?? false
+  storage?.errors.some((e) => resourceOf(e) === CLASSES) ?? false
 
 export function kindWord(t: Translate, c: StorageClass): string {
   if (c.kind === "local") return t("storage.kind.local")

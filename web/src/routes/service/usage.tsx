@@ -4,6 +4,7 @@ import { lazy, Suspense, type ReactNode } from "react"
 
 import { historyQuery, usageQuery } from "@/api/queries"
 import { Hint, Panel, Segmented } from "@/components/bits"
+import { OpenComponentButton } from "@/components/component-installs"
 import { Refused } from "@/components/refused"
 import {
   useVolumeFills,
@@ -13,7 +14,8 @@ import {
 } from "@/components/volume-use"
 import { Skeleton } from "@zeabur-oss/design-system/components/skeleton"
 import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
-import { useT } from "@/i18n"
+import { useI18n, useT } from "@/i18n"
+import { formatAgo } from "@/lib/format"
 import { useQuantityFormat as useFormat } from "@/lib/quantity"
 import { cn } from "@/lib/utils"
 import { claimOf, type Service } from "@/model/service"
@@ -22,24 +24,27 @@ import {
   colours,
   hasValues,
   measured,
-  NEAR_LIMIT,
   notesFor,
   podsAtEnd,
   ranges,
   replaced,
+  seriesOf,
   sumUsage,
   templateAmounts,
   total,
+  usageBar,
   type Amount,
   type Measured,
   type Note,
-  type ServiceHistory,
+  type Series,
+  type ServiceMetrics,
 } from "@/model/usage"
 import type { Guide } from "@/routes/service/history-chart"
 import { Meter } from "@zeabur-oss/design-system/components/meter"
 import { SummaryCardAside } from "@zeabur-oss/design-system/components/summary-card"
 import { useStorage } from "@/components/storage-class"
 import { canGrow } from "@/model/storage"
+import { resourceOf } from "@/lib/status"
 
 const HistoryChart = lazy(() => import("@/routes/service/history-chart"))
 
@@ -64,9 +69,7 @@ export function UsagePanel({ project, service }: { project: string; service: Ser
   const counted = available && sum.pods > 0 ? sum.pods : replicas
   const scale = (value?: number) => (value === undefined ? undefined : value * counted)
   const noteRows = rows.map((row) => ({ row, notes: notesFor(row, requests, limits) }))
-  const nearLimit = available
-    ? noteRows.filter((r) => r.notes.some((n) => n.kind === "memory-near-limit"))
-    : []
+  const outOfMemory = noteRows.filter((r) => r.notes.some((n) => n.kind === "oom"))
   return (
     <Panel
       id="usage"
@@ -88,12 +91,12 @@ export function UsagePanel({ project, service }: { project: string; service: Ser
       }
     >
       <div className="flex flex-col" data-usage={state ?? "loading"}>
-        {nearLimit.length > 0 ? (
+        {outOfMemory.length > 0 ? (
           <p className="flex items-center gap-2 border-b bg-warn-soft px-5 py-2 text-sm text-warn-strong">
             <span className="size-1.5 shrink-0 rounded-full bg-warn" aria-hidden="true" />
-            {nearLimit.length === 1
-              ? t("usage.nearLimitOne", nearLimit[0]?.row.pod.name ?? "")
-              : t("usage.nearLimitMany", nearLimit.length)}
+            {outOfMemory.length === 1
+              ? t("usage.outOfMemoryOne", outOfMemory[0]?.row.pod.name ?? "")
+              : t("usage.outOfMemoryMany", outOfMemory.length)}
           </p>
         ) : null}
         <div className="grid grid-cols-1 gap-x-8 gap-y-5 px-5 py-4 md:grid-cols-2">
@@ -122,13 +125,12 @@ export function UsagePanel({ project, service }: { project: string; service: Ser
         {state === "not-installed" ? (
           <p className="flex flex-wrap items-center gap-x-3 gap-y-1 border-t px-5 py-3 text-sm text-muted-foreground">
             {t("usage.needsMetricsServer")}
-            <Link
-              to="/cluster/components"
-              search={{ component: "metrics/metrics-server" }}
+            <OpenComponentButton
+              id="metrics-server"
               className="font-medium text-foreground hover:underline"
             >
               {t("usage.install")}
-            </Link>
+            </OpenComponentButton>
           </p>
         ) : null}
         {state === "unreadable" ? (
@@ -215,7 +217,7 @@ export function UsageGlance({
   const scale = (value?: number) => (value === undefined ? undefined : value * pods)
   const replicas = service.pods.length
   return (
-    <SummaryCardAside>
+    <SummaryCardAside className="justify-start">
       <div className="flex items-center justify-between gap-2">
         <span className="flex items-center gap-1.5 type-meta text-muted-foreground">
           <span className="size-1.5 rounded-full bg-ok" aria-hidden="true" />
@@ -254,19 +256,12 @@ function UsageBar({
   label: string
   size?: "sm" | "md"
 }) {
-  const room = limit ?? Math.max(request ?? 0, used ?? 0) * 1.25
-  const share = used !== undefined && room > 0 ? used / room : undefined
-  const tone =
-    limit && share !== undefined && share >= NEAR_LIMIT
-      ? "warn"
-      : request && used !== undefined && used > request
-        ? "over"
-        : "ok"
+  const bar = usageBar({ used, request, limit })
   return (
     <Meter
-      value={share}
-      mark={request !== undefined && room > 0 ? request / room : undefined}
-      tone={tone}
+      value={bar.share}
+      mark={bar.mark}
+      tone={bar.tone}
       size={size}
       unbounded={!limit}
       label={label}
@@ -298,7 +293,6 @@ function TotalBlock({
   const t = useT()
   const f = useFormat()
   const fmt = kind === "cpu" ? f.cpu : f.memory
-  const share = used !== undefined && limit ? used / limit : undefined
   const label = [
     title,
     used !== undefined ? t("usage.usedWord", fmt(used)) : "",
@@ -314,20 +308,12 @@ function TotalBlock({
           {title}
           {replicas > 1 ? ` ${t("usage.acrossPods", replicas)}` : ""}
         </span>
-        {pending ? (
-          <span key="pending" className="type-figure">
-            <Skeleton className="inline-block h-5 w-16" />
-          </span>
-        ) : showUsage && used !== undefined ? (
-          <span className="flex items-baseline gap-1.5">
-            <span className="type-figure tabular-nums">{fmt(used)}</span>
-            {share !== undefined ? (
-              <span className="type-meta text-muted-foreground tabular-nums">
-                {t("usage.ofMax", f.percent(share))}
-              </span>
-            ) : null}
-          </span>
-        ) : null}
+        <TotalFigure
+          pending={pending}
+          used={showUsage ? used : undefined}
+          limit={limit}
+          fmt={fmt}
+        />
       </div>
       <UsageBar
         used={showUsage ? used : undefined}
@@ -335,16 +321,70 @@ function TotalBlock({
         limit={limit}
         label={label}
       />
-      <span className="flex flex-wrap gap-x-3 type-meta text-muted-foreground tabular-nums">
-        <span>
-          {request !== undefined ? t("usage.reservedWord", fmt(request)) : t("usage.noReserved")}
-        </span>
-        <span>{limit !== undefined ? t("usage.maxWord", fmt(limit)) : t("usage.noMax")}</span>
-        {showUsage && measuredPods < replicas ? (
-          <span>{t("usage.sampledOf", measuredPods, replicas)}</span>
-        ) : null}
-      </span>
+      <TotalFoot
+        request={request}
+        limit={limit}
+        fmt={fmt}
+        sampled={showUsage && measuredPods < replicas ? [measuredPods, replicas] : undefined}
+      />
     </div>
+  )
+}
+
+/** A total's figure: what was used and its share of the maximum. */
+function TotalFigure({
+  pending,
+  used,
+  limit,
+  fmt,
+}: {
+  pending: boolean
+  used?: number
+  limit?: number
+  fmt: (value: number) => string
+}) {
+  const t = useT()
+  const f = useFormat()
+  if (pending)
+    return (
+      <span key="pending" className="type-figure">
+        <Skeleton className="inline-block h-5 w-16" />
+      </span>
+    )
+  if (used === undefined) return null
+  return (
+    <span className="flex items-baseline gap-1.5">
+      <span className="type-figure tabular-nums">{fmt(used)}</span>
+      {limit ? (
+        <span className="type-meta text-muted-foreground tabular-nums">
+          {t("usage.ofMax", f.percent(used / limit))}
+        </span>
+      ) : null}
+    </span>
+  )
+}
+
+/** A total's reserved and maximum amounts, and how many replicas were sampled. */
+function TotalFoot({
+  request,
+  limit,
+  fmt,
+  sampled,
+}: {
+  request?: number
+  limit?: number
+  fmt: (value: number) => string
+  sampled?: [number, number]
+}) {
+  const t = useT()
+  return (
+    <span className="flex flex-wrap gap-x-3 type-meta text-muted-foreground tabular-nums">
+      <span>
+        {request !== undefined ? t("usage.reservedWord", fmt(request)) : t("usage.noReserved")}
+      </span>
+      <span>{limit !== undefined ? t("usage.maxWord", fmt(limit)) : t("usage.noMax")}</span>
+      {sampled ? <span>{t("usage.sampledOf", ...sampled)}</span> : null}
+    </span>
   )
 }
 
@@ -473,14 +513,13 @@ function Cell({
 }
 
 function NotePill({ note }: { note: Note }) {
-  const t = useT()
-  const f = useFormat()
+  const { t, locale } = useI18n()
   const pill = (tone: "warn" | "fail" | "plain", word: string, hint: ReactNode) => (
     <Tooltip content={hint}>
       <span
         tabIndex={0}
         className={cn(
-          "rounded px-1.5 py-px font-medium whitespace-nowrap outline-none",
+          "rounded px-1.5 py-px font-medium whitespace-nowrap hit-area",
           tone === "warn" && "bg-warn-soft text-warn-strong",
           tone === "fail" && "bg-fail-soft text-fail-strong",
           tone === "plain" && "bg-muted text-muted-foreground",
@@ -492,15 +531,11 @@ function NotePill({ note }: { note: Note }) {
   )
   switch (note.kind) {
     case "oom":
-      return pill("fail", t("usage.note.oom"), t("usage.note.oomHint"))
-    case "memory-near-limit":
       return pill(
-        "warn",
-        t("usage.note.nearLimit"),
-        t("usage.note.nearLimitHint", f.percent(note.share)),
+        "fail",
+        t("usage.note.oom"),
+        note.at ? t("usage.note.oomHintAt", formatAgo(note.at, locale)) : t("usage.note.oomHint"),
       )
-    case "cpu-at-limit":
-      return pill("plain", t("usage.note.cpuAtLimit"), t("usage.note.cpuAtLimitHint"))
     case "memory-over-request":
       return pill("plain", t("usage.note.overRequest"), t("usage.note.overRequestHint"))
     case "no-sample":
@@ -565,7 +600,7 @@ function HistoryBody({
   split,
 }: {
   service: Service
-  history: ServiceHistory
+  history: ServiceMetrics
   split: "replica" | "total"
 }) {
   const t = useT()
@@ -577,14 +612,17 @@ function HistoryBody({
       return (
         <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
           {t("usage.needsStore")}
-          <Link
-            to="/cluster/components"
-            search={{ component: "metrics/victoria-metrics" }}
+          <OpenComponentButton
+            id="victoria-metrics"
             className="font-medium text-foreground hover:underline"
           >
             {t("usage.installVm")}
-          </Link>
-          <Link to="/settings" className="font-medium text-foreground hover:underline">
+          </OpenComponentButton>
+          <Link
+            to="/cluster/settings"
+            hash="settings-metrics-store"
+            className="font-medium text-foreground hover:underline"
+          >
             {t("usage.chooseStore")}
           </Link>
           <Hint label={t("usage.history")}>{t("usage.needsStoreHint", store)}</Hint>
@@ -595,7 +633,7 @@ function HistoryBody({
         <Refused
           refusal="unreadable"
           what={t("usage.whatHistory")}
-          missing={history.unreadable.map((u) => `get ${u.resource}`)}
+          missing={history.errors.map((e) => `get ${resourceOf(e)}`)}
           line
         >
           <p className="type-meta text-muted-foreground">
@@ -619,7 +657,8 @@ function HistoryBody({
     case "available":
       break
   }
-  if (!hasValues(history.memory) && !hasValues(history.cpu)) {
+  const { times, cpu, memory } = seriesOf(history)
+  if (!hasValues(memory) && !hasValues(cpu)) {
     return (
       <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
         {t("usage.noSeries", service.name, t(`usage.rangeLong.${range}`))}
@@ -628,8 +667,8 @@ function HistoryBody({
     )
   }
   const { requests, limits } = templateAmounts(service)
-  const gone = replaced(history, service)
-  const pods = podsAtEnd(history.memory)
+  const gone = replaced(memory, service)
+  const pods = podsAtEnd(memory)
   const guides = (kind: "cpu" | "memory"): Guide[] => {
     const many = split === "total" ? Math.max(pods, 1) : 1
     const request = kind === "cpu" ? requests.cpu : requests.memory
@@ -640,11 +679,11 @@ function HistoryBody({
     ]
   }
   const series = (kind: "cpu" | "memory") => {
-    const all = kind === "cpu" ? history.cpu : history.memory
+    const all = kind === "cpu" ? cpu : memory
     return split === "total" ? [total(all)] : all
   }
   const restarts = history.restarts ?? []
-  const span = history.step * Math.max(history.times.length - 1, 1)
+  const span = history.step * Math.max(times.length - 1, 1)
   const stepText =
     history.step < 60
       ? t("usage.stepSeconds", history.step)
@@ -661,7 +700,7 @@ function HistoryBody({
         fallback={<Skeleton className="h-44 w-full" aria-label={t("usage.loadingChart")} />}
       >
         <HistoryChart
-          times={history.times}
+          times={times}
           series={series(kind)}
           gone={gone}
           guides={guides(kind)}
@@ -722,7 +761,7 @@ function HistoryBody({
   )
 }
 
-function Legend({ series, gone }: { series: ServiceHistory["memory"]; gone: Set<string> }) {
+function Legend({ series, gone }: { series: Series[]; gone: Set<string> }) {
   const t = useT()
   const strokes = colours(series, gone)
   const goneCount = series.filter((s) => gone.has(s.pod)).length

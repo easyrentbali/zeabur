@@ -1,7 +1,6 @@
 ---
 title: 用 YAML 建立和編輯物件
 description: 在專案裡貼上 YAML 建立任何 Kubernetes 物件，或直接編輯、刪除既有物件的 YAML。
-source: "3a62f078606b"
 ---
 
 表單沒有的設定，直接寫 YAML。在專案的**物件**頁按**建立**貼上 YAML，就能建立 ConfigMap、Deployment、Service 或叢集提供的任何自訂資源。既有的物件點進去切到 YAML 檢視，按**編輯**或**刪除**。每次寫入都會先開啟檢查畫面，確認後才套用。
@@ -9,7 +8,7 @@ source: "3a62f078606b"
 ## 開始前
 
 - 有權在專案裡建立或修改這種物件。權限不夠時，表單會先提醒，檢查變更時再向叢集確認。
-- Zeabur 只在專案的 Namespace 裡建立物件。Namespace、ClusterRole 這類屬於整個叢集的物件，要用 kubectl。
+- Zeabur 開源版只在專案的 Namespace 裡建立物件。Namespace、ClusterRole 這類屬於整個叢集的物件，要用 kubectl。
 - 由 Helm、Argo CD 或 Flux 管理的物件不能在這裡編輯或刪除，要回到那個工具修改。重新啟動例外，見[重新啟動、回滾與暫停服務](./restart-rollback.mdx)。
 
 ## 從 YAML 建立物件
@@ -87,7 +86,7 @@ spec:
       targetPort: 8080
 ```
 
-`namespace` 可以省略，Zeabur 會填入目前的專案。
+`namespace` 可以省略，Zeabur 開源版會填入目前的專案。
 
 </Step>
 <Step>
@@ -127,7 +126,7 @@ Kubernetes 無法一次復原多個物件。叢集拒絕其中一個時，前面
 
 點一個物件，可以看物件的狀態、**狀況**和 YAML。服務的 YAML 也可以從服務**設定**，把上方的切換從**設定**換到 **YAML**。
 
-機密變數的值在 YAML 裡顯示成 `(hidden)`。
+機密變數的 YAML 在 `data` 底下列出用 base64 編碼的值，和 Kubernetes 裡儲存的格式相同。要看成一般文字，到服務變數的**機密變數**，按該機密變數的名稱，詳見[變數](./variables.mdx)。審閱畫面裡的機密變數值會顯示成 `(hidden)`。
 
 ## 編輯物件的 YAML
 
@@ -136,7 +135,7 @@ Kubernetes 無法一次復原多個物件。叢集拒絕其中一個時，前面
 
 ### 編輯
 
-在 YAML 檢視按**編輯**。編輯器裡是目前叢集裡的設定，改了會照原樣寫入。機密變數的值留著 `(hidden)` 就不會改變，要改就填入新值。
+在 YAML 檢視按**編輯**。編輯器裡是目前叢集裡的設定，改了會照原樣寫入。機密變數 `data` 底下的值都用 base64 編碼。這裡不支援 `stringData`，每個值都要用 base64 編碼後寫在 `data` 底下。從 `data` 刪掉一個鍵，機密變數裡的這個鍵也會刪掉；整段 `data` 刪掉，所有鍵都會刪掉。要有讀取機密變數的權限，才能編輯機密變數的 YAML。
 
 </Step>
 <Step>
@@ -148,7 +147,7 @@ Kubernetes 無法一次復原多個物件。叢集拒絕其中一個時，前面
 </Step>
 </Steps>
 
-Zeabur 只寫入你改的欄位，每一處都先確認叢集裡的值和你開始編輯時相同。編輯期間有人改了同一個物件，套用會失敗，要重新開啟再改一次。
+Zeabur 開源版只寫入你改的欄位，每一處都先確認叢集裡的值和你開始編輯時相同。編輯期間有人改了同一個物件，套用會失敗，要重新開啟再改一次。
 
 `status`、`resourceVersion`、`ownerReferences` 這類由叢集維護的欄位，改了也不會寫入。Pod、ReplicaSet 這類由其他物件產生的物件不能編輯或刪除，要修改產生這些物件的上層物件。
 
@@ -168,9 +167,9 @@ kubectl -n demo edit deployment hello
 kubectl -n demo delete deployment hello
 ```
 
-`kubectl create -f` 依檔案裡的順序建立，不會像 Zeabur 重新排序，把 ConfigMap 和 Secret 寫在前面。
+`kubectl create -f` 依檔案裡的順序建立，不會像 Zeabur 開源版重新排序，把 ConfigMap 和 Secret 寫在前面。
 
-Zeabur 的寫入不加任何自己的欄位，`kubectl apply` 管理的物件可以照樣繼續用 kubectl apply。在 Zeabur 改了的欄位，要同步改進你的 YAML 檔。
+Zeabur 開源版的寫入不加任何自己的欄位，`kubectl apply` 管理的物件可以照樣繼續用 kubectl apply。在 Zeabur 開源版改了的欄位，要同步改進你的 YAML 檔。
 
 ## 確認結果
 
@@ -183,13 +182,13 @@ kubectl -n demo get deployment hello -o yaml
 kubectl -n demo get deployment hello --show-managed-fields -o jsonpath='{.metadata.managedFields[*].manager}'
 ```
 
-前兩行確認物件都在。`-o yaml` 的內容和你在 Zeabur 看到的 YAML 相同。最後一行列出寫過這個物件的程式，和檢查畫面**欄位擁有者**的資料來源相同。
+前兩行確認物件都在。`-o yaml` 的內容和你在 Zeabur 開源版看到的 YAML 相同。最後一行列出寫過這個物件的程式，和檢查畫面**欄位擁有者**的資料來源相同。
 
 ## 遇到問題
 
 | 畫面或結果 | 接著處理 |
 | --- | --- |
-| **Namespace … 屬於整個叢集，Zeabur 只在專案內建立物件。** | 用 kubectl 建立，或請管理員處理。 |
+| **Namespace … 屬於整個叢集，Zeabur 開源版只在專案內建立物件。** | 用 kubectl 建立，或請管理員處理。 |
 | **這個叢集沒有提供 Certificate（cert-manager.io/v1）。** | 先安裝提供這種物件的元件，或確認 `apiVersion` 有沒有打錯。 |
 | **已經有名為 hello 的 Deployment。建立不會修改既有的物件。** | 改用那個物件的**編輯**，或換一個名稱。 |
 | **已建立 1/3 個** | 看叢集拒絕的原因，選**刪除剛建立的 1 個**或**保留**後修正剩下的。 |

@@ -4,14 +4,17 @@ import ListIcon from "~icons/ph/list"
 import MagnifyingGlassIcon from "~icons/ph/magnifying-glass"
 import XIcon from "~icons/ph/x"
 
+import { GatedPage } from "@/components/shell/admin-only"
 import { RouteProgress } from "@/components/shell/route-progress"
 import { PlanFallback } from "@/components/plan/fallback"
+import { ComponentInstalls } from "@/components/component-installs"
 import { CommandPalette } from "@/components/shell/command-palette"
 import { DockSlot } from "@/components/shell/dock-slot"
 import { Sidebar } from "@/components/shell/sidebar"
 import { useT } from "@/i18n"
 import { adding } from "@/lib/adding"
 import { usePlace } from "@/lib/place"
+import { usePageTitle } from "@/lib/title"
 import { mobileNav, palette } from "@/lib/stores"
 import { useTheme } from "@/theme"
 import { Logo } from "@zeabur-oss/design-system/components/brand"
@@ -35,6 +38,7 @@ const AddHost = lazy(() => import("@/components/add/host").then((m) => ({ defaul
 export function AppShell() {
   const t = useT()
   const place = usePlace()
+  usePageTitle()
   const mobileOpen = mobileNav.useValue()
   const add = adding.useValue()
   const theme = useTheme()
@@ -50,60 +54,64 @@ export function AppShell() {
 
   return (
     <TooltipProvider>
-      <AppFrame>
-        <a
-          href="#content"
-          className="sr-only z-50 rounded-md bg-background px-3 py-2 text-sm focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
-        >
-          {t("shell.skip")}
-        </a>
-        <FrameSidebar>{nav}</FrameSidebar>
-        <FramePanel>
-          <RouteProgress />
-          <PhoneBar />
-          <main
-            ref={content}
-            id="content"
-            tabIndex={-1}
-            className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain outline-none page-transition"
+      <ComponentInstalls>
+        <AppFrame>
+          <a
+            href="#content"
+            className="sr-only z-50 rounded-md bg-background px-3 py-2 text-sm focus:not-sr-only focus:fixed focus:top-2 focus:left-2"
           >
-            <Outlet />
-          </main>
-          <DockSlot />
-        </FramePanel>
-      </AppFrame>
-      <Dialog open={mobileOpen} onOpenChange={(open) => mobileNav.set(open)}>
-        <DialogContent variant="sheet" className="flex flex-col" aria-describedby={undefined}>
-          <DialogTitle className="sr-only">{t("shell.menu")}</DialogTitle>
-          <Button
-            variant="muted"
-            size="icon-sm"
-            onClick={() => mobileNav.set(false)}
-            className="absolute top-5 right-3 z-10"
-            aria-label={t("common.close")}
-          >
-            <XIcon aria-hidden="true" />
-          </Button>
-          <div
-            onClickCapture={(event) => {
-              if ((event.target as HTMLElement).closest("a")) mobileNav.set(false)
-            }}
-            className="flex min-h-0 flex-1 flex-col"
-          >
-            {nav}
-          </div>
-        </DialogContent>
-      </Dialog>
-      <CommandPalette />
-      <PlanFallback />
-      {add ? (
-        <Suspense fallback={null}>
-          <AddHost key={`${add.project}/${add.what}`} project={add.project} what={add.what} />
+            {t("shell.skip")}
+          </a>
+          <FrameSidebar>{nav}</FrameSidebar>
+          <FramePanel>
+            <RouteProgress />
+            <PhoneBar />
+            <main
+              ref={content}
+              id="content"
+              tabIndex={-1}
+              className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto overscroll-contain outline-none page-transition"
+            >
+              <GatedPage route={place.route}>
+                <Outlet />
+              </GatedPage>
+            </main>
+            <DockSlot />
+          </FramePanel>
+        </AppFrame>
+        <Dialog open={mobileOpen} onOpenChange={(open) => mobileNav.set(open)}>
+          <DialogContent variant="sheet" className="flex flex-col" aria-describedby={undefined}>
+            <DialogTitle className="sr-only">{t("shell.menu")}</DialogTitle>
+            <Button
+              variant="muted"
+              size="icon-sm"
+              onClick={() => mobileNav.set(false)}
+              className="absolute top-5 right-3 z-10"
+              aria-label={t("common.close")}
+            >
+              <XIcon aria-hidden="true" />
+            </Button>
+            <div
+              onClickCapture={(event) => {
+                if ((event.target as HTMLElement).closest("a")) mobileNav.set(false)
+              }}
+              className="flex min-h-0 flex-1 flex-col"
+            >
+              {nav}
+            </div>
+          </DialogContent>
+        </Dialog>
+        <CommandPalette />
+        <PlanFallback />
+        {add ? (
+          <Suspense fallback={null}>
+            <AddHost key={`${add.project}/${add.what}`} project={add.project} what={add.what} />
+          </Suspense>
+        ) : null}
+        <Suspense fallback={<div aria-live="polite" />}>
+          <Toaster theme={theme} position="bottom-right" containerAriaLabel={t("toast.region")} />
         </Suspense>
-      ) : null}
-      <Suspense fallback={<div aria-live="polite" />}>
-        <Toaster theme={theme} position="bottom-right" containerAriaLabel={t("toast.region")} />
-      </Suspense>
+      </ComponentInstalls>
     </TooltipProvider>
   )
 }
@@ -120,7 +128,7 @@ function PhoneBar() {
       >
         <ListIcon aria-hidden="true" />
       </Button>
-      <Link to="/" className="flex h-7 items-center rounded-md outline-none" aria-label="Zeabur">
+      <Link to="/" className="flex h-7 items-center rounded-md" aria-label="Zeabur">
         <Logo className="h-5" aria-hidden="true" />
       </Link>
       <Button

@@ -1,64 +1,101 @@
 ---
 title: Experience program
-description: What Zeabur and its installer send when you join the experience program, what they never send, how Zeabur and zeaburctl check for a newer version, and how to turn each off.
+description: What Zeabur OSS, `zeaburctl ui` and Zeabur Desktop send when you join the experience program, what they never send, how Zeabur OSS and zeaburctl check for a newer version, how Zeabur OSS fetches newer templates, and how to turn each off.
 ---
 
-The experience program sends the version and how many people use Zeabur each day, so we know how many installations are in use and what to fix first. The installer joins by default, and you can uncheck the box on its review page. With Helm, Zeabur stays out until you turn it on.
+The experience program sends the version, how many people use Zeabur OSS each day, which features they use, whether `zeaburctl ui` could connect to a cluster, and whether saving changes worked, so we know how many installations are in use and what to fix first. Zeabur OSS installed with Helm and `zeaburctl ui` join by default. Each says so, with how to turn it off: `helm install` and `helm upgrade` when they finish, `zeaburctl ui` each time it starts. Zeabur Desktop follows the setting of `zeaburctl ui`.
 
 ## What is sent
 
-Zeabur sends one event the first time each person uses it in a UTC day, and the installer sends one event when an install starts, finishes or fails. Each event carries a random installation ID, the properties below and nothing else. The installer makes the ID once, or you make it with `uuidgen`; nothing about your machine goes into it. The data is kept for 13 months.
+Zeabur OSS sends one event each time someone signs in or saves changes, and one the first time each feature below is used with the same values in a UTC day. Each event carries a random installation ID, the properties below and nothing else. With Helm, the chart makes the ID once with `uuidv4` and keeps it in the ConfigMap `zeabur-installation-id`, so upgrades keep it; you can set your own with `telemetry.installationId`. Nothing about your machine goes into it. The data is kept for 13 months.
 
 | Event | Sent by | When |
 |---|---|---|
-| `zeabur_active` | Zeabur | The first time each person uses Zeabur's web interface in a UTC day |
-| `install_started` | Installer | `apply` begins |
-| `install_finished` | Installer | `apply` succeeds |
-| `install_failed` | Installer | `apply` stops |
+| `signed_in` | Zeabur OSS | Each time someone signs in to Zeabur OSS's web interface |
+| `feature_used` | Zeabur OSS, `zeaburctl ui`, Zeabur Desktop | After a call that uses one of the features below succeeds. Zeabur OSS sends it once per UTC day for each feature and set of values; `zeaburctl ui` and Zeabur Desktop send it each time |
+| `cluster_connected` | `zeaburctl ui`, Zeabur Desktop | It connected to a cluster with your kubeconfig, or could not |
+| `app_change_submitted` | Zeabur OSS | Someone saved changes in Zeabur OSS's web interface or API and got an answer; one event for each save, whatever it changes |
 
 | Property | Events | Values |
 |---|---|---|
-| `zeabur_version` | `zeabur_active` | Zeabur's version, such as `0.1.1` |
-| `day` | `zeabur_active` | The UTC date, such as `2026-10-30` |
-| `person` | `zeabur_active` | 32 hexadecimal digits that tell people apart within one installation and one day |
-| `mode` | `zeabur_active` | `in-cluster` |
-| `installer_version` | the installer's events | The installer's version |
-| `profile` | the installer's events | `single-node`, `multi-node` or `personal` |
-| `distribution` | the installer's events | `k3s`, `rke2` or `kube-solo` |
-| `step` | `install_failed` | Where it stopped: `plan`, `preflight`, `node-prep`, `cluster`, `cluster-setup`, `components`, `identity`, `zeabur` or `record` |
-| `error` | `install_failed` | `config`, `plan`, `io`, `command`, `download`, `digest`, `parse` or `other`; never a message |
+| `zeabur_version` | `signed_in`, `feature_used` | Zeabur OSS's version, such as `0.1.1` |
+| `day` | `feature_used` | The UTC date, such as `2026-10-30` |
+| `person` | `signed_in`, `app_change_submitted` | 32 hexadecimal digits that tell people apart within one installation and one day |
+| `zeabur_version` | `cluster_connected` | The version of `zeaburctl` or Zeabur Desktop, such as `0.1.1` |
+| `zeabur_version` | `app_change_submitted` | Zeabur OSS's version |
+| `mode` | `signed_in`, `feature_used`, `cluster_connected`, `app_change_submitted` | `in-cluster` for Zeabur OSS in a cluster, `local` for `zeaburctl ui` and Zeabur Desktop |
+| `client` | `cluster_connected`, and `feature_used` when `mode` is `local` | The program that sent it: `desktop` for Zeabur Desktop, `zeaburctl` for `zeaburctl ui`. It lets us count how many people use Zeabur Desktop. |
+| `result` | `cluster_connected` | `connected`, `unreachable`, `credential_refused`, `no_read_right` or `other` |
+| `result` | `app_change_submitted` | `accepted`, or why not, by the HTTP status you got: `forbidden` (403), `invalid` (422), `conflict` (409), `unreachable` (502, 503 or 504) or `other` |
+| `feature` | `feature_used` | One of the features below |
+| `source` | `feature_used` with `service_created` or `build_source_set` | How the service was created: `git`, `upload`, `image` or `template`. What Zeabur Builder now builds it from: `git` or `upload` |
+| `template` | `feature_used` with `source` `template` | The template's ID in Zeabur Catalog, such as `wordpress`; an ID not in the catalog is left out |
+| `component` | `feature_used` with `component_installed` | The component's ID in Zeabur Catalog, such as `logs/victoria-logs` |
+| `policy` | `feature_used` with `auto_update_enabled` | Which new images it takes: `same_tag`, `patch`, `minor` or `major` |
+| `kind` | `feature_used` with `database_created`, `domain_added`, `access_limited` or `data_restored` | The database or object storage: `postgresql`, `mongodb`, `mysql`, `mariadb`, `dragonfly` or `object-storage`. The domain: `generated` when the name ends in a suffix Zeabur OSS offers for new services, `custom` otherwise. The limit: `ip_allow`, `basic_auth` or `maintenance`. The restore: `volume` or `project` |
 | `$process_person_profile` | all | Always `false`: no person profile is made |
 | `$geoip_disable` | all | Always `true`: no location is looked up |
 
-The event doesn't say who the person is. `person` is a keyed hash of the user name and the day. The key is derived from Zeabur's plan key, which stays in the cluster's Secret and is never sent, so we can't work out the user name from it. The same person gets the same `person` all day, even after Zeabur restarts, and a different one the next day, so their days can't be linked.
+| `feature` | Sent after |
+|---|---|
+| `service_created` | A service is created |
+| `build_source_set` | A running service is set to build from a Git repository or an uploaded folder |
+| `database_created` | A database or object storage is created |
+| `domain_added` | A domain is added |
+| `logs_viewed` | A log stream is opened |
+| `terminal_opened` | A terminal is opened |
+| `member_invited` | Someone is invited |
+| `compose` | A Docker Compose import is applied |
+| `backup_enabled` | The backup schedule is set or resumed |
+| `notifications_configured` | A notification channel of the cluster or a project is added or changed |
+| `component_installed` | The last step of a component's install is written |
+| `github_app_connected` | The GitHub App is made, or the projects it may build from change |
+| `node_maintenance` | A node stops taking new pods for maintenance |
+| `sign_in_configured` | How admin accounts sign in is changed |
+| `public_port_opened` | A port of a service is opened to the internet |
+| `access_limited` | An IP allow list, a password or the maintenance page is turned on for a service |
+| `auto_update_enabled` | A service is set to update to new image versions |
+| `cron_job_created` | A scheduled task is made |
+| `rollback_used` | A service goes back to an earlier release |
+| `suggestion_applied` | The fix of a suggestion is applied; which suggestion is not sent |
+| `data_restored` | A volume is restored from its backups, or a project from a cluster backup |
+| `trace_viewed` | The way to a service, or the evidence to copy about it, is read |
+| `database_exported` | A database dump finishes |
 
-Events go to PostHog (`us.i.posthog.com`) over HTTPS, one try with a short timeout. A failed request isn't retried and doesn't affect Zeabur or the install. PostHog doesn't keep IP addresses.
+The event doesn't say who the person is. `person` is a keyed hash of the user name and the day. The key is derived from Zeabur OSS's plan key, which stays in the cluster's Secret and is never sent, so we can't work out the user name from it. The same person gets the same `person` all day, even after Zeabur OSS restarts, and a different one the next day, so their days can't be linked.
+
+`feature_used` has no `person`. From Zeabur OSS it says that something was used today, not by whom or how often. From `zeaburctl ui` and Zeabur Desktop it is sent each time, under the random ID of that computer, so the events show how often it is used there. Nothing is sent from your browser: Zeabur OSS's server, or the local service of `zeaburctl ui` or Zeabur Desktop on your computer, sends it after the call succeeds.
+
+`zeaburctl ui` and Zeabur Desktop have no installation ID, so they share a random one, made the first time one of them is about to send an event, never when the program is off. The ID is kept in a file named `local-id` in the `zeabur` folder of the configuration directory: `$XDG_CONFIG_HOME` or `~/.config` on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows. Only you can read it, and nothing about your machine, kubeconfig, token or user name goes into it.
+
+Events go to PostHog through `oss-nori.zeabur.com` over HTTPS. They wait in a queue in memory and go out in batches, in the background, so sending never delays Zeabur OSS, the link of `zeaburctl ui` or a window of Zeabur Desktop. A request that gets no answer, a rate limit or a server error is tried up to three more times; one that PostHog refuses is not. When Zeabur OSS, `zeaburctl ui` or Zeabur Desktop stops, it waits a few seconds for the queue; events still waiting after that are lost, as nothing is kept on disk. PostHog doesn't keep IP addresses.
 
 ## What is never sent
 
-Domains, host names, IP addresses, Git URLs, image or service names, project names, emails, user names, logs, and the contents of your cluster.
+Domains, host names, IP addresses, Git URLs, image or service names, project names, namespace or resource names, emails, user names, logs, credentials, kubeconfigs, cluster addresses, error messages, and the contents of your cluster.
 
 ## Turn it off
 
 Any one of these is enough, and `DO_NOT_TRACK` wins over all the others.
 
-- Set `DO_NOT_TRACK=1` in the environment of the installer or of Zeabur. Any value but empty or `0` counts.
-- In the installer, uncheck the box on the review page, run `zeabur-installer --no-telemetry apply` (or `--no-telemetry gui`), or set `telemetry: false` in `/etc/zeabur-installer/config.yaml`.
-- With Helm, keep `telemetry.enabled=false`, the default. The chart refuses `telemetry.enabled=true` without an ID.
+- Set `DO_NOT_TRACK=1` in the environment of Zeabur OSS, `zeaburctl ui` or Zeabur Desktop. Any value but empty or `0` counts.
+- With Helm, set `telemetry.enabled=false`, as the command below does.
+- For `zeaburctl ui`, run `zeaburctl telemetry disable`, which writes `telemetry: false` to `config.yaml` in the same `zeabur` folder as `local-id`, or set `ZEABUR_TELEMETRY=off`. If `config.yaml` can't be read, `zeaburctl ui` sends nothing. `zeaburctl telemetry status` shows which setting is in effect. Zeabur Desktop reads the same `config.yaml` and `ZEABUR_TELEMETRY` when it starts.
 
-To join with Helm, pass in a new ID:
+To delete the ID of `zeaburctl ui`, run `zeaburctl telemetry reset`. It makes a new one the next time it is about to send an event.
+
+To leave with Helm:
 
 ```sh
-helm upgrade <release> oci://ghcr.io/zeabur-oss/charts/zeabur --reuse-values \
-  --set telemetry.enabled=true \
-  --set telemetry.installationId=$(uuidgen | tr 'A-Z' 'a-z')
+helm upgrade <release> oci://ghcr.io/zeabur-oss/charts/zeabur --reset-then-reuse-values \
+  --set telemetry.enabled=false
 ```
 
-The installer keeps its ID in `/etc/zeabur-installer/installation-id` (mode `0600`) and gives it to Zeabur's chart.
+If a tool such as Argo CD renders the chart with `helm template`, the chart can't read the ConfigMap it made before and makes a new ID on each render. Set `telemetry.installationId` to a UUID of your own, such as the output of `uuidgen | tr 'A-Z' 'a-z'`.
 
 ## See what would be sent
 
-Set `ZEABUR_TELEMETRY=debug` and Zeabur or the installer prints the exact request body instead of sending it. An install in debug mode leaves Zeabur out of the program. For Zeabur, the line is in its log:
+Set `ZEABUR_TELEMETRY=debug` and Zeabur OSS prints the exact request body instead of sending it. The line is in its log:
 
 ```sh
 kubectl -n zeabur set env deployment/zeabur ZEABUR_TELEMETRY=debug
@@ -69,21 +106,39 @@ kubectl -n zeabur logs deployment/zeabur | grep telemetry
 
 ## Update check
 
-Zeabur and `zeaburctl` tell you when a newer version is out and how to upgrade. Nothing upgrades on its own. This check is separate from the experience program and on by default.
+Zeabur OSS and `zeaburctl` tell you when a newer version is out and how to upgrade. Nothing upgrades on its own. This check is separate from the experience program and on by default.
 
 **What is checked.** Both read `https://api.github.com/repos/zeabur-oss/zeabur/releases` and leave out drafts. They leave out pre-releases too, unless you run one. If the newest of the rest is newer than yours, you see its version, a link to its release notes and how to upgrade. If any newer release that is not a pre-release has a `### Security` section in its notes, you see that your version has known security problems, with links to those releases.
 
 **Where it runs.**
 
-- The cluster page always shows `Zeabur v<version>`. The Zeabur server asks GitHub at most once an hour, however many people open Zeabur, and the page reads its answer each time it opens and every hour while it stays open. The server keeps the last answer: if GitHub can't be reached, that answer stays and the server tries again a minute later, or after GitHub's reset when GitHub refuses. Browsers make no request to GitHub. **Settings** › **About** shows the version too, and **How to upgrade** opens the steps for how Zeabur was installed, with zeabur-installer, Helm, Argo CD or Flux. See [Upgrade Zeabur](../upgrade/steps.mdx). Under `zeaburctl ui`, the page shows `zeaburctl`'s own version and how to update it.
+- The cluster page always shows `Zeabur v<version>`. The Zeabur OSS server asks GitHub at most once an hour, however many people open Zeabur OSS, and the page reads its answer each time it opens and every hour while it stays open. The server keeps the last answer: if GitHub can't be reached, that answer stays and the server tries again a minute later, or after GitHub's reset when GitHub refuses. Browsers make no request to GitHub. **Settings** › **About** shows the version too, and **How to upgrade** opens the steps for how Zeabur OSS was installed, with Helm, Argo CD or Flux. See [Upgrade Zeabur OSS](../upgrade/steps.mdx). Under `zeaburctl ui`, the page shows `zeaburctl`'s own version and how to update it.
 - `zeaburctl` checks each time a command runs. The check runs beside the command. When the command ends, `zeaburctl` waits at most a second more for the answer. When a newer version is out, it prints one line to stderr. It keeps nothing on disk. It doesn't check when stderr isn't a terminal or when `CI` is set.
 - Without a token, GitHub answers 60 requests an hour from one IP address, shared by everyone behind it. When that's used up, `zeaburctl` says so instead. Set `GH_TOKEN` or `GITHUB_TOKEN` to a GitHub token, the same variables `gh` reads, and `zeaburctl` sends it so the requests count against your own limit. A fine-grained token with no permissions is enough.
 
-**What is sent.** A plain request to GitHub with no ID or cookie, and no token unless you set one for `zeaburctl`. GitHub sees the IP address it comes from. The Zeabur server sends `zeabur` as its user agent, and `zeaburctl` sends `zeaburctl/<version>`.
+**What is sent.** A plain request to GitHub with no ID or cookie, and no token unless you set one for `zeaburctl`. GitHub sees the IP address it comes from. The Zeabur OSS server sends `zeabur` as its user agent, and `zeaburctl` sends `zeaburctl/<version>`.
 
-**Turn it off.** Any one of these is enough. Once it is off, the Zeabur server makes no request to GitHub.
+**Turn it off.** Any one of these is enough. Once it is off, the Zeabur OSS server makes no request to GitHub.
 
-- In the installer, uncheck the box on the review page or set `updateCheck: false` in `/etc/zeabur-installer/config.yaml`. Running `apply` with `DO_NOT_TRACK=1` or `NO_UPDATE_NOTIFIER` set turns it off too.
 - With Helm, set `updateCheck.enabled=false`. The cluster page then only shows the version.
-- Set `DO_NOT_TRACK=1` in Zeabur's environment, or in yours for `zeaburctl`. It turns off the experience program too.
+- Set `DO_NOT_TRACK=1` in Zeabur OSS's environment, or in yours for `zeaburctl`. It turns off the experience program too.
 - Set `NO_UPDATE_NOTIFIER` to any value in your environment for `zeaburctl`, including `zeaburctl ui`. It turns off only the update check.
+
+## Template updates
+
+Zeabur OSS offers newer templates without an upgrade. It reads its templates from Zeabur Catalog's API, together with the components. Services you already deployed from a template don't change. This is separate from the experience program and the update check, and on by default.
+
+**What is fetched.** From `https://oss-catalog.zeabur.com/v3/`: `catalog.json`, which lists each component and template with a digest of its files, and `templates/<id>.json` for each template whose digest changed since the last read.
+
+**What Zeabur OSS trusts.** The address it fetches from: `https://oss-catalog.zeabur.com/v3/`, whose HTTPS certificate it checks, or the mirror you set. The files carry no signature, so whoever controls that address decides which templates Zeabur OSS offers. Zeabur OSS then checks each template on its own: it must read, it must be the revision `catalog.json` lists, and the components it needs must be in the catalog. A template that fails isn't offered, and Zeabur OSS asks for it again at the next read. When a read fails, Zeabur OSS keeps what it read last.
+
+**When it runs.** When someone opens a page that needs the catalog, at most once every 10 minutes, or a minute after a failure. The Zeabur OSS server reads; browsers don't. The server keeps what it read in the ConfigMap `zeabur-catalog` in its namespace, so after a restart it offers the same templates until the next read. `zeaburctl ui` and `zeaburctl templates export` read the API themselves and keep it in memory only. If a template changes after you open its form, or after you plan it, Zeabur OSS refuses the change; open the form again.
+
+**What is sent.** Plain requests with no ID or cookie. The Zeabur OSS server sends `zeabur` as its user agent. GitHub Pages, which serves `oss-catalog.zeabur.com`, sees the IP address they come from. Nothing about your cluster or its people is sent, so `DO_NOT_TRACK` doesn't turn this off.
+
+**Use a mirror.** For a cluster without internet access, serve a Zeabur Catalog release and set `catalog.url` to it, as [Use a mirror](../cluster/components.mdx#use-a-mirror) describes. Templates come from the same address as components. Zeabur OSS trusts the mirror as it trusts `oss-catalog.zeabur.com`. To trust a release rather than a server, verify its signature before you copy it, as Zeabur Catalog's [Releases and the API](https://oss.zeabur.com/docs/catalog/reference/releases/#verify-and-read-a-release) describes.
+
+**Turn it off.** Any one of these is enough. Once it's off, Zeabur OSS reads no template file and offers no templates. Components still come from the API.
+
+- With Helm, set `templateFetch.enabled=false`.
+- Set `ZEABUR_TEMPLATE_FETCH=false` in Zeabur OSS's environment.

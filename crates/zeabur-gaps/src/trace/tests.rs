@@ -1,6 +1,10 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
+
+fn typed<T: serde::de::DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
 
 fn snapshot() -> Snapshot {
     Snapshot {
@@ -39,7 +43,7 @@ fn snapshot() -> Snapshot {
 
 fn input<'a>(
     snapshot: &'a Snapshot,
-    routes: &'a [Value],
+    routes: &'a [HttpRoute],
     certificates: Certificates<'a>,
     resolved: &'a BTreeMap<String, Resolved>,
 ) -> TraceInput<'a> {
@@ -51,6 +55,7 @@ fn input<'a>(
         certificates,
         challenges: &[],
         resolved,
+        public_records: &[],
         services_readable: true,
         secrets_readable: true,
     }
@@ -64,12 +69,12 @@ fn statuses(trace: &RouteTrace) -> Vec<(HopStep, HopStatus)> {
 fn a_certificate_that_is_not_ready_and_a_port_the_service_lacks_fail_their_hops() {
     let snapshot = snapshot();
     let project = zeabur_graph::project(&snapshot);
-    let certificates = [json!({
+    let certificates: [Certificate; 1] = [typed(json!({
         "metadata": {"name": "web-tls"},
         "spec": {"secretName": "web-tls"},
         "status": {"conditions": [{"type": "Ready", "status": "False", "reason": "Failed",
             "message": "challenge failed"}]}
-    })];
+    }))];
     let resolved = BTreeMap::new();
     let input = input(
         &snapshot,
@@ -115,18 +120,86 @@ fn a_certificate_that_is_not_ready_and_a_port_the_service_lacks_fail_their_hops(
 }
 
 #[test]
+fn private_addresses_recognize_native_sidecar_ports() {
+    for (app_declares_ports, target, protocol, expected) in [
+        (true, json!("http"), None, HopStatus::Ok),
+        (true, json!("http"), Some("UDP"), HopStatus::Ok),
+        (true, json!("http"), Some("SCTP"), HopStatus::Ok),
+        (true, json!("smtp"), None, HopStatus::Ok),
+        (true, json!("smtp"), Some("UDP"), HopStatus::Failed),
+        (false, json!("dns"), Some("UDP"), HopStatus::Ok),
+        (false, json!("dns"), Some("SCTP"), HopStatus::Failed),
+        (false, json!("setup"), None, HopStatus::Failed),
+        (true, json!(2525), None, HopStatus::Failed),
+        (false, json!(3000), None, HopStatus::Unknown),
+        (false, json!(null), None, HopStatus::Unknown),
+    ] {
+        let mut snapshot = snapshot();
+        snapshot.ingresses.clear();
+        let workload = snapshot.deployments[0].spec.as_mut().unwrap();
+        let spec = workload.template.spec.as_mut().unwrap();
+        if !app_declares_ports {
+            spec.containers[0].ports = None;
+        }
+        spec.init_containers = Some(typed(json!([
+            {"name": "setup", "ports": [{"name": "setup", "containerPort": 8081}]},
+            {"name": "proxy", "restartPolicy": "Always", "ports": [{"name": "smtp", "containerPort": 2525},
+                {"name": "dns", "containerPort": 53, "protocol": "UDP"}, {"name": "http", "containerPort": 8082}]},
+            {"name": "udp-proxy", "restartPolicy": "Always", "ports": [{"name": "http", "containerPort": 8083, "protocol": "UDP"}]}
+        ])));
+        snapshot.services[0].spec.as_mut().unwrap().ports = Some(typed(json!([
+            {"name": "relay", "port": 25, "targetPort": "smtp"},
+            {"name": "http", "port": 80, "targetPort": target, "protocol": protocol}
+        ])));
+        let service = &zeabur_graph::project(&snapshot).services[0];
+        let resolved = BTreeMap::new();
+        let input = input(&snapshot, &[], Certificates::Listed(&[]), &resolved);
+        let routes = trace(&input, service);
+        let hop = routes[0]
+            .hops
+            .iter()
+            .find(|h| h.step == HopStep::TargetPort)
+            .unwrap();
+        assert_eq!(hop.status, expected, "{target}/{protocol:?}");
+        if target == "http" {
+            let ports = if protocol == Some("UDP") {
+                "http (8080), smtp (2525), http (8083)"
+            } else {
+                "http (8080), smtp (2525)"
+            };
+            assert_eq!(hop.expected.as_deref(), Some(ports));
+        }
+        let evidence = (expected == HopStatus::Failed).then(|| {
+            vec![
+                zeabur_graph::ports(&snapshot.services[0])[1]
+                    .origin
+                    .clone()
+                    .into(),
+            ]
+        });
+        assert_eq!(hop.evidence, evidence.as_deref().unwrap_or_default());
+        let findings = crate::diagnose(service, &snapshot, &[], &[]);
+        let mismatch = findings
+            .iter()
+            .find(|d| d.cause.key == "diagnosis.unreachable.cause.targetPort");
+        assert_eq!(mismatch.map(|d| &d.evidence), evidence.as_ref());
+    }
+}
+
+#[test]
 fn an_http_route_a_gateway_refused_fails_its_route_hop() {
     let snapshot = snapshot();
     let project = zeabur_graph::project(&snapshot);
-    let routes = [json!({
+    let routes = [serde_json::from_value(json!({
         "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
         "metadata": {"name": "web", "namespace": "shop"},
         "spec": {"parentRefs": [{"name": "public"}], "hostnames": ["api.example.test"],
             "rules": [{"backendRefs": [{"name": "web", "port": 80}]}]},
         "status": {"parents": [{"parentRef": {"name": "public"}, "controllerName": "x",
             "conditions": [{"type": "Accepted", "status": "False", "reason": "NotAllowedByListeners",
-                "message": "no listener"}]}]}
-    })];
+                "message": "no listener", "lastTransitionTime": "2026-01-01T00:00:00Z"}]}]}
+    }))
+    .unwrap()];
     let resolved = BTreeMap::from([(
         "api.example.test".to_owned(),
         Resolved::Addresses(vec!["192.0.2.1".to_owned()]),
@@ -198,7 +271,7 @@ fn hops_that_could_not_be_checked_make_no_diagnosis() {
     let unknown = RouteTrace {
         kind: AddressKind::Domain,
         address: "shop.example.test".to_owned(),
-        via: Origin::object("Ingress", "web"),
+        via: ObjectReference::object("Ingress", "web"),
         hops: vec![
             hop(HopStep::Dns, HopStatus::Unknown, "notFound").with("host", "shop.example.test"),
             hop(HopStep::Certificate, HopStatus::Unknown, "secretMissing"),
@@ -237,7 +310,7 @@ fn a_domain_says_where_its_dns_should_point_and_whether_it_does() {
         domain_of(&trace(&input, service)).clone()
     };
     let here = check(Some(Resolved::Addresses(vec!["203.0.113.10".to_owned()])));
-    assert_eq!(here.target, ["203.0.113.10"]);
+    assert_eq!(here.records, [DnsRecord::new("A", "203.0.113.10")]);
     assert_eq!(here.dns, DnsState::PointsHere);
     let elsewhere = check(Some(Resolved::Addresses(vec!["198.51.100.7".to_owned()])));
     assert_eq!(elsewhere.dns, DnsState::Elsewhere);
@@ -276,28 +349,64 @@ fn a_new_ingress_without_status_borrows_the_address_of_one_of_its_class() {
         ["lb.example.net", "shop.example.test"]
     );
     let domain = domain_of(&trace(&input, service)).clone();
-    assert_eq!(domain.target, ["lb.example.net"]);
+    assert_eq!(domain.records, [DnsRecord::new("CNAME", "lb.example.net")]);
     assert_eq!(domain.dns, DnsState::PointsHere);
-    assert_eq!(ingress_addresses(&snapshot), ["lb.example.net"]);
+    assert_eq!(
+        ingress_records(&snapshot, &[]),
+        [DnsRecord::new("CNAME", "lb.example.net")]
+    );
+}
+
+#[test]
+fn records_the_admin_set_replace_the_ingress_status_and_their_host_names_are_looked_up() {
+    let snapshot = with_status(snapshot(), &json!({"ip": "10.0.0.5"}));
+    let project = zeabur_graph::project(&snapshot);
+    let service = &project.services[0];
+    let public = [
+        DnsRecord::new("A", "203.0.113.10"),
+        DnsRecord::new("ALIAS", "edge.example.net"),
+    ];
+    let check = |answer: &str| {
+        let resolved = BTreeMap::from([
+            (
+                "shop.example.test".to_owned(),
+                Resolved::Addresses(vec![answer.to_owned()]),
+            ),
+            (
+                "edge.example.net".to_owned(),
+                Resolved::Addresses(vec!["198.51.100.7".to_owned()]),
+            ),
+        ]);
+        let mut input = input(&snapshot, &[], Certificates::NotInstalled, &resolved);
+        input.public_records = &public;
+        assert!(names_to_resolve(&input, service).contains(&"edge.example.net".to_owned()));
+        domain_of(&trace(&input, service)).clone()
+    };
+    let by_value = check("203.0.113.10");
+    assert_eq!(by_value.records, public);
+    assert_eq!(by_value.dns, DnsState::PointsHere);
+    assert_eq!(check("198.51.100.7").dns, DnsState::PointsHere);
+    assert_eq!(check("10.0.0.5").dns, DnsState::Elsewhere);
+    assert_eq!(ingress_records(&snapshot, &public), public);
 }
 
 #[test]
 fn a_certificate_being_issued_is_not_a_failure_and_says_what_its_challenge_waits_for() {
     let snapshot = snapshot();
     let project = zeabur_graph::project(&snapshot);
-    let certificates = [json!({
+    let certificates: [Certificate; 1] = [typed(json!({
         "metadata": {"name": "web-tls"},
         "spec": {"secretName": "web-tls"},
         "status": {"conditions": [
             {"type": "Ready", "status": "False", "reason": "DoesNotExist"},
             {"type": "Issuing", "status": "True", "reason": "DoesNotExist"}]}
-    })];
-    let challenges = [json!({
+    }))];
+    let challenges: [Challenge; 1] = [typed(json!({
         "metadata": {"name": "web-tls-1-2-3"},
         "spec": {"dnsName": "shop.example.test", "type": "HTTP-01"},
         "status": {"state": "pending",
             "reason": "Waiting for HTTP-01 challenge propagation: wrong status code '404'"}
-    })];
+    }))];
     let resolved = BTreeMap::new();
     let mut input = input(
         &snapshot,
@@ -314,7 +423,7 @@ fn a_certificate_being_issued_is_not_a_failure_and_says_what_its_challenge_waits
         .unwrap();
     assert_eq!(hop.status, HopStatus::Unknown);
     let certificate = domain_of(&traces).certificate.clone().unwrap();
-    assert_eq!(certificate.state, CertificateState::Issuing);
+    assert_eq!(certificate.health, Health::Progress);
     assert_eq!(certificate.name.as_deref(), Some("web-tls"));
     assert_eq!(certificate.reason.as_deref(), Some("pending"));
     assert!(
@@ -334,14 +443,14 @@ fn a_certificate_being_issued_is_not_a_failure_and_says_what_its_challenge_waits
 fn a_failed_issuance_reports_cert_managers_reason_and_words() {
     let snapshot = snapshot();
     let project = zeabur_graph::project(&snapshot);
-    let certificates = [json!({
+    let certificates: [Certificate; 1] = [typed(json!({
         "metadata": {"name": "web-tls"},
         "spec": {"secretName": "web-tls"},
         "status": {"conditions": [
             {"type": "Ready", "status": "False", "reason": "DoesNotExist"},
             {"type": "Issuing", "status": "False", "reason": "Failed",
                 "message": "The certificate request has failed to complete and will be retried"}]}
-    })];
+    }))];
     let resolved = BTreeMap::new();
     let input = input(
         &snapshot,
@@ -351,7 +460,7 @@ fn a_failed_issuance_reports_cert_managers_reason_and_words() {
     );
     let traces = trace(&input, &project.services[0]);
     let certificate = domain_of(&traces).certificate.clone().unwrap();
-    assert_eq!(certificate.state, CertificateState::Failed);
+    assert_eq!(certificate.health, Health::Fail);
     assert_eq!(certificate.reason.as_deref(), Some("Failed"));
     assert!(
         certificate
@@ -359,4 +468,44 @@ fn a_failed_issuance_reports_cert_managers_reason_and_words() {
             .unwrap()
             .starts_with("The certificate request")
     );
+}
+
+#[test]
+fn a_certificates_readiness_follows_its_ready_condition_and_its_conditions_are_sent_as_written() {
+    use zeabur_model::readiness::{Reason, Status};
+    let cases = [
+        (
+            json!([{"type": "Ready", "status": "True", "reason": "Ready"}]),
+            (Status::Current, Reason::Ready),
+        ),
+        (
+            json!([{"type": "Ready", "status": "False", "reason": "SomethingNew"}]),
+            (Status::InProgress, Reason::NotReady),
+        ),
+        (json!(null), (Status::Current, Reason::NoReadyCondition)),
+    ];
+    let snapshot = snapshot();
+    let project = zeabur_graph::project(&snapshot);
+    let resolved = BTreeMap::new();
+    for (conditions, readiness) in cases {
+        let certificates: [Certificate; 1] = [typed(json!({
+            "metadata": {"name": "web-tls"},
+            "spec": {"secretName": "web-tls"},
+            "status": if conditions.is_null() { json!({}) } else { json!({"conditions": conditions}) }
+        }))];
+        let input = input(
+            &snapshot,
+            &[],
+            Certificates::Listed(&certificates),
+            &resolved,
+        );
+        let traces = trace(&input, &project.services[0]);
+        let certificate = domain_of(&traces).certificate.clone().unwrap();
+        assert_eq!(
+            certificate.readiness.map(|r| (r.status, r.reason)),
+            Some(readiness)
+        );
+        let written: Vec<Condition> = serde_json::from_value(conditions).unwrap_or_default();
+        assert_eq!(certificate.conditions, written);
+    }
 }

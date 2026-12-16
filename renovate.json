@@ -1,25 +1,38 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Cargo crates, web/ packages and the release scripts' package.json (bun.lock), action digests other than zeabur-oss/.github's (the Update workflow moves those) and the Zeabur Identity release tag; the k3s test version, which follows K3s's stable channel, and the schedule, sign-off, the github actions, cargo (non-major) and kubernetes crates groups come from the shared preset github>zeabur-oss/.github. Lock file maintenance updates flake.lock: the Rust nightly and the Zeabur Catalog commit that zeabur-catalog embeds. scripts/bump-rke2.sh updates the pinned RKE2 release and its digests.",
+  "description": "Cargo crates, the Bun workspace's packages and its catalog (bun.lock), action digests, the pins of zeabur-oss/.github (one pull request, no wait) and the Zeabur Identity release tag; the schedule, sign-off, no publish delay for zeabur-oss's own releases, and the github actions, cargo (non-major) and kubernetes crates groups come from the shared preset github>zeabur-oss/.github, and the k3s test version and documented release, which follow K3s's stable channel, from github>zeabur-oss/.github:k3s. Zeabur Catalog's release tag moves in flake.nix and in Cargo.toml (zeabur-catalog-format) in one pull request, Zeabur Builder's in xtask/pins/zeabur-builder and Cargo.toml (zeabur-builder-api), and Zeabur Identity's in the chart and Cargo.toml (zeabur-identity-api); lock file maintenance updates flake.lock; the Rust nightly date in rust-toolchain.toml moves with the rust-toolchain manager, after the preset's seven-day wait.",
   "extends": [
-    "github>zeabur-oss/.github"
+    "github>zeabur-oss/.github",
+    "github>zeabur-oss/.github:k3s"
   ],
   "enabledManagers": [
     "cargo",
     "bun",
     "github-actions",
     "nix",
+    "rust-toolchain",
     "custom.regex"
   ],
   "packageRules": [
+    {
+      "description": "The desktop's gtk, windows and webview2-com must stay the versions Tauri's wry and tao link; they move with tauri.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchPackageNames": [
+        "gtk",
+        "windows",
+        "webview2-com"
+      ],
+      "enabled": false
+    },
     {
       "description": "One pull request for compatible web/ package updates; majors stay separate.",
       "matchManagers": [
         "bun"
       ],
       "matchFileNames": [
-        "web/**",
-        "crates/zeabur-installer/web/**"
+        "web/**"
       ],
       "matchUpdateTypes": [
         "minor",
@@ -28,24 +41,66 @@
       "groupName": "web (non-major)"
     },
     {
-      "description": "Zeabur's own repositories: no publish delay.",
+      "description": "Zeabur Catalog's release tag: the format crate in Cargo.toml and the flake input that zeabur-catalog embeds move together.",
       "matchPackageNames": [
-        "/zeabur-oss/"
+        "zeabur-oss/catalog",
+        "zeabur-catalog-format"
       ],
-      "minimumReleaseAge": null
+      "groupName": "Zeabur Catalog"
+    },
+    {
+      "description": "Zeabur Builder's release tag: the API crate in Cargo.toml and xtask/pins/zeabur-builder move together, which the builder_api_matches_the_pin test checks.",
+      "matchPackageNames": [
+        "zeabur-oss/builder",
+        "zeabur-builder-api"
+      ],
+      "groupName": "Zeabur Builder"
+    },
+    {
+      "description": "Zeabur Identity's release: the API crate in Cargo.toml and the chart's identity dependency move together.",
+      "matchPackageNames": [
+        "zeabur-oss/identity",
+        "zeabur-identity-api"
+      ],
+      "groupName": "Zeabur Identity"
     }
   ],
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Zeabur Identity release tag that e2e builds and a release installs.",
+      "description": "Zeabur Identity's release: the chart's identity dependency, which people install and the development cluster and the cluster tests install too. The chart version is the release tag without its v.",
       "managerFilePatterns": [
-        "/^ZEABUR_IDENTITY_PINNED$/"
+        "/^deploy/chart/zeabur/Chart\\.yaml$/"
+      ],
+      "matchStrings": [
+        "- name: identity\\n\\s+version: (?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"
+      ],
+      "depNameTemplate": "zeabur-oss/identity",
+      "datasourceTemplate": "github-tags",
+      "extractVersionTemplate": "^v(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Zeabur Builder release tag that the full profile builds.",
+      "managerFilePatterns": [
+        "/^xtask/pins/zeabur-builder$/"
       ],
       "matchStrings": [
         "(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?)"
       ],
-      "depNameTemplate": "zeabur-oss/identity",
+      "depNameTemplate": "zeabur-oss/builder",
+      "datasourceTemplate": "github-tags"
+    },
+    {
+      "customType": "regex",
+      "description": "Zeabur Catalog release tag of the flake input that zeabur-catalog embeds.",
+      "managerFilePatterns": [
+        "/^flake\\.nix$/"
+      ],
+      "matchStrings": [
+        "\"github:zeabur-oss/catalog/(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)\""
+      ],
+      "depNameTemplate": "zeabur-oss/catalog",
       "datasourceTemplate": "github-tags"
     }
   ]

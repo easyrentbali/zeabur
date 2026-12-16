@@ -1,9 +1,45 @@
 {
   "private": true,
+  "workspaces": {
+    "packages": [
+      "web",
+      "desktop/web",
+      "scripts/shots"
+    ],
+    "catalog": {
+      "@base-ui/react": "1.9.0",
+      "@iconify-json/ph": "1.2.2",
+      "@playwright/test": "1.64.1",
+      "@shadcn/lint": "0.2.5",
+      "@svgr/core": "8.1.0",
+      "@svgr/plugin-jsx": "8.1.0",
+      "@tailwindcss/vite": "4.3.5",
+      "@tanstack/react-query": "5.108.4",
+      "@types/bun": "1.4.5",
+      "@types/node": "26.6.11",
+      "@types/react": "19.3.3",
+      "@types/react-dom": "19.3.0",
+      "@vitejs/plugin-react": "6.1.2",
+      "@zeabur-oss/design-system": "0.1.6",
+      "class-variance-authority": "0.7.1",
+      "cn": "0.5.2",
+      "oxc-transform-react": "0.156.0",
+      "oxfmt": "0.75.0",
+      "oxlint": "1.90.0",
+      "react": "19.3.1",
+      "react-dom": "19.3.1",
+      "recharts": "3.10.1",
+      "sonner": "2.0.8",
+      "tailwindcss": "4.3.5",
+      "typescript": "7.0.2",
+      "unplugin-icons": "24.0.0",
+      "vite": "8.3.5"
+    }
+  },
   "dependencies": {
-    "@zeabur-oss/release": "github:zeabur-oss/.github#506bf00d16d1ae61b1dc70b2115484cbd44ffd52"
+    "@zeabur-oss/release": "github:zeabur-oss/.github#d0a0da9d56dee86beba7b02f933b47f80def9555"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.4"
+    "@types/bun": "catalog:"
   }
 }

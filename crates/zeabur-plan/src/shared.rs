@@ -8,14 +8,13 @@
 //! [`Change::Env`]: crate::Change::Env
 //! [env-from]: https://kubernetes.io/docs/tasks/inject-data-application/distribute-credentials-secure/#configure-all-key-value-pairs-in-a-secret-as-container-environment-variables
 
-use serde_json::{Value, json};
+use k8s_openapi::api::core::v1::{ConfigMap, EnvFromSource, Secret};
+use serde_json::json;
 
 use crate::change::{DataKind, EnvImportChange};
-use crate::fields::Step;
-use crate::json::{add, pointer, remove, test};
+use crate::json::{add, pointer, read_at, remove, test};
 use crate::plan::{
-    ErrorKind, PlanError, Planner, container_at, error, pod_spec_steps, workload_json,
-    workload_target,
+    ErrorKind, PlanError, Planner, container_at, error, workload_json, workload_target,
 };
 
 #[expect(
@@ -45,21 +44,14 @@ impl Planner<'_> {
         let position_text = position.to_string();
         base.extend(["spec", "containers", &position_text, "envFrom"]);
         let list = pointer(&base);
-        let mut steps = pod_spec_steps(reference.kind);
-        steps.extend([
-            Step::field("containers"),
-            Step::named(&container),
-            Step::field("envFrom"),
-        ]);
-        let shown = format!("envFrom of container {container}");
-        let current = self.current(index).pointer(&list).cloned();
-        let entries = current.as_ref().and_then(Value::as_array);
-        let at = entries.and_then(|e| {
+        let entries = read_at::<Vec<EnvFromSource>>(&self.current(index), &list);
+        let at = entries.as_ref().and_then(|e| {
             e.iter().position(|entry| {
-                entry
-                    .pointer(&format!("/{field}/name"))
-                    .and_then(Value::as_str)
-                    == Some(change.name.as_str())
+                let named = match change.kind {
+                    DataKind::ConfigMap => entry.config_map_ref.as_ref().map(|r| &r.name),
+                    DataKind::Secret => entry.secret_ref.as_ref().map(|r| &r.name),
+                };
+                named == Some(&change.name)
             })
         });
         let operations = match (change.remove, at, entries.is_some()) {
@@ -95,29 +87,36 @@ impl Planner<'_> {
                 ));
             }
         };
-        if entries.is_some() {
-            self.claim(index, &steps, &shown)?;
-        }
         self.patch(index, operations)
     }
 
+    /// The ConfigMap or Secret is in the project, or a `create` of this plan makes it.
     fn data_exists(&self, kind: DataKind, name: &str) -> bool {
         let named = |meta: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta| {
             meta.name.as_deref() == Some(name)
         };
-        match kind {
-            DataKind::ConfigMap => self
-                .input
-                .snapshot
-                .config_maps
-                .iter()
-                .any(|c| named(&c.metadata)),
-            DataKind::Secret => self
-                .input
-                .snapshot
-                .secrets
-                .iter()
-                .any(|s| named(&s.metadata)),
-        }
+        // k8s-openapi refuses an object of another apiVersion or kind.
+        let requested = self.requested.iter().any(|object| match kind {
+            DataKind::ConfigMap => serde_json::from_value::<ConfigMap>(object.clone())
+                .is_ok_and(|c| named(&c.metadata)),
+            DataKind::Secret => {
+                serde_json::from_value::<Secret>(object.clone()).is_ok_and(|s| named(&s.metadata))
+            }
+        });
+        requested
+            || match kind {
+                DataKind::ConfigMap => self
+                    .input
+                    .snapshot
+                    .config_maps
+                    .iter()
+                    .any(|c| named(&c.metadata)),
+                DataKind::Secret => self
+                    .input
+                    .snapshot
+                    .secrets
+                    .iter()
+                    .any(|s| named(&s.metadata)),
+            }
     }
 }

@@ -56,6 +56,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: vec!["developers".to_owned()],
+                ..Identity::default()
             },
             namespaces: vec![namespace],
             objects: BTreeMap::from([(
@@ -163,10 +164,13 @@ mod tests {
         assert!(matches!(&writes[1], WriteBody::JsonPatch(_)));
     }
 
+    /// The plan of a Secret's YAML edit carries the values typed and none read from the cluster:
+    /// its write sends the changed value as `stringData` and tests no value under `data`.
     #[tokio::test]
-    async fn a_secret_edit_never_writes_the_mask() {
+    async fn a_secret_yaml_edit_shows_no_value_in_the_plan() {
         let cluster = cluster();
-        let yaml = "apiVersion: v1\nkind: Secret\nmetadata: {name: web-secret, labels: {tier: data}}\ntype: Opaque\ndata:\n  password: (hidden)\n  user: \u{2022}\u{2022}\u{2022}\u{2022}\nstringData:\n  token: plain-typed-value\n  note: (hidden)\n";
+        let yaml = "apiVersion: v1\nkind: Secret\nmetadata: {name: web-secret}\ntype: Opaque\n\
+                    data:\n  password: aHVudGVyMw==\n  user: YWRtaW4=\n";
         let (planned, writes) = plan_and_apply(
             &cluster,
             json!([{"op": "edit", "resource": {"group": "", "version": "v1", "resource": "secrets"},
@@ -178,25 +182,110 @@ mod tests {
         };
         let text = operations.to_string();
         assert!(
-            !text.contains("(hidden)") && !text.contains('\u{2022}'),
+            operations.as_array().unwrap().contains(
+                &json!({"op": "add", "path": "/stringData", "value": {"password": "hunter3"}})
+            ),
             "{text}"
         );
-        assert!(
-            !text.contains("/data/password") && !text.contains("/data/user"),
-            "{text}"
-        );
-        assert!(text.contains("/data/token"), "{text}");
-        // The label changes with the keys, in the same patch.
-        assert!(text.contains("/metadata/labels"), "{text}");
-        // The token is random bytes in base64: leave it out of the search for the value.
-        let mut shown = planned;
-        if let Some(fields) = shown.as_object_mut() {
-            fields.remove("token");
+        let shown = planned.to_string();
+        for value in ["aHVudGVyMg==", "hunter2"] {
+            assert!(
+                !shown.contains(value),
+                "the plan shows a value read: {shown}"
+            );
         }
         assert!(
-            !shown.to_string().contains("plain-typed-value"),
-            "the plan shows no Secret value"
+            operations
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|op| op["op"] != "test" || !op["path"].as_str().unwrap().starts_with("/data")),
+            "{text}"
         );
+    }
+
+    /// A value that is not text stays in `data`, and the plan still lists its key as changed,
+    /// without the value read.
+    #[tokio::test]
+    async fn a_secret_yaml_edit_lists_a_changed_binary_value() {
+        let cluster = cluster();
+        let yaml = "apiVersion: v1\nkind: Secret\nmetadata: {name: web-secret}\ntype: Opaque\n\
+                    data:\n  password: /w==\n  user: YWRtaW4=\n";
+        let (planned, writes) = plan_and_apply(
+            &cluster,
+            json!([{"op": "edit", "resource": {"group": "", "version": "v1", "resource": "secrets"},
+                    "name": "web-secret", "yaml": yaml}]),
+        )
+        .await;
+        let [WriteBody::JsonPatch(operations)] = writes.as_slice() else {
+            panic!("one patch: {writes:?}");
+        };
+        assert!(
+            operations.to_string().contains("/data/password"),
+            "{operations}"
+        );
+        let changes = &planned["objects"][0]["changes"];
+        assert!(
+            changes
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["path"] == "data.password"),
+            "{changes}"
+        );
+        assert!(!planned.to_string().contains("aHVudGVyMg=="), "{planned}");
+    }
+
+    /// A Secret's key changes are one JSON patch that sets `stringData` and removes keys of
+    /// `data`, after a test of the version read. The plan's result and changes come from the
+    /// server's dry run, and the plan shows no value: neither those stored nor those the dry run
+    /// answers.
+    #[tokio::test]
+    async fn a_secret_key_edit_shows_the_dry_run_without_values() {
+        let cluster = cluster();
+        let (planned, writes) = plan_and_apply(
+            &cluster,
+            json!([{"op": "data", "kind": "Secret", "name": "web-secret", "changes": [
+                {"op": "set", "key": "password", "value": "hunter3"},
+                {"op": "remove", "key": "user"}]}]),
+        )
+        .await;
+        assert_eq!(
+            writes,
+            [WriteBody::JsonPatch(json!([
+                {"op": "test", "path": "/metadata/resourceVersion", "value": "13"},
+                {"op": "add", "path": "/stringData", "value": {"password": "hunter3"}},
+                {"op": "remove", "path": "/data/user"}]))]
+        );
+        assert_eq!(cluster.inspect(|s| s.secret_reads).unwrap(), 0);
+        let object = &planned["objects"][0];
+        assert_eq!(
+            object["after"]["data"],
+            json!({"password": "(hidden)"}),
+            "{planned}"
+        );
+        assert!(object["after"].get("stringData").is_none(), "{planned}");
+        let changed: Vec<&str> = object["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["path"].as_str())
+            .collect();
+        assert_eq!(changed, ["data.password", "data.user"], "{planned}");
+        // The write carries the value typed, which the apply sends; nothing else shows a value.
+        let mut shown = object.clone();
+        shown.as_object_mut().unwrap().remove("write");
+        let shown = shown.to_string();
+        for value in [
+            "aHVudGVyMg==",
+            "hunter2",
+            "aHVudGVyMw==",
+            "hunter3",
+            "YWRtaW4=",
+            "admin",
+        ] {
+            assert!(!shown.contains(value), "the plan shows a value: {shown}");
+        }
     }
 
     /// A plan the planner refuses because the object cannot take the change answers `422` with a
@@ -214,7 +303,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
         assert_eq!(problem["status"], 422, "{problem}");
-        assert_eq!(problem["kind"], "invalid", "{problem}");
+        assert_eq!(problem["kind"], "refused", "{problem}");
         assert!(
             problem["type"].is_string() && problem["detail"].is_string(),
             "{problem}"

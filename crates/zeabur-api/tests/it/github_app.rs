@@ -19,15 +19,18 @@ mod tests {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
     use serde_json::{Value, json};
-    use tower::ServiceExt as _;
     use zeabur_api::Settings;
     use zeabur_api::settings::GitHubSettings;
-    use zeabur_kube::k8s_openapi::api::core::v1::Namespace;
+    use zeabur_api::used::Used;
+    use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, Secret};
     use zeabur_kube::memory::{MemoryCluster, State};
-    use zeabur_kube::{Identity, NamespaceObjects, WriteBody};
+    use zeabur_kube::{
+        Cluster as _, Identity, NamespaceObjects, ResourceRef, WriteBody, WriteRequest,
+    };
+    use zeabur_telemetry::Feature;
 
     use crate::common::send;
-    use crate::support::TestApi;
+    use crate::support::{TestApi, recorder, taken};
 
     const BASE: &str = "/api/v1/cluster/github-app";
     const CLIENT_ID: &str = "Iv23liexample";
@@ -177,6 +180,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: vec!["admins".to_owned()],
+                ..Identity::default()
             },
             namespaces: names.iter().map(|n| namespace(n)).collect(),
             objects: names
@@ -196,6 +200,10 @@ mod tests {
     }
 
     async fn setup() -> (MemoryCluster, Router, Arc<Fake>) {
+        setup_with(None).await
+    }
+
+    async fn setup_with(used: Option<Used>) -> (MemoryCluster, Router, Arc<Fake>) {
         let (api, fake) = github().await;
         let cluster = cluster();
         let settings = Settings {
@@ -205,8 +213,11 @@ mod tests {
             },
             ..Settings::default()
         };
-        let app = TestApi::new(&cluster).with_settings(settings).router();
-        (cluster, app, fake)
+        let mut app = TestApi::new(&cluster).with_settings(settings);
+        if let Some(used) = used {
+            app = app.with_used(used);
+        }
+        (cluster, app.router(), fake)
     }
 
     async fn start(app: &Router) -> String {
@@ -216,6 +227,10 @@ mod tests {
             send(app, "POST", &format!("{BASE}/manifest"), Some(&request)).await;
         assert_eq!(status, StatusCode::OK, "{started}");
         let form = started["formUrl"].as_str().unwrap().to_owned();
+        assert!(
+            form.starts_with("/cluster/github-app/continue?state="),
+            "{form}"
+        );
         form.split_once("state=").unwrap().1.to_owned()
     }
 
@@ -224,7 +239,7 @@ mod tests {
             app,
             "POST",
             &format!("{BASE}/apply"),
-            Some(&json!({"token": planned["token"]})),
+            Some(&json!({"writes": planned["writes"]})),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{done}");
@@ -244,7 +259,38 @@ mod tests {
         let key_line = fake.pem.lines().nth(1).unwrap();
         assert!(!planned.to_string().contains(key_line), "{planned}");
         assert!(!planned.to_string().contains(WEBHOOK_SECRET), "{planned}");
+        assert!(planned["expiresAt"].is_string(), "{planned}");
         apply(app, &planned).await;
+    }
+
+    #[tokio::test]
+    async fn an_apply_refuses_a_secret_the_app_is_not_kept_in() {
+        let (cluster, app, fake) = setup().await;
+        made(&app, &fake).await;
+        let (status, planned) = send(
+            &app,
+            "POST",
+            &format!("{BASE}/plan"),
+            Some(&json!({"installationId": INSTALLATION, "namespaces": ["shop"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        assert!(planned.get("expiresAt").is_none(), "{planned}");
+        let mut writes = planned["writes"].clone();
+        writes[0]["target"]["namespace"] = json!("shop");
+        writes[0]["target"]["name"] = json!("github-app");
+        writes[0]["target"]["kind"] = json!("Secret");
+        writes[0]["target"]["plural"] = json!("secrets");
+        let before = cluster.inspect(|s| s.writes.len());
+        let (status, refused) = send(
+            &app,
+            "POST",
+            &format!("{BASE}/apply"),
+            Some(&json!({"writes": writes})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(cluster.inspect(|s| s.writes.len()), before);
     }
 
     #[tokio::test]
@@ -266,49 +312,50 @@ mod tests {
             "https://github.com/apps/zeabur-shop/installations/new"
         );
         assert_eq!(found["installations"][0]["account"], "acme", "{found}");
-        assert_eq!(found["canChange"], "allowed");
+        assert_eq!(found["canChange"], json!({"allowed": true}));
     }
 
     #[tokio::test]
-    async fn the_form_sends_the_manifest_to_github_only() {
+    async fn making_the_app_again_replaces_its_secret() {
+        let (cluster, app, fake) = setup().await;
+        let old = json!({"apiVersion": "v1", "kind": "Secret",
+            "metadata": {"name": "github-app", "namespace": "builder-system"},
+            "stringData": {"app-id": "1", "private-key": "old", "api-url": "https://old.example"}});
+        cluster
+            .write(&WriteRequest {
+                target: ResourceRef::of::<Secret>().target("builder-system", "github-app"),
+                body: WriteBody::Create(old),
+                dry_run: false,
+            })
+            .await
+            .unwrap();
+        made(&app, &fake).await;
+        let values = cluster
+            .inspect(|s| s.secret_values["builder-system/github-app"].clone())
+            .unwrap();
+        assert_eq!(values["private-key"], fake.pem.as_bytes());
+        assert_ne!(values["api-url"], b"https://old.example");
+    }
+
+    #[tokio::test]
+    async fn the_form_sends_the_manifest_to_github() {
         let (_cluster, app, _fake) = setup().await;
         let state = start(&app).await;
-        let request = axum::http::Request::get(format!("{BASE}/form?state={state}"))
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let policy = response.headers()["content-security-policy"]
-            .to_str()
-            .unwrap()
-            .to_owned();
+        let (status, form) = send(&app, "GET", &format!("{BASE}/form?state={state}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{form}");
+        let action = form["action"].as_str().unwrap();
         assert!(
-            policy.contains("form-action https://github.com;"),
-            "{policy}"
+            action.starts_with("https://github.com/settings/apps/new?state="),
+            "{action}"
         );
-        assert!(!policy.contains("script-src"), "{policy}");
-        assert!(policy.contains("style-src 'sha256-"), "{policy}");
-        assert!(!policy.contains("unsafe"), "{policy}");
-        let page = http_body_util::BodyExt::collect(response.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        let page = String::from_utf8_lossy(&page);
-        assert!(
-            page.contains("action=\"https://github.com/settings/apps/new?state="),
-            "{page}"
-        );
-        assert!(page.contains("name=\"manifest\""), "{page}");
-        assert!(
-            page.contains("&quot;statuses&quot;:&quot;write&quot;"),
-            "{page}"
+        let manifest: Value = serde_json::from_str(form["manifest"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            manifest["default_permissions"]["statuses"], "write",
+            "{manifest}"
         );
 
-        let request = axum::http::Request::get(format!("{BASE}/form?state=ghs1.forged"))
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let (status, _) = send(&app, "GET", &format!("{BASE}/form?state=ghs1.forged"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -433,7 +480,7 @@ mod tests {
             s.forbidden_namespaces.insert("builder-system".to_owned());
         });
         let (status, found) = send(&app, "GET", BASE, None).await;
-        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{found}");
         assert!(found.get("app").is_none(), "{found}");
         let body = json!({"installationId": INSTALLATION, "namespaces": ["shop"]});
         let (status, refused) = send(&app, "POST", &format!("{BASE}/plan"), Some(&body)).await;
@@ -474,5 +521,33 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
         assert_eq!(refused["detail"], "`api-url` must be an https URL");
         assert_eq!(refused["summary"]["key"], "problem.summary.githubApiUrl");
+    }
+
+    #[tokio::test]
+    async fn making_the_app_is_sent_and_a_refused_grant_is_not() {
+        let (used, seen) = recorder();
+        let (cluster, app, fake) = setup_with(Some(used)).await;
+        made(&app, &fake).await;
+        assert_eq!(taken(&seen), [Feature::GithubAppConnected]);
+        let (status, planned) = send(
+            &app,
+            "POST",
+            &format!("{BASE}/plan"),
+            Some(&json!({"installationId": INSTALLATION, "namespaces": ["shop"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        cluster.update(|s| {
+            s.forbidden_namespaces.insert("builder-system".to_owned());
+        });
+        let (status, _) = send(
+            &app,
+            "POST",
+            &format!("{BASE}/apply"),
+            Some(&json!({"writes": planned["writes"]})),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK);
+        assert_eq!(taken(&seen), [Feature::GithubAppConnected]);
     }
 }

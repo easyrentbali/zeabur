@@ -2,21 +2,25 @@ import { useForm, useSelector } from "@tanstack/react-form"
 import { useQuery } from "@tanstack/react-query"
 
 import type { Schemas } from "@/api/client"
-import { nodesQuery, releasesQuery } from "@/api/queries"
+import { nodesQuery, recommendationsQuery, releasesQuery, usageQuery } from "@/api/queries"
 import { Hint } from "@/components/bits"
 import { GateNote, useGate } from "@/components/gate"
-import { usePlanner } from "@/components/plan/planner"
+import { usePlanner, type PlanAsk } from "@/components/plan/planner"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Input } from "@zeabur-oss/design-system/components/input"
 import { Select } from "@zeabur-oss/design-system/components/select"
-import { useT } from "@/i18n"
+import { useI18n, useT } from "@/i18n"
+import { formatAgo } from "@/lib/format"
 import { useQuantityFormat } from "@/lib/quantity"
 import { serviceSettingsSections } from "@/modules/service-settings"
 import { refusedField } from "@/model/problem"
 import { endpointsOf, type Endpoint, type Network, type Service } from "@/model/service"
 import { AmountInput } from "@/components/amount-input"
+import { busiest, outOfMemory, rowWarnings } from "@/model/usage-warning"
+import { suggestionFor, type Requests } from "@/model/recommendation"
+import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 import { FormField } from "@/components/form-field"
-import { isAmount, type Dimension } from "@/lib/amount"
+import { aboveLimit, memoryOf, isAmount, millicoresOf, type Dimension } from "@/lib/amount"
 import { SectionHeader } from "@zeabur-oss/design-system/components/section-header"
 import { useHold } from "@/components/plan/draft"
 
@@ -44,10 +48,12 @@ export function ComputeSection({ project, service }: { project: string; service:
         <p className="text-sm text-muted-foreground">{t("form.jobs")}</p>
       ) : (
         <Compute
+          project={project}
           service={service}
           disabled={!!managed || !gate.open}
           workload={{ kind: service.kind, name: service.name }}
           refused={planner.fields}
+          plan={planner.plan}
         />
       )}
       {sections(service).map(({ module, Section: Module }) => (
@@ -100,6 +106,8 @@ type Amounts = {
 }
 
 /** As kube-apiserver names a field it refused. */
+const blank: Requests = { cpuRequest: "", memoryRequest: "" }
+
 const paths: Record<keyof Amounts, string> = {
   cpuRequest: "requests.cpu",
   memoryRequest: "requests.memory",
@@ -107,25 +115,188 @@ const paths: Record<keyof Amounts, string> = {
   memoryLimit: "limits.memory",
 }
 
+/** Each container's usage in its busiest replica, while metrics are available. */
+function useBusiest(project: string, service: Service) {
+  const usage = useQuery(usageQuery(project))
+  return busiest(service, usage.data?.state === "available" ? usage.data : undefined)
+}
+
+/** Under the CPU or the memory row: what the busiest replica's usage and the container's last stop
+ * say about what is typed. */
+function UsageWarnings({
+  row,
+  amounts,
+  sample,
+  stopped,
+}: {
+  row: "cpuRequest" | "memoryRequest"
+  amounts: Amounts | undefined
+  sample: { cpu: number; memory: number } | undefined
+  stopped: { at?: string } | undefined
+}) {
+  const t = useT()
+  const { locale } = useI18n()
+  const { millicores, memory } = useQuantityFormat()
+  const cpu = row === "cpuRequest"
+  const found = rowWarnings(cpu ? "cpu" : "bytes", amounts, sample, stopped)
+  if (!found) return null
+  const show = cpu ? (cores: number) => millicores(cores * 1000) : memory
+  const lines = [
+    found.outOfMemory &&
+      (found.outOfMemory.at
+        ? t("form.outOfMemoryAt", formatAgo(found.outOfMemory.at, locale))
+        : t("form.outOfMemory")),
+    found.aboveRequest &&
+      t(
+        cpu ? "form.aboveRequestCpu" : "form.aboveRequestMemory",
+        show(found.aboveRequest.used),
+        show(found.aboveRequest.request),
+      ),
+  ]
+  return (
+    <div className="flex flex-col gap-2 sm:col-span-2">
+      {lines.map((line) =>
+        line ? (
+          <Alert key={line} variant="warn" role="note">
+            <AlertDescription>{line}</AlertDescription>
+          </Alert>
+        ) : null,
+      )}
+    </div>
+  )
+}
+
+/** What the Vertical Pod Autoscaler's recommender says about one workload, where the cluster has
+ * the component. */
+function useRecommendations(project: string, workload: Schemas.WorkloadRef) {
+  const answer = useQuery(recommendationsQuery(project)).data
+  const same = (w: Schemas.WorkloadRef) => w.kind === workload.kind && w.name === workload.name
+  if (!answer || answer.error) return {}
+  return {
+    measured: answer.measured.find((m) => same(m.workload)),
+    unmeasured: answer.unmeasured.find((u) => same(u.workload)),
+  }
+}
+
+/** Under a container's fields: the requests the recommender suggests from measured use, with a
+ * button that puts them in the fields. */
+function Suggestion({
+  project,
+  workload,
+  container,
+  typed,
+  disabled,
+  use,
+}: {
+  project: string
+  workload: Schemas.WorkloadRef
+  container: string
+  typed: Requests | undefined
+  disabled: boolean
+  use: (next: Requests) => void
+}) {
+  const t = useT()
+  const { amount } = useQuantityFormat()
+  const { measured } = useRecommendations(project, workload)
+  const found = measured?.containers.find((c) => c.container === container)
+  const suggested = suggestionFor(found, typed ?? blank)
+  if (!suggested) return null
+  const { cpu, memory, next } = suggested
+  return (
+    <div className="flex flex-col items-start gap-2 rounded-lg bg-muted p-3 sm:flex-row sm:items-center sm:justify-between">
+      <p className="type-meta text-muted-foreground">
+        {t("form.suggestion", cpu && amount(cpu, "cpu"), memory && amount(memory, "bytes"))}
+      </p>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={disabled}
+        onClick={() => use(next)}
+      >
+        {t("form.useSuggestion")}
+      </Button>
+    </div>
+  )
+}
+
+/** Under the form, where the cluster has the component: that the recommender is still measuring,
+ * or a button that creates the autoscaler a service made before the component has none of. */
+function Measuring({
+  project,
+  workload,
+  disabled,
+  plan,
+}: {
+  project: string
+  workload: Schemas.WorkloadRef
+  disabled: boolean
+  plan: (ask: PlanAsk) => void
+}) {
+  const t = useT()
+  const found = useRecommendations(project, workload)
+  if (found.measured && found.measured.containers.length === 0)
+    return <p className="type-meta text-muted-foreground">{t("form.measuring")}</p>
+  const unmeasured = found.unmeasured
+  if (!unmeasured) return null
+  return (
+    <div className="flex flex-col items-start gap-2 sm:flex-row sm:items-center sm:justify-between">
+      <p className="type-meta text-muted-foreground">{t("form.notMeasured")}</p>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={disabled}
+        onClick={() =>
+          plan({
+            title: t("title.measure", workload.name),
+            changes: [{ op: "create", object: unmeasured.autoscaler }],
+            service: workload,
+          })
+        }
+      >
+        {t("form.startMeasuring")}
+      </Button>
+    </div>
+  )
+}
+
+/** The size of the biggest node, as a line under the form. */
+function LargestNode() {
+  const t = useT()
+  const { cores, memory } = useQuantityFormat()
+  const nodes = useQuery(nodesQuery)
+  const largest = nodes.data?.items.reduce<Schemas.ResourceList | undefined>(
+    (best, node) =>
+      !best || (memoryOf(node.allocatable) ?? 0) > (memoryOf(best) ?? 0) ? node.allocatable : best,
+    undefined,
+  )
+  if (!largest) return null
+  return (
+    <p className="type-meta text-muted-foreground">
+      {t("form.largestNode", cores(millicoresOf(largest) ?? 0), memory(memoryOf(largest) ?? 0))}
+    </p>
+  )
+}
+
 function Compute({
+  project,
   service,
   workload,
   disabled,
   refused,
+  plan,
 }: {
+  project: string
   service: Service
   workload: Schemas.WorkloadRef
   disabled: boolean
-  refused: Schemas.FieldCause[]
+  refused: Schemas.StatusCause[]
+  plan: (ask: PlanAsk) => void
 }) {
   const t = useT()
-  const { cores, memory } = useQuantityFormat()
-  const nodes = useQuery(nodesQuery)
-  const largest = nodes.data?.items.reduce<Schemas.Resources | undefined>(
-    (best, node) =>
-      !best || node.allocatable.memoryBytes > best.memoryBytes ? node.allocatable : best,
-    undefined,
-  )
+  const used = useBusiest(project, service)
+  const stopped = outOfMemory(service)
   const scalable = service.kind === "Deployment" || service.kind === "StatefulSet"
   const containers = service.containers.filter((c) => !c.init)
   const initial = {
@@ -233,45 +404,80 @@ function Compute({
             ] as const
           ).map((row) => (
             <div key={row[0][0]} className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2">
-              {row.map(([key, label, hint]) => (
-                <form.Field
-                  key={key}
-                  name={`containers[${index}].${key}`}
-                  validators={{ onChange: amount(key.startsWith("cpu") ? "cpu" : "bytes") }}
-                >
-                  {(f) => (
-                    <FormField
-                      label={label}
-                      hint={f.state.value.trim() === "" ? hint : undefined}
-                      errors={[
-                        ...f.state.meta.errors,
-                        refusedField(
-                          refused,
-                          `spec.template.spec.containers[${index}].resources.${paths[key]}`,
-                        ),
-                      ]}
-                    >
-                      <AmountInput
-                        dimension={key.startsWith("cpu") ? "cpu" : "bytes"}
-                        value={f.state.value}
-                        placeholder={t("form.notSet")}
-                        onChange={f.handleChange}
-                        onBlur={f.handleBlur}
-                        disabled={disabled}
-                      />
-                    </FormField>
-                  )}
-                </form.Field>
-              ))}
+              {row.map(([key, label, hint]) => {
+                const limitKey =
+                  key === "cpuRequest"
+                    ? "cpuLimit"
+                    : key === "memoryRequest"
+                      ? "memoryLimit"
+                      : undefined
+                return (
+                  <form.Field
+                    key={key}
+                    name={`containers[${index}].${key}`}
+                    validators={{
+                      onChangeListenTo: limitKey ? [`containers[${index}].${limitKey}`] : [],
+                      onChange: ({ value, fieldApi }) => {
+                        const dimension = key.startsWith("cpu") ? "cpu" : "bytes"
+                        const bad = amount(dimension)({ value })
+                        if (bad || !limitKey) return bad
+                        const limit = fieldApi.form.getFieldValue(
+                          `containers[${index}].${limitKey}`,
+                        )
+                        return aboveLimit(value, limit, dimension)
+                          ? t("form.requestAboveLimit")
+                          : undefined
+                      },
+                    }}
+                  >
+                    {(f) => (
+                      <FormField
+                        label={label}
+                        hint={f.state.value.trim() === "" ? hint : undefined}
+                        errors={[
+                          ...f.state.meta.errors,
+                          refusedField(
+                            refused,
+                            `spec.template.spec.containers[${index}].resources.${paths[key]}`,
+                          ),
+                        ]}
+                      >
+                        <AmountInput
+                          dimension={key.startsWith("cpu") ? "cpu" : "bytes"}
+                          value={f.state.value}
+                          placeholder={t("form.notSet")}
+                          onChange={f.handleChange}
+                          onBlur={f.handleBlur}
+                          disabled={disabled}
+                        />
+                      </FormField>
+                    )}
+                  </form.Field>
+                )
+              })}
+              <UsageWarnings
+                row={row[0][0]}
+                amounts={values.containers[index]}
+                sample={used.get(container.name)}
+                stopped={stopped.get(container.name)}
+              />
             </div>
           ))}
+          <Suggestion
+            project={project}
+            workload={workload}
+            container={container.name}
+            typed={values.containers[index]}
+            disabled={disabled}
+            use={(next) => {
+              form.setFieldValue(`containers[${index}].cpuRequest`, next.cpuRequest)
+              form.setFieldValue(`containers[${index}].memoryRequest`, next.memoryRequest)
+            }}
+          />
         </fieldset>
       ))}
-      {largest ? (
-        <p className="type-meta text-muted-foreground">
-          {t("form.largestNode", cores(largest.cpuMillicores), memory(largest.memoryBytes))}
-        </p>
-      ) : null}
+      <Measuring project={project} workload={workload} disabled={disabled} plan={plan} />
+      <LargestNode />
     </form>
   )
 }

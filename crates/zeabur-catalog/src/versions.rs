@@ -35,27 +35,30 @@
 //! [k8s-skew]: https://kubernetes.io/releases/version-skew-policy/
 //! [gke-notifications]: https://docs.cloud.google.com/kubernetes-engine/docs/concepts/cluster-notifications
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use zeabur_kube::k8s_openapi::jiff::civil::{Date, date};
+use zeabur_model::Health;
 
 /// When [`RELEASES`] was copied from the Kubernetes schedule.
-pub const DATA_AS_OF: &str = "2026-10-14";
+pub const DATA_AS_OF: Date = date(2026, 10, 14);
 
 /// One Kubernetes minor release and its support window. Dates are `YYYY-MM-DD`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Release {
     /// `1.34`.
-    pub minor: &'static str,
+    pub minor: Cow<'static, str>,
     /// Its first release.
-    pub released: &'static str,
+    pub released_on: Date,
     /// From this day only critical fixes are made ("maintenance mode").
-    pub maintenance_from: &'static str,
+    pub maintenance_starts_on: Date,
     /// The last day it gets patches.
-    pub end_of_life: &'static str,
+    pub end_of_life_on: Date,
 }
 
 /// Kubernetes minors still supported or recently ended, newest first.
@@ -66,34 +69,34 @@ pub struct Release {
 /// otherwise used: 1.33 is past its end of life.
 pub const RELEASES: &[Release] = &[
     Release {
-        minor: "1.37",
-        released: "2026-08-26",
-        maintenance_from: "2027-08-28",
-        end_of_life: "2027-10-28",
+        minor: Cow::Borrowed("1.37"),
+        released_on: date(2026, 8, 26),
+        maintenance_starts_on: date(2027, 8, 28),
+        end_of_life_on: date(2027, 10, 28),
     },
     Release {
-        minor: "1.36",
-        released: "2026-04-22",
-        maintenance_from: "2027-04-28",
-        end_of_life: "2027-06-28",
+        minor: Cow::Borrowed("1.36"),
+        released_on: date(2026, 4, 22),
+        maintenance_starts_on: date(2027, 4, 28),
+        end_of_life_on: date(2027, 6, 28),
     },
     Release {
-        minor: "1.35",
-        released: "2025-12-17",
-        maintenance_from: "2026-12-28",
-        end_of_life: "2027-02-28",
+        minor: Cow::Borrowed("1.35"),
+        released_on: date(2025, 12, 17),
+        maintenance_starts_on: date(2026, 12, 28),
+        end_of_life_on: date(2027, 2, 28),
     },
     Release {
-        minor: "1.34",
-        released: "2025-08-27",
-        maintenance_from: "2026-08-27",
-        end_of_life: "2026-10-27",
+        minor: Cow::Borrowed("1.34"),
+        released_on: date(2025, 8, 27),
+        maintenance_starts_on: date(2026, 8, 27),
+        end_of_life_on: date(2026, 10, 27),
     },
     Release {
-        minor: "1.33",
-        released: "2025-04-23",
-        maintenance_from: "2026-04-28",
-        end_of_life: "2026-06-28",
+        minor: Cow::Borrowed("1.33"),
+        released_on: date(2025, 4, 23),
+        maintenance_starts_on: date(2026, 4, 28),
+        end_of_life_on: date(2026, 6, 28),
     },
 ];
 
@@ -158,7 +161,7 @@ impl fmt::Display for Version {
 
 /// What the cluster's version calls for. An open set: clients must ignore values they do not
 /// know.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpgradeState {
     /// A newer build of the same minor exists.
@@ -180,36 +183,41 @@ pub enum UpgradeState {
 }
 
 impl UpgradeState {
-    /// How much it matters.
+    /// How it shows: red to act now, amber to plan for, progress for news; nothing for a state
+    /// that needs no word.
     #[must_use]
-    pub const fn severity(self) -> Severity {
+    pub const fn health(self) -> Option<Health> {
         match self {
-            Self::EndOfLife | Self::SkewUnsupported => Severity::Danger,
-            Self::Maintenance => Severity::Warning,
-            Self::PatchAvailable | Self::MinorAvailable | Self::SkewMixed | Self::Upgrading => {
-                Severity::Info
-            }
-            Self::NewerThanData => Severity::None,
+            Self::EndOfLife | Self::SkewUnsupported => Some(Health::Fail),
+            Self::Maintenance => Some(Health::Warn),
+            Self::PatchAvailable | Self::MinorAvailable | Self::Upgrading => Some(Health::Progress),
+            Self::SkewMixed | Self::NewerThanData => None,
         }
     }
 }
 
-/// How much a state matters, from nothing to act on to act now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum Severity {
-    /// Nothing to do.
-    None,
-    /// Worth knowing.
-    Info,
-    /// Plan to act.
-    Warning,
-    /// Act now.
-    Danger,
+/// A state of the cluster's version with how it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpgradeFinding {
+    /// The state.
+    pub state: UpgradeState,
+    /// How it shows.
+    pub health: Health,
+}
+
+/// Each of `states` that shows, in their order.
+pub fn findings(states: &[UpgradeState]) -> impl Iterator<Item = UpgradeFinding> + '_ {
+    states.iter().filter_map(|&state| {
+        Some(UpgradeFinding {
+            state,
+            health: state.health()?,
+        })
+    })
 }
 
 /// A node whose kubelet minor differs from kube-apiserver's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeSkew {
     /// The node.
@@ -235,8 +243,8 @@ pub struct PlanStatus {
 pub struct Inputs<'a> {
     /// kube-apiserver's `gitVersion`.
     pub current: &'a str,
-    /// Today, `YYYY-MM-DD` (UTC).
-    pub today: &'a str,
+    /// Today (UTC).
+    pub today: Date,
     /// Each node and its kubelet's version; empty when nodes cannot be read.
     pub kubelets: &'a [(String, String)],
     /// The upgrades a node-updates provider manages; empty when there is none or they cannot be
@@ -251,7 +259,8 @@ pub struct Assessment {
     pub minor: Option<String>,
     /// The table's row for that minor.
     pub release: Option<Release>,
-    /// Every state that applies, most severe first.
+    /// Every state that applies, most severe first: red, amber, progress, then those that show
+    /// nothing.
     pub states: Vec<UpgradeState>,
     /// A newer build of the same minor, from a Plan.
     pub patch: Option<String>,
@@ -266,7 +275,7 @@ pub struct Assessment {
 /// The table's row for `minor` (`1.34`).
 #[must_use]
 pub fn release(minor: &str) -> Option<Release> {
-    RELEASES.iter().find(|r| r.minor == minor).copied()
+    RELEASES.iter().find(|r| r.minor == minor).cloned()
 }
 
 /// The order of two minors (`1.34`), as [`Version::parse`] reads them.
@@ -283,17 +292,17 @@ pub fn assess(inputs: &Inputs<'_>) -> Assessment {
     };
     let minor = current.minor_label();
     out.release = release(&minor);
-    match out.release {
-        Some(row) if inputs.today > row.end_of_life => out.states.push(UpgradeState::EndOfLife),
-        Some(row) if inputs.today >= row.maintenance_from => {
+    match &out.release {
+        Some(row) if inputs.today > row.end_of_life_on => out.states.push(UpgradeState::EndOfLife),
+        Some(row) if inputs.today >= row.maintenance_starts_on => {
             out.states.push(UpgradeState::Maintenance);
         }
         Some(_) => {}
         None => match (RELEASES.first(), RELEASES.last()) {
-            (Some(newest), _) if minor_order(&minor, newest.minor) == Ordering::Greater => {
+            (Some(newest), _) if minor_order(&minor, &newest.minor) == Ordering::Greater => {
                 out.states.push(UpgradeState::NewerThanData);
             }
-            (_, Some(oldest)) if minor_order(&minor, oldest.minor) == Ordering::Less => {
+            (_, Some(oldest)) if minor_order(&minor, &oldest.minor) == Ordering::Less => {
                 out.states.push(UpgradeState::EndOfLife);
             }
             _ => {}
@@ -315,7 +324,7 @@ pub fn assess(inputs: &Inputs<'_>) -> Assessment {
 
     newer(current, inputs.plans, &mut out);
     out.states
-        .sort_by(|a, b| b.severity().cmp(&a.severity()).then(a.cmp(b)));
+        .sort_by_key(|s| (s.health().is_none(), s.health(), *s));
     out
 }
 
@@ -374,7 +383,7 @@ mod tests {
     fn inputs(current: &str) -> Inputs<'_> {
         Inputs {
             current,
-            today: "2026-10-14",
+            today: date(2026, 10, 14),
             kubelets: &[],
             plans: &[],
         }
@@ -397,12 +406,15 @@ mod tests {
     fn the_table_is_newest_first_and_dates_are_ordered() {
         for pair in RELEASES.windows(2) {
             let [newer, older] = pair else { unreachable!() };
-            assert_eq!(minor_order(newer.minor, older.minor), Ordering::Greater);
+            assert_eq!(minor_order(&newer.minor, &older.minor), Ordering::Greater);
         }
         for row in RELEASES {
-            assert!(row.released < row.maintenance_from && row.maintenance_from < row.end_of_life);
+            assert!(
+                row.released_on < row.maintenance_starts_on
+                    && row.maintenance_starts_on < row.end_of_life_on
+            );
         }
-        assert_eq!(release("1.34").unwrap().end_of_life, "2026-10-27");
+        assert_eq!(release("1.34").unwrap().end_of_life_on, date(2026, 10, 27));
     }
 
     #[test]
@@ -412,7 +424,7 @@ mod tests {
         assert_eq!(a.states, [UpgradeState::Maintenance]);
         assert!(a.patch.is_none() && a.next_minor.is_none());
         let after = assess(&Inputs {
-            today: "2026-10-28",
+            today: date(2026, 10, 28),
             ..i
         });
         assert_eq!(after.states, [UpgradeState::EndOfLife]);

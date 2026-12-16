@@ -5,7 +5,8 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
     use axum::Router;
     use axum::body::Body;
@@ -13,16 +14,17 @@ mod tests {
     use http_body_util::BodyExt as _;
     use serde_json::{Value, json};
     use tower::ServiceExt as _;
-    use zeabur_core::problem::KubernetesStatus;
+    use zeabur_core::problem::Status;
     use zeabur_kube::k8s_openapi::api::apps::v1::Deployment;
     use zeabur_kube::k8s_openapi::api::core::v1::{ConfigMap, Namespace, Node, Pod, Secret};
     use zeabur_kube::k8s_openapi::api::events::v1::Event;
-    use zeabur_kube::k8s_openapi::jiff::Timestamp;
+    use zeabur_kube::k8s_openapi::jiff::{SignedDuration, Timestamp};
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{Identity, NamespaceObjects, SecretSummary, ServedResource};
+    use zeabur_telemetry::Feature;
 
     use crate::common::app;
-    use crate::support::TestApi;
+    use crate::support::{TestApi, recorder, taken};
 
     const SECRET_VALUE: &str = "correct-horse-battery-staple";
 
@@ -125,6 +127,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: vec!["developers".to_owned()],
+                ..Identity::default()
             },
             namespaces,
             objects: BTreeMap::from([("shop".to_owned(), objects())]),
@@ -176,6 +179,20 @@ mod tests {
         serde_json::from_str(body).unwrap()
     }
 
+    /// Asserts `draft` is a `Draft` whose changes plan without a problem.
+    async fn plans_cleanly(cluster: &MemoryCluster, draft: &Value) {
+        assert!(draft["notes"].is_array(), "{draft}");
+        let request = json!({"changes": draft["changes"]});
+        let (status, plan) = crate::common::send(
+            &app(cluster),
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+    }
+
     fn names(list: &Value) -> Vec<String> {
         list["items"]
             .as_array()
@@ -189,6 +206,65 @@ mod tests {
                     .to_owned()
             })
             .collect()
+    }
+
+    /// Someone signed in with a kubeconfig is no Zeabur Identity member; a member in the admins
+    /// group is an admin.
+    #[tokio::test]
+    async fn whoami_says_whether_you_are_a_zeabur_identity_member_or_admin() {
+        let you = get(&cluster(), "/api/v1/whoami").await;
+        assert_eq!(
+            (&you["member"], &you["admin"]),
+            (&json!(false), &json!(false))
+        );
+        let admin = cluster();
+        admin.update(|s| {
+            s.identity = Identity {
+                username: "zeabur:ada".to_owned(),
+                groups: vec!["zeabur:admins".to_owned()],
+                ..Identity::default()
+            };
+        });
+        let you = get(&admin, "/api/v1/whoami").await;
+        assert_eq!(
+            (&you["member"], &you["admin"]),
+            (&json!(true), &json!(true))
+        );
+    }
+
+    /// whoami shows the display name from the review's `extra`, else the user name without the
+    /// Zeabur Identity prefix, else the user name as it is.
+    #[tokio::test]
+    async fn whoami_shows_the_display_name_then_the_user_name() {
+        let you = cluster();
+        let shown = async |username: &str, name: Option<&str>| {
+            you.update(|s| {
+                s.identity = Identity {
+                    username: username.to_owned(),
+                    extra: name.map_or_default(|name| {
+                        [("identity.zeabur.com/name".to_owned(), vec![name.to_owned()])].into()
+                    }),
+                    ..Identity::default()
+                };
+            });
+            get(&you, "/api/v1/whoami").await["displayName"].clone()
+        };
+        assert_eq!(
+            shown("zeabur:ada@example.com", Some("Ada Lovelace")).await,
+            json!("Ada Lovelace")
+        );
+        assert_eq!(
+            shown("zeabur:ada@example.com", None).await,
+            json!("ada@example.com")
+        );
+        assert_eq!(
+            shown("https://issuer.example#ada", None).await,
+            json!("https://issuer.example#ada")
+        );
+        assert_eq!(
+            shown("system:serviceaccount:zeabur:zeabur", None).await,
+            json!("system:serviceaccount:zeabur:zeabur")
+        );
     }
 
     /// On this machine nobody signs in, so there is no signing out.
@@ -212,12 +288,41 @@ mod tests {
         // The one service has a crash-looping pod.
         assert_eq!(
             items[0]["health"],
-            json!({"services": 1, "healthy": 0, "progressing": 0, "warning": 0, "failing": 1})
+            json!({"services": 1, "healthy": 0, "progressing": 0, "warning": 0, "failing": 1, "worst": "fail"})
         );
         assert_eq!(items[1]["name"], "default");
         assert!(items[1].get("health").is_none(), "not adopted: no counts");
         assert_eq!(names(&list), ["shop", "default"]);
         assert!(list.get("totalSize").is_none() && list.get("nextPageToken").is_none());
+    }
+
+    #[tokio::test]
+    async fn projects_list_marks_a_refused_project_unreadable_and_a_failed_one_unread() {
+        let cluster = cluster();
+        let list = get(&cluster, "/api/v1/projects").await;
+        assert_eq!(list["items"][0]["read"], "read");
+        assert!(
+            list["items"][1].get("read").is_none(),
+            "not adopted: not read"
+        );
+
+        cluster.update(|s| {
+            s.forbidden_namespaces.insert("shop".to_owned());
+        });
+        let list = get(&cluster, "/api/v1/projects").await;
+        let shop = &list["items"][0];
+        assert_eq!(shop["name"], "shop");
+        assert_eq!(shop["read"], "refused");
+        assert!(shop.get("health").is_none() && shop.get("services").is_none());
+
+        cluster.update(|s| {
+            s.forbidden_namespaces.clear();
+            s.failing_namespaces.insert("shop".to_owned());
+        });
+        let list = get(&cluster, "/api/v1/projects").await;
+        let shop = &list["items"][0];
+        assert_eq!(shop["read"], "failed");
+        assert!(shop.get("health").is_none());
     }
 
     #[tokio::test]
@@ -253,11 +358,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_jobs_get_the_status_of_their_own_controller_uid() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.served.push(ServedResource::readable(
+                "k8up.io", "v1", "backups", "Backup", true,
+            ));
+            s.dynamic.push(
+                serde_json::from_value(json!({
+                    "apiVersion": "k8up.io/v1", "kind": "Backup",
+                    "metadata": {"name": "nightly", "namespace": "shop", "uid": "backup-2"},
+                    "status": {"conditions": [{"type": "Completed", "status": "True",
+                        "reason": "Failed", "message": "repository is locked"}]}
+                }))
+                .unwrap(),
+            );
+            let jobs = &mut s.objects.get_mut("shop").unwrap().jobs;
+            for (name, owner_uid) in [("old-run", "backup-1"), ("new-run", "backup-2")] {
+                jobs.push(
+                    serde_json::from_value(json!({
+                        "metadata": {"name": name, "namespace": "shop", "uid": name,
+                            "ownerReferences": [{"apiVersion": "k8up.io/v1", "kind": "Backup",
+                                "name": "nightly", "uid": owner_uid, "controller": true}]},
+                        "status": {"conditions": [{"type": "Failed", "status": "True"}]}
+                    }))
+                    .unwrap(),
+                );
+            }
+        });
+
+        let document: zeabur_api::views::ProjectDocument =
+            serde_json::from_value(get(&cluster, "/api/v1/projects/shop").await).unwrap();
+        let owner_message = |job| {
+            let service = document
+                .project
+                .services
+                .iter()
+                .find(|service| service.workload.name == job)
+                .unwrap();
+            let diagnosis = service
+                .diagnoses
+                .iter()
+                .find(|diagnosis| diagnosis.why.key == "diagnosis.unexplained.why.jobFailed")
+                .unwrap();
+            diagnosis.why.params.get("ownerMessage").map(String::as_str)
+        };
+        assert_eq!(owner_message("new-run"), Some("repository is locked"));
+        assert_eq!(owner_message("old-run"), None);
+        // A backup run belongs with what it backs up, not in the list of services.
+        let backup = document
+            .project
+            .owners
+            .iter()
+            .find(|owner| owner.kind == "Backup")
+            .unwrap();
+        assert_eq!(
+            backup.capability,
+            Some(zeabur_model::placement::Capability::Backups)
+        );
+    }
+
+    #[tokio::test]
     async fn the_project_document_is_the_project_itself() {
         let project = get(&cluster(), "/api/v1/projects/shop").await;
         assert_eq!(project["id"], "projects/shop");
         assert_eq!(project["namespace"], "shop");
-        assert_eq!(project["unreadable"], json!([]));
+        assert_eq!(project["errors"], json!([]));
         assert!(project.get("project").is_none(), "no wrapper");
         let service = &project["services"][0];
         assert_eq!(service["name"], "web");
@@ -323,9 +489,9 @@ mod tests {
             )
             .await;
             assert_eq!(service["id"], "projects/shop/services/deployment/web");
-            assert_eq!(service["unreadable"], json!([]));
+            assert_eq!(service["errors"], json!([]));
             let mut expected = document["services"][0].clone();
-            expected["unreadable"] = json!([]);
+            expected["errors"] = json!([]);
             expected["endpoints"] = document["endpoints"].clone();
             expected["routes"] = document["routes"].clone();
             assert_eq!(service, expected);
@@ -392,7 +558,7 @@ mod tests {
         assert!(all.get("nextPageToken").is_none());
         let first = &all["items"][0];
         assert_eq!(first["id"], "projects/shop/events/e5");
-        assert_eq!(first["lastSeen"], "2026-10-14T08:05:00Z");
+        assert_eq!(first["lastSeenAt"], "2026-10-14T08:05:00Z");
         assert_eq!(first["regarding"]["kind"], "Deployment");
 
         let newest = get(&cluster, "/api/v1/projects/shop/events?limit=3").await;
@@ -425,7 +591,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_answer_is_cached_or_tagged() {
+    async fn no_answer_is_cached_tagged_or_sniffed() {
         let cluster = cluster();
         // A log stream keeps the `no-cache` Server-Sent Events carry; everything else is
         // `no-store`.
@@ -451,6 +617,11 @@ mod tests {
                 "{method} {uri}"
             );
             assert!(headers.get("etag").is_none(), "{method} {uri}");
+            assert_eq!(
+                headers.get("x-content-type-options").unwrap(),
+                "nosniff",
+                "{method} {uri}"
+            );
         }
         let (status, ..) = send(
             app(&cluster),
@@ -460,6 +631,29 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "no conditional answers");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_path_or_method_is_refused_as_a_problem() {
+        let cluster = cluster();
+        for (method, uri, status) in [
+            ("GET", "/api", StatusCode::NOT_FOUND),
+            ("GET", "/api/v1/nothing", StatusCode::NOT_FOUND),
+            ("DELETE", "/api/v1/session", StatusCode::METHOD_NOT_ALLOWED),
+        ] {
+            let (got, headers, body) = send(app(&cluster), method, uri, &[]).await;
+            if got == StatusCode::METHOD_NOT_ALLOWED {
+                assert_eq!(headers.get("allow").unwrap(), "GET,HEAD", "{method} {uri}");
+                assert_eq!(json(&body)["type"], "about:blank");
+            }
+            assert_eq!(got, status, "{method} {uri}: {body}");
+            assert_eq!(
+                headers.get("content-type").unwrap(),
+                "application/problem+json",
+                "{method} {uri}"
+            );
+            assert_ne!(json(&body)["detail"].as_str().unwrap(), "");
+        }
     }
 
     #[tokio::test]
@@ -515,6 +709,127 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_server_writes_the_roles_asked_of_an_administrator() {
+        let cluster = cluster();
+        let role = get(
+            &cluster,
+            "/api/v1/cluster/roles/components?warning=Reads%20Secrets",
+        )
+        .await;
+        assert_eq!(role["readsSecrets"], true);
+        let yaml = role["yaml"].as_str().unwrap();
+        assert!(yaml.starts_with("# Reads Secrets\n#\n"), "{yaml}");
+        assert!(yaml.contains("name: zeabur-cluster-components\n"), "{yaml}");
+        let overview = get(
+            &cluster,
+            "/api/v1/cluster/roles/overview?warning=Reads%20Secrets",
+        )
+        .await;
+        assert!(!overview["yaml"].as_str().unwrap().starts_with('#'));
+        let terminal = get(&cluster, "/api/v1/projects/shop/terminal-access").await;
+        assert!(terminal["yaml"].as_str().unwrap().contains("kind: Role\n"));
+    }
+
+    #[tokio::test]
+    async fn the_isolation_drafts_create_and_delete_the_projects_policies_and_plan() {
+        let cluster = cluster();
+        let isolate = get(&cluster, "/api/v1/projects/shop/network-policy/isolate").await;
+        plans_cleanly(&cluster, &isolate).await;
+        assert_eq!(isolate["changes"][0]["op"], "create");
+        assert_eq!(
+            isolate["changes"][0]["object"]["metadata"]["name"],
+            "zeabur-project"
+        );
+        assert_eq!(
+            isolate["changes"][0]["object"]["metadata"]["namespace"],
+            "shop"
+        );
+        let allow = get(
+            &cluster,
+            "/api/v1/projects/shop/network-policy/allow?from=blog",
+        )
+        .await;
+        assert_eq!(
+            allow["changes"][0]["object"]["metadata"]["name"],
+            "zeabur-allow-from-blog"
+        );
+        plans_cleanly(&cluster, &allow).await;
+        let disallow = get(
+            &cluster,
+            "/api/v1/projects/shop/network-policy/disallow?policy=zeabur-allow-from-blog",
+        )
+        .await;
+        assert_eq!(disallow["changes"][0]["op"], "delete");
+        assert_eq!(disallow["changes"][0]["name"], "zeabur-allow-from-blog");
+        assert_eq!(
+            disallow["changes"][0]["resource"]["resource"],
+            "networkpolicies"
+        );
+        cluster.update(|s| {
+            s.served.push(ServedResource::readable(
+                "networking.k8s.io",
+                "v1",
+                "networkpolicies",
+                "NetworkPolicy",
+                true,
+            ));
+            s.dynamic.push(
+                serde_json::from_value(json!({
+                    "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+                    "metadata": {"name": "zeabur-allow-from-blog", "namespace": "shop",
+                        "resourceVersion": "3"},
+                    "spec": {"podSelector": {}}
+                }))
+                .unwrap(),
+            );
+        });
+        plans_cleanly(&cluster, &disallow).await;
+        for url in [
+            "/api/v1/projects/shop/network-policy/allow",
+            "/api/v1/projects/shop/network-policy/allow?from=shop",
+            "/api/v1/projects/shop/network-policy/allow?from=Not%20A%20Name",
+            "/api/v1/projects/shop/network-policy/disallow?policy=",
+        ] {
+            let (status, ..) = call(app(&cluster), "GET", url).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_private_address_is_a_draft_that_creates_a_cluster_ip_service() {
+        let cluster = cluster();
+        let draft = get(
+            &cluster,
+            "/api/v1/projects/shop/services/Deployment/web/private-address?port=8080",
+        )
+        .await;
+        assert_eq!(
+            draft["notes"][0],
+            json!({"type": "privateAddress", "address": "web.shop.svc:8080"})
+        );
+        let created = &draft["changes"][0];
+        assert_eq!(created["op"], "create");
+        assert_eq!(created["object"]["kind"], "Service");
+        assert_eq!(created["object"]["spec"]["type"], "ClusterIP");
+        assert_eq!(created["object"]["spec"]["selector"]["app"], "web");
+        plans_cleanly(&cluster, &draft).await;
+        for url in [
+            "/api/v1/projects/shop/services/deployment/web/private-address?port=0",
+            "/api/v1/projects/shop/services/deployment/web/private-address",
+        ] {
+            let (status, ..) = call(app(&cluster), "GET", url).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{url}");
+        }
+        let (status, ..) = call(
+            app(&cluster),
+            "GET",
+            "/api/v1/projects/shop/services/deployment/nope/private-address?port=80",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn backups_join_providers_and_name_what_could_not_be_read() {
         let cluster = cluster();
         cluster.update(|s| {
@@ -527,8 +842,9 @@ mod tests {
                 s.served
                     .push(ServedResource::readable(group, "v1", resource, kind, true));
             }
-            s.forbidden_resources
+            s.forbidden_in_namespaces
                 .insert("schedules.velero.io".to_owned());
+            crate::velero::run_velero(s, "velero");
             if let Some(objects) = s.objects.get_mut("shop") {
                 objects.persistent_volume_claims.push(
                     serde_json::from_value(json!({
@@ -556,26 +872,188 @@ mod tests {
             .find(|c| c["target"]["name"] == "uploads")
             .unwrap();
         assert_eq!(uploads["scheduledBy"], json!(["k8up:shop/nightly"]));
-        let state = |module: &str| {
-            backups["providers"]
+        assert_eq!(uploads["state"], "unknown");
+        assert_eq!(uploads["errors"][0]["reason"], "Forbidden");
+        assert_eq!(uploads["errors"][0]["details"]["group"], "velero.io");
+        let error = |module: &str| {
+            crate::read_error(
+                backups["providers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p["module"] == module)
+                    .unwrap(),
+            )
+            .to_owned()
+        };
+        assert_eq!(error("k8up"), "");
+        assert_eq!(error("velero"), "Forbidden");
+        assert_eq!(error("cloudnative-pg"), "NotFound");
+        let installs: Vec<&Value> = backups["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| &p["component"]["id"])
+            .collect();
+        assert_eq!(
+            installs,
+            [&json!("k8up"), &json!("velero"), &json!("cloudnative-pg")]
+        );
+        assert_eq!(backups["errors"][0]["details"]["kind"], "schedules");
+        assert_eq!(backups.get("cluster"), None);
+    }
+
+    #[tokio::test]
+    async fn the_cluster_backups_say_whether_they_cover_the_project_and_how_the_last_went() {
+        let cluster = cluster();
+        let velero = |kind: &str, spec: Value, status: Value| -> zeabur_kube::DynamicObject {
+            serde_json::from_value(json!({
+                "apiVersion": "velero.io/v1", "kind": kind,
+                "metadata": {"name": "zeabur", "namespace": "velero",
+                             "labels": {"velero.io/schedule-name": "zeabur"}},
+                "spec": spec, "status": status
+            }))
+            .unwrap()
+        };
+        let coverage = get(&cluster, "/api/v1/projects/shop/backups").await;
+        assert_eq!(coverage["cluster"], json!({"type": "noVelero"}));
+
+        cluster.update(|s| {
+            for (resource, kind) in [("schedules", "Schedule"), ("backups", "Backup")] {
+                s.served.push(ServedResource::readable(
+                    "velero.io",
+                    "v1",
+                    resource,
+                    kind,
+                    true,
+                ));
+            }
+            crate::velero::run_velero(s, "velero");
+        });
+        let coverage = get(&cluster, "/api/v1/projects/shop/backups").await;
+        assert_eq!(coverage["cluster"], json!({"type": "notCovered"}));
+
+        cluster.update(|s| {
+            s.dynamic.push(velero(
+                "Schedule",
+                json!({"schedule": "0 3 * * *",
+                       "template": {"includedNamespaces": ["shop"]}}),
+                json!({}),
+            ));
+        });
+        let coverage = get(&cluster, "/api/v1/projects/shop/backups").await;
+        assert_eq!(coverage["cluster"], json!({"type": "waiting"}));
+
+        cluster.update(|s| {
+            s.dynamic.push(velero(
+                "Backup",
+                json!({"includedNamespaces": ["shop"]}),
+                json!({"phase": "Completed", "startTimestamp": "2026-10-23T03:00:00Z",
+                       "completionTimestamp": "2026-10-23T03:10:00Z"}),
+            ));
+        });
+        let coverage = get(&cluster, "/api/v1/projects/shop/backups").await;
+        assert_eq!(
+            coverage["cluster"],
+            json!({"type": "last", "at": "2026-10-23T03:10:00Z", "outcome": "succeeded"})
+        );
+    }
+
+    /// A claim of a StatefulSet a `MariaDB` controls and a claim a CloudNativePG `Cluster`
+    /// controls are their databases' data: they get no volume row and no volume advice. The
+    /// standalone claim keeps its advice and the `Cluster` without a `ScheduledBackup` keeps its
+    /// warning. Without the StatefulSets, a claim from a claim template counts as a volume.
+    #[tokio::test]
+    async fn a_database_operators_claims_get_no_volume_backup_advice() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            for (resource, kind) in [
+                ("clusters", "Cluster"),
+                ("scheduledbackups", "ScheduledBackup"),
+                ("backups", "Backup"),
+            ] {
+                s.served.push(ServedResource::readable(
+                    "postgresql.cnpg.io",
+                    "v1",
+                    resource,
+                    kind,
+                    true,
+                ));
+            }
+            let objects = s.objects.get_mut("shop").unwrap();
+            objects.stateful_sets.push(
+                serde_json::from_value(json!({
+                    "metadata": {"name": "mariadb", "namespace": "shop", "uid": "sts-mariadb",
+                        "ownerReferences": [{"apiVersion": "k8s.mariadb.com/v1alpha1",
+                            "kind": "MariaDB", "name": "mariadb", "uid": "mariadb-1",
+                            "controller": true}]},
+                    "spec": {"serviceName": "mariadb",
+                        "selector": {"matchLabels": {"app": "mariadb"}},
+                        "template": {"metadata": {"labels": {"app": "mariadb"}},
+                            "spec": {"containers": [{"name": "mariadb", "image": "mariadb:11.4"}]}},
+                        "volumeClaimTemplates": [{"metadata": {"name": "storage"}}]}
+                }))
+                .unwrap(),
+            );
+            for claim in [
+                json!({"name": "storage-mariadb-0", "namespace": "shop", "uid": "pvc-1"}),
+                json!({"name": "pg-1", "namespace": "shop", "uid": "pvc-2",
+                    "ownerReferences": [{"apiVersion": "postgresql.cnpg.io/v1",
+                        "kind": "Cluster", "name": "pg", "uid": "cluster-pg",
+                        "controller": true}]}),
+                json!({"name": "uploads", "namespace": "shop", "uid": "pvc-3"}),
+            ] {
+                objects
+                    .persistent_volume_claims
+                    .push(serde_json::from_value(json!({"metadata": claim})).unwrap());
+            }
+            s.dynamic.push(
+                serde_json::from_value(json!({
+                    "apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
+                    "metadata": {"name": "pg", "namespace": "shop", "uid": "cluster-pg"},
+                    "spec": {"instances": 1}
+                }))
+                .unwrap(),
+            );
+        });
+
+        let backups = get(&cluster, "/api/v1/projects/shop/backups").await;
+        assert_eq!(
+            backups["unscheduled"],
+            json!([{"kind": "volume", "name": "uploads"}, {"kind": "database", "name": "pg", "engine": "postgresql"}])
+        );
+        let gaps = get(&cluster, "/api/v1/projects/shop/gaps").await;
+        let subjects = |rule: &str| -> Vec<&str> {
+            gaps["items"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|p| p["module"] == module)
-                .unwrap()["state"]
-                .clone()
+                .filter(|g| g["rule"] == rule)
+                .map(|g| g["subject"]["name"].as_str().unwrap())
+                .collect()
         };
-        assert_eq!(state("k8up"), "installed");
-        assert_eq!(state("velero"), "refused");
-        assert_eq!(state("cloudnative-pg"), "not-installed");
-        assert_eq!(backups["unreadable"][0]["resource"], "schedules.velero.io");
+        assert_eq!(subjects("volume-without-backup"), ["uploads"]);
+        assert_eq!(subjects("database-without-backup"), ["pg"]);
+
+        cluster.update(|s| {
+            s.forbidden_in_namespaces
+                .insert("statefulsets.apps".to_owned());
+        });
+        let refused = get(&cluster, "/api/v1/projects/shop/backups").await;
+        assert_eq!(
+            refused["unscheduled"],
+            json!([{"kind": "volume", "name": "storage-mariadb-0"},
+                   {"kind": "volume", "name": "uploads"},
+                   {"kind": "database", "name": "pg", "engine": "postgresql"}])
+        );
+        assert_eq!(refused["errors"][0]["details"]["kind"], "statefulsets");
     }
 
     #[tokio::test]
     async fn runtime_alerts_are_falcos_report_results_or_say_why_there_are_none() {
         let cluster = cluster();
         let alerts = get(&cluster, "/api/v1/projects/shop/alerts").await;
-        assert_eq!(alerts["state"], "not-installed");
+        assert_eq!(crate::read_error(&alerts), "NotFound");
 
         cluster.update(|s| {
             for (resource, kind) in [
@@ -606,12 +1084,12 @@ mod tests {
             );
         });
         let alerts = get(&cluster, "/api/v1/projects/shop/alerts").await;
-        assert_eq!(alerts["state"], "installed");
+        assert_eq!(crate::read_error(&alerts), "");
         assert_eq!(alerts["items"][0]["rule"], "Terminal shell in container");
         assert_eq!(alerts["items"][0]["pod"], "web-7c9d8-abcde");
         assert_eq!(alerts["items"][0]["origin"]["kind"], "PolicyReport");
         let cluster_alerts = get(&cluster, "/api/v1/cluster/alerts").await;
-        assert_eq!(cluster_alerts["state"], "installed");
+        assert_eq!(crate::read_error(&cluster_alerts), "");
         assert_eq!(cluster_alerts["items"], json!([]));
 
         cluster.update(|s| {
@@ -621,21 +1099,19 @@ mod tests {
                 .insert("clusterpolicyreports.wgpolicyk8s.io".to_owned());
         });
         let alerts = get(&cluster, "/api/v1/projects/shop/alerts").await;
-        assert_eq!(alerts["state"], "refused");
+        assert_eq!(crate::read_error(&alerts), "Forbidden");
         assert_eq!(alerts["items"], json!([]));
-        assert_eq!(
-            alerts["unreadable"][0]["resource"],
-            "policyreports.wgpolicyk8s.io"
-        );
+        assert_eq!(alerts["errors"][0]["details"]["kind"], "policyreports");
         let cluster_alerts = get(&cluster, "/api/v1/cluster/alerts").await;
-        assert_eq!(cluster_alerts["state"], "refused");
+        assert_eq!(crate::read_error(&cluster_alerts), "Forbidden");
     }
 
     #[tokio::test]
     async fn builds_give_each_run_its_pod_or_say_the_builder_is_missing() {
         let cluster = cluster();
         let missing = get(&cluster, "/api/v1/projects/shop/builds").await;
-        assert_eq!(missing["state"], "not-installed");
+        assert_eq!(crate::read_error(&missing), "NotFound");
+        assert_eq!(missing["component"]["id"], "zeabur-builder");
         cluster.update(|s| {
             for (resource, kind) in [("builds", "Build"), ("buildruns", "BuildRun")] {
                 s.served.push(ServedResource::readable(
@@ -651,7 +1127,7 @@ mod tests {
                     "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
                     "metadata": {"name": "web", "namespace": "shop"},
                     "spec": {"builderRef": "dockerfile",
-                        "source": {"git": {"url": "https://example.com/acme/web", "ref": "main"}}},
+                        "source": {"type": "git", "git": {"url": "https://example.com/acme/web", "ref": "main"}}},
                     "status": {"latestImage": "zot:5000/shop/web:main-1-abc@sha256:00"}
                 }))
                 .unwrap(),
@@ -679,12 +1155,11 @@ mod tests {
             }
         });
         let builds = get(&cluster, "/api/v1/projects/shop/builds").await;
-        assert_eq!(builds["state"], "installed");
+        assert_eq!(crate::read_error(&builds), "");
         assert_eq!(builds["builds"][0]["repository"], "zot:5000/shop/web");
         assert_eq!(builds["runs"][0]["name"], "web-x1");
         assert_eq!(builds["runs"][0]["pod"], "web-x1-abcde");
         assert_eq!(builds["runs"][0]["containers"], json!(["fetch", "build"]));
-        assert_eq!(builds["keel"], json!([]));
     }
 
     /// The test cluster with a custom resource besides the built-in kinds.
@@ -731,7 +1206,7 @@ mod tests {
         let config_maps = kind_of(&list, "ConfigMap").unwrap();
         assert_eq!(config_maps["curated"], true);
         assert_eq!(config_maps["listed"], true);
-        assert_eq!(config_maps["access"], "allowed");
+        assert_eq!(config_maps["access"], json!({"allowed": true}));
         assert_eq!(config_maps["items"][0]["name"], "aaa-unused");
         let ingresses = kind_of(&list, "Ingress").expect("empty usual kinds are named");
         assert_eq!(ingresses["listed"], true);
@@ -757,7 +1232,10 @@ mod tests {
             certificates["items"][0]["id"],
             "projects/shop/objects/cert-manager.io/v1/certificates/shop-tls"
         );
-        assert_eq!(certificates["items"][0]["created"], "2026-10-15T00:00:00Z");
+        assert_eq!(
+            certificates["items"][0]["createdAt"],
+            "2026-10-15T00:00:00Z"
+        );
         assert_eq!(kind_of(&list, "Event").unwrap()["listed"], true);
         assert_eq!(
             kind_of(&list, "ConfigMap").unwrap()["listed"],
@@ -817,14 +1295,127 @@ mod tests {
             s.forbidden_in_namespaces.insert("secrets".to_owned());
         });
         let project = get(&cluster, "/api/v1/projects/shop").await;
-        assert_eq!(project["unreadable"][0]["resource"], "secrets");
-        assert_eq!(project["unreadable"][0]["kubernetes"]["code"], 403);
+        assert_eq!(project["errors"][0]["details"]["kind"], "secrets");
+        assert_eq!(project["errors"][0]["code"], 403);
         assert_ne!(project["services"], json!([]), "the rest is served");
 
         let list = get(&cluster, "/api/v1/projects/shop/objects").await;
-        assert_eq!(list["unreadable"][0]["resource"], "secrets");
-        assert_eq!(kind_of(&list, "Secret").unwrap()["access"], "denied");
+        assert_eq!(list["errors"][0]["details"]["kind"], "secrets");
+        assert_eq!(
+            kind_of(&list, "Secret").unwrap()["access"],
+            json!({"allowed": false, "denied": true})
+        );
         assert_eq!(kind_of(&list, "ConfigMap").unwrap()["listed"], true);
+    }
+
+    fn ports_of<'a>(project: &'a Value, service: &str) -> &'a Value {
+        let endpoints = project["endpoints"].as_array().unwrap();
+        &endpoints.iter().find(|e| e["name"] == service).unwrap()["ports"]
+    }
+
+    #[tokio::test]
+    async fn a_node_port_lists_each_node_address_and_a_refused_node_read_is_named() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.objects.get_mut("shop").unwrap().services.push(
+                serde_json::from_value(json!({
+                    "metadata": {"name": "legacy", "namespace": "shop"},
+                    "spec": {"type": "NodePort", "selector": {"app": "web"},
+                        "ports": [{"port": 80, "nodePort": 30080}]},
+                }))
+                .unwrap(),
+            );
+            s.nodes = vec![
+                serde_json::from_value(json!({"metadata": {"name": "vps-1"},
+                    "status": {"addresses": [{"type": "InternalIP", "address": "10.0.0.5"}]}}))
+                .unwrap(),
+            ];
+        });
+        let project = get(&cluster, "/api/v1/projects/shop").await;
+        assert_eq!(
+            ports_of(&project, "legacy")[0]["addresses"],
+            json!([
+                {"kind": "project", "address": "legacy:80"},
+                {"kind": "cluster", "address": "legacy.shop.svc.cluster.local:80"},
+                {"kind": "node", "address": "10.0.0.5:30080"},
+            ])
+        );
+
+        cluster.update(|s| {
+            s.forbidden_resources.insert("nodes".to_owned());
+        });
+        let refused = get(&cluster, "/api/v1/projects/shop").await;
+        assert_eq!(refused["errors"][0]["details"]["kind"], "nodes");
+        assert_eq!(ports_of(&refused, "legacy")[0]["nodePort"], 30080);
+        assert_eq!(
+            ports_of(&refused, "legacy")[0]["addresses"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_node_port_the_nodes_are_not_read() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.forbidden_resources.insert("nodes".to_owned());
+        });
+        let project = get(&cluster, "/api/v1/projects/shop").await;
+        assert_eq!(project["errors"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_run_that_completed_as_failed_reads_as_failed() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.served.push(ServedResource::readable(
+                "k8up.io", "v1", "prunes", "Prune", true,
+            ));
+            s.dynamic.push(
+                serde_json::from_value(json!({
+                    "apiVersion": "k8up.io/v1", "kind": "Prune",
+                    "metadata": {"name": "weekly", "namespace": "shop"},
+                    "status": {"conditions": [{"type": "Completed", "status": "True",
+                        "reason": "Failed", "message": "unable to open repository"}]}
+                }))
+                .unwrap(),
+            );
+        });
+        let object = get(
+            &cluster,
+            "/api/v1/projects/shop/objects/k8up.io/v1/prunes/weekly",
+        )
+        .await;
+        assert_eq!(
+            object["readiness"],
+            json!({"status": "failed", "reason": "conditionFailed"})
+        );
+        assert_eq!(object["failedCondition"], "Completed");
+    }
+
+    #[tokio::test]
+    async fn an_object_opens_by_its_kind_as_by_its_plural() {
+        let cluster = cluster_with_a_certificate();
+        let by_plural = get(
+            &cluster,
+            "/api/v1/projects/shop/objects/cert-manager.io/v1/certificates/shop-tls",
+        )
+        .await;
+        let by_kind = get(
+            &cluster,
+            "/api/v1/projects/shop/objects/cert-manager.io/v1/Certificate/shop-tls",
+        )
+        .await;
+        assert_eq!(by_kind, by_plural);
+        let (status, _, body) = call(
+            app(&cluster),
+            "GET",
+            "/api/v1/projects/shop/objects/cert-manager.io/v1/Widget/shop-tls",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     }
 
     #[tokio::test]
@@ -853,15 +1444,6 @@ mod tests {
             "the status comes beside the YAML"
         );
 
-        let secret = get(&cluster, "/api/v1/projects/shop/objects/core/v1/secrets/db").await;
-        assert!(secret.get("status").is_none(), "{secret}");
-        assert!(
-            secret["yaml"]
-                .as_str()
-                .unwrap()
-                .contains("password: (hidden)"),
-            "{secret}"
-        );
         for missing in [
             "/api/v1/projects/shop/objects/core/v1/secrets/nope",
             "/api/v1/projects/shop/objects/example.com/v1/widgets/a",
@@ -876,10 +1458,109 @@ mod tests {
         });
         let (status, ..) = call(app(&cluster), "GET", "/api/v1/projects/shop/objects").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Every usual kind refused, but the rules review lists a custom kind: the refusals are
+        // answered kind by kind, not as a project out of reach.
+        cluster.update(|s| {
+            s.access_rules.insert(
+                "shop".to_owned(),
+                Some(zeabur_kube::AccessRules {
+                    rules: vec![zeabur_kube::AccessRule {
+                        verbs: vec!["list".to_owned()],
+                        groups: vec!["example.com".to_owned()],
+                    }],
+                    incomplete: false,
+                }),
+            );
+        });
+        let (status, _, body) = call(app(&cluster), "GET", "/api/v1/projects/shop/objects").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_ne!(json(&body)["errors"], serde_json::json!([]));
     }
 
     #[tokio::test]
-    async fn secret_values_appear_only_when_revealed_and_are_never_cached() {
+    async fn an_object_says_whether_you_may_change_and_delete_it() {
+        let cluster = cluster_with_a_certificate();
+        let uri = "/api/v1/projects/shop/objects/cert-manager.io/v1/certificates/shop-tls";
+        let object = get(&cluster, uri).await;
+        assert_eq!(
+            (&object["canEdit"], &object["canDelete"]),
+            (&json!({"allowed": true}), &json!({"allowed": true}))
+        );
+
+        cluster.update(|s| {
+            s.refused_rights.insert("delete certificates".to_owned());
+        });
+        let object = get(&cluster, uri).await;
+        assert_eq!(
+            (&object["canEdit"], &object["canDelete"]),
+            (
+                &json!({"allowed": true}),
+                &json!({"allowed": false, "denied": true})
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_secret_yaml_has_its_values_in_base64_for_a_person_who_may_read_them() {
+        use base64::Engine as _;
+        let cluster = cluster();
+        let binary = vec![0xFF, 0x00, 0x80, b'\n'];
+        cluster.update(|s| {
+            s.secret_values
+                .get_mut("shop/db")
+                .unwrap()
+                .insert("blob".to_owned(), binary.clone());
+        });
+        let secret = get(&cluster, "/api/v1/projects/shop/objects/core/v1/secrets/db").await;
+        assert!(secret.get("status").is_none(), "a Secret has no status");
+        let yaml = secret["yaml"].as_str().unwrap();
+        let value = |key: &str| {
+            let line = yaml
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("  {key}: ")))
+                .unwrap_or_else(|| panic!("no {key} under data"));
+            base64::engine::general_purpose::STANDARD
+                .decode(line.trim_matches('"'))
+                .unwrap()
+        };
+        assert!(yaml.contains("\ndata:\n"), "the YAML has data");
+        assert_eq!(value("password"), SECRET_VALUE.as_bytes());
+        assert_eq!(value("blob"), binary);
+        let data = |key: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(secret["secretData"][key].as_str().unwrap())
+                .unwrap()
+        };
+        assert_eq!(data("password"), SECRET_VALUE.as_bytes());
+        assert_eq!(data("blob"), binary);
+        assert!(
+            !yaml.contains("stringData"),
+            "the cluster never returns stringData"
+        );
+
+        cluster.update(|s| {
+            s.forbidden_in_namespaces.insert("secrets".to_owned());
+        });
+        let (status, cache, body) = call(
+            app(&cluster),
+            "GET",
+            "/api/v1/projects/shop/objects/core/v1/secrets/db",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(cache.as_deref(), Some("no-store"));
+        let problem = json(&body);
+        assert_eq!(problem["kind"], "forbidden");
+        assert_eq!(
+            problem["denied"],
+            json!({"verb": "get", "group": "", "resource": "secrets", "namespace": "shop", "name": "db"})
+        );
+        assert!(!body.contains("yaml"), "a refusal is not an empty object");
+    }
+
+    #[tokio::test]
+    async fn secret_values_stay_out_of_lists_and_pages_and_are_never_cached() {
         let cluster = cluster();
         for uri in [
             "/api/v1/projects",
@@ -887,7 +1568,6 @@ mod tests {
             "/api/v1/projects/shop/services/deployment/web",
             "/api/v1/projects/shop/configmaps",
             "/api/v1/projects/shop/objects",
-            "/api/v1/projects/shop/objects/core/v1/secrets/db",
         ] {
             let (_, _, body) = call(app(&cluster), "GET", uri).await;
             assert!(!body.contains(SECRET_VALUE), "{uri} leaked the value");
@@ -901,6 +1581,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+        assert!(body.contains("does not accept GET"), "{body}");
 
         let (status, cache, body) = call(
             app(&cluster),
@@ -984,6 +1665,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_log_stream_is_reported_when_it_opens_and_a_refused_one_or_a_snapshot_is_not() {
+        let cluster = cluster();
+        let (used, seen) = recorder();
+        let app = || TestApi::new(&cluster).with_used(Arc::clone(&used)).router();
+        for path in ["logs", "logs/follow?previous=true"] {
+            let uri = format!("/api/v1/projects/shop/pods/web-1/{path}");
+            call(app(), "GET", &uri).await;
+            assert_eq!(taken(&seen), [], "{path}");
+        }
+        let uri = "/api/v1/projects/shop/pods/web-1/logs/follow";
+        let (status, ..) = call(app(), "GET", uri).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(taken(&seen), [Feature::LogsViewed]);
+    }
+
+    #[tokio::test]
     async fn a_log_the_kubelet_cannot_give_is_a_problem_not_a_line() {
         let cluster = cluster();
         // The pod has not restarted: kube-apiserver passes the kubelet's 400 on.
@@ -1015,7 +1712,7 @@ mod tests {
             about,
             json!({"name": "k3d-zeabur", "nameSource": "kubeconfig",
                    "kubernetesVersion": "v1.36.5+k3s1", "distribution": "k3s", "domains": {}, "builds": {},
-                   "can": {"changeNodes": "allowed", "changeBackups": "allowed"}})
+                   "can": {"changeNodes": {"allowed": true}, "deleteNodes": {"allowed": true}, "changeBackups": {"allowed": true}}})
         );
 
         let capabilities = get(&cluster, "/api/v1/cluster/capabilities").await;
@@ -1024,38 +1721,18 @@ mod tests {
         sorted.sort();
         assert_eq!(names(&capabilities), sorted);
         assert!(capabilities["catalogueCommit"].is_string());
-        assert_eq!(capabilities["installer"], false);
-
-        cluster.update(|s| {
-            s.objects
-                .entry("kube-system".to_owned())
-                .or_insert_with(|| NamespaceObjects {
-                    namespace: "kube-system".to_owned(),
-                    ..NamespaceObjects::default()
-                })
-                .config_maps
-                .push(
-                    serde_json::from_value(json!({"metadata": {
-                        "name": "zeabur-installer", "namespace": "kube-system"}}))
-                    .unwrap(),
-                );
-        });
-        let capabilities = get(&cluster, "/api/v1/cluster/capabilities").await;
-        assert_eq!(capabilities["installer"], true);
-
-        cluster.update(|s| {
-            s.forbidden_in_namespaces.insert("configmaps".to_owned());
-        });
-        let capabilities = get(&cluster, "/api/v1/cluster/capabilities").await;
-        assert_eq!(capabilities["installer"], Value::Null);
-        cluster.update(|s| {
-            s.forbidden_in_namespaces.remove("configmaps");
-        });
+        let items = capabilities["items"].as_array().unwrap();
+        let counted = |keep: fn(&Value) -> bool| items.iter().filter(|c| keep(c)).count();
+        assert_eq!(
+            capabilities["installed"],
+            counted(|c| c["existing"] == true)
+        );
+        assert!(capabilities.get("recommended").is_none(), "{capabilities}");
 
         cluster.update(|s| {
             s.facts.unreadable.push(zeabur_kube::Unreadable {
                 resource: "customresourcedefinitions.apiextensions.k8s.io".to_owned(),
-                status: KubernetesStatus::new(403, "Forbidden", "forbidden"),
+                status: Status::new(403, "Forbidden", "forbidden"),
             });
         });
         let (status, _, body) = call(app(&cluster), "GET", "/api/v1/cluster/capabilities").await;
@@ -1104,21 +1781,31 @@ mod tests {
         let node = &list["items"][0];
         assert_eq!(node["id"], "cluster/nodes/vps-1");
         assert_eq!(node["roles"], json!(["control-plane"]));
-        assert_eq!(node["ready"], "True");
-        assert_eq!(node["problems"][0]["type"], "MemoryPressure");
+        assert_eq!(
+            node["readiness"],
+            json!({"status": "current", "reason": "ready"})
+        );
+        assert!(
+            node["conditions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == "MemoryPressure" && c["status"] == "True"),
+            "{node}"
+        );
         assert_eq!(
             node["allocatable"],
-            json!({"cpuMillicores": 1900, "memoryBytes": 1800 << 20, "pods": 110})
+            json!({"cpu": "1900m", "memory": "1800Mi", "pods": "110"})
         );
         assert_eq!(
             node["requests"],
-            json!({"cpuMillicores": 250, "memoryBytes": 512 << 20, "pods": 1})
+            json!({"cpu": "250m", "memory": "512Mi", "pods": "1"})
         );
-        assert_eq!(node["limits"]["memoryBytes"], 1 << 30);
+        assert_eq!(node["limits"]["memory"], "1Gi");
         assert!(node.get("usage").is_none());
         assert_eq!(list["metrics"], "not-installed");
         assert_eq!(list["podScan"], "complete");
-        assert_eq!(list["totals"]["requests"]["cpuMillicores"], 250);
+        assert_eq!(list["totals"]["requests"]["cpu"], "250m");
 
         cluster.update(|s| {
             s.served.push(ServedResource::readable(
@@ -1139,12 +1826,12 @@ mod tests {
             s.forbidden_resources.insert("pods".to_owned());
         });
         let list = get(&cluster, "/api/v1/cluster/nodes").await;
-        assert_eq!(list["items"][0]["usage"]["cpuMillicores"], 480);
-        assert_eq!(list["items"][0]["usage"]["memoryBytes"], 1 << 30);
+        assert_eq!(list["items"][0]["usage"]["cpu"], "480m");
+        assert_eq!(list["items"][0]["usage"]["memory"], "1Gi");
         assert_eq!(list["metrics"], "available");
         assert_eq!(list["podScan"], "unreadable");
         assert!(list["items"][0].get("requests").is_none());
-        assert_eq!(list["unreadable"][0]["resource"], "pods");
+        assert_eq!(list["errors"][0]["details"]["kind"], "pods");
 
         cluster.update(|s| {
             s.forbidden_resources
@@ -1160,6 +1847,70 @@ mod tests {
         let (status, _, body) = call(app(&cluster), "GET", "/api/v1/cluster/nodes").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body.contains("`list` on `nodes`"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_nodes_memory_splits_into_system_components_services_and_free() {
+        let cluster = with_nodes();
+        let mut pod = String::new();
+        cluster.update(|s| {
+            for (resource, kind, namespaced) in [
+                ("nodes", "NodeMetrics", false),
+                ("pods", "PodMetrics", true),
+            ] {
+                s.served.push(ServedResource::readable(
+                    "metrics.k8s.io",
+                    "v1beta1",
+                    resource,
+                    kind,
+                    namespaced,
+                ));
+            }
+            s.dynamic.push(
+                serde_json::from_value(json!({
+                    "apiVersion": "metrics.k8s.io/v1beta1", "kind": "NodeMetrics",
+                    "metadata": {"name": "vps-1"},
+                    "usage": {"cpu": "480m", "memory": "1Gi"}
+                }))
+                .unwrap(),
+            );
+            pod = s.objects["shop"].pods[0].metadata.name.clone().unwrap();
+        });
+        let list = get(&cluster, "/api/v1/cluster/nodes").await;
+        assert!(
+            list["items"][0].get("memory").is_some(),
+            "a node without pod samples still splits: {list}"
+        );
+        cluster.update(|s| {
+            s.dynamic.push(
+                serde_json::from_value(json!({
+                    "apiVersion": "metrics.k8s.io/v1beta1", "kind": "PodMetrics",
+                    "metadata": {"name": pod, "namespace": "shop"},
+                    "timestamp": "2026-10-16T08:00:00Z", "window": "15s",
+                    "containers": [{"name": "web", "usage": {"cpu": "2m", "memory": "256Mi"}}]
+                }))
+                .unwrap(),
+            );
+        });
+        let list = get(&cluster, "/api/v1/cluster/nodes").await;
+        assert_eq!(
+            list["items"][0]["memory"],
+            json!({
+                "systemBytes": 768 << 20,
+                "componentsBytes": 0,
+                "servicesBytes": 256 << 20,
+                "freeBytes": 1 << 30,
+            })
+        );
+
+        cluster.update(|s| {
+            s.forbidden_resources
+                .insert("pods.metrics.k8s.io".to_owned());
+        });
+        let list = get(&cluster, "/api/v1/cluster/nodes").await;
+        assert!(list["items"][0].get("memory").is_none(), "{list}");
+        assert_eq!(list["items"][0]["usage"]["memory"], "1Gi");
+        assert_eq!(list["errors"][0]["details"]["kind"], "pods");
     }
 
     #[tokio::test]
@@ -1204,7 +1955,7 @@ mod tests {
         };
         let before = on(|| "2026-10-15T00:00:00Z".parse().unwrap()).await;
         assert_eq!(before["minor"], "1.34");
-        assert_eq!(before["release"]["endOfLife"], "2026-10-27");
+        assert_eq!(before["release"]["endOfLifeOn"], "2026-10-27");
         assert!(before.get("patch").is_none() && before.get("nextMinor").is_none());
         assert!(before.get("updateCheck").is_none() && before.get("latestFrom").is_none());
         assert_eq!(before["states"], json!(["maintenance"]));
@@ -1225,7 +1976,8 @@ mod tests {
                 serde_json::from_value(json!({
                     "apiVersion": "upgrade.cattle.io/v1", "kind": "Plan",
                     "metadata": {"name": "server", "namespace": "system-upgrade"},
-                    "spec": {"channel": "https://update.k3s.io/v1-release/channels/stable"},
+                    "spec": {"channel": "https://update.k3s.io/v1-release/channels/stable",
+                             "upgrade": {"image": "rancher/k3s-upgrade"}},
                     "status": {"latestVersion": "v1.34.12-k3s1"}
                 }))
                 .unwrap(),
@@ -1249,7 +2001,7 @@ mod tests {
             s.forbidden_resources.insert("nodes".to_owned());
         });
         let upgrades = get(&cluster, "/api/v1/cluster/upgrades").await;
-        assert_eq!(upgrades["unreadable"][0]["resource"], "nodes");
+        assert_eq!(upgrades["errors"][0]["details"]["kind"], "nodes");
         assert_eq!(upgrades["kubernetesVersion"], "v1.34.10+k3s1");
     }
 
@@ -1264,17 +2016,14 @@ mod tests {
         // missing.
         let upgrades = get(&cluster, "/api/v1/cluster/upgrades").await;
         assert!(
-            upgrades.get("unreadable").is_none_or(|u| u == &json!([])),
+            upgrades.get("errors").is_none_or(|u| u == &json!([])),
             "{upgrades}"
         );
 
         // Installed but refused: say which permission is missing.
         cluster.update(|s| s.served.push(plans_served()));
         let upgrades = get(&cluster, "/api/v1/cluster/upgrades").await;
-        assert_eq!(
-            upgrades["unreadable"][0]["resource"],
-            "plans.upgrade.cattle.io"
-        );
+        assert_eq!(upgrades["errors"][0]["details"]["kind"], "plans");
         assert!(upgrades.get("patch").is_none());
     }
 
@@ -1364,6 +2113,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn warnings_from_before_a_pod_became_ready_are_left_out() {
+        let cluster = cluster();
+        let now = Timestamp::now();
+        let ago = |secs: i64| (now - SignedDuration::from_secs(secs)).to_string();
+        let pod = |name: &str, ready: &str, since: &str| {
+            serde_json::from_value(json!({
+                "metadata": {"name": name, "namespace": "shop"},
+                "spec": {"containers": [{"name": "app"}]},
+                "status": {"phase": "Running", "conditions": [
+                    {"type": "Ready", "status": ready, "lastTransitionTime": since}]}
+            }))
+            .unwrap()
+        };
+        let unhealthy = |pod: &str, seen: &str| -> Event {
+            serde_json::from_value(json!({
+                "metadata": {"name": format!("{pod}.unhealthy"), "namespace": "shop"},
+                "eventTime": seen,
+                "regarding": {"kind": "Pod", "name": pod, "namespace": "shop", "apiVersion": "v1"},
+                "type": "Warning", "reason": "Unhealthy",
+                "note": "Readiness probe failed: connect: connection refused",
+                "reportingController": "kubelet", "reportingInstance": "vps-1", "action": "x"
+            }))
+            .unwrap()
+        };
+        cluster.update(|s| {
+            if let Some(shop) = s.objects.get_mut("shop") {
+                shop.pods = vec![
+                    pod("started", "True", &ago(60)),
+                    pod("failing", "False", &ago(30)),
+                ];
+            }
+            s.events.insert(
+                "shop".to_owned(),
+                vec![
+                    unhealthy("started", &ago(90)),
+                    unhealthy("failing", &ago(20)),
+                ],
+            );
+        });
+        let warnings = get(
+            &cluster,
+            "/api/v1/cluster/events?type=warning&sinceSeconds=3600",
+        )
+        .await;
+        assert_eq!(names(&warnings), ["failing.unhealthy"]);
+        assert_eq!(warnings["totalSize"], 1);
+        let project = get(&cluster, "/api/v1/projects/shop/events").await;
+        assert!(
+            names(&project).contains(&"started.unhealthy".to_owned()),
+            "{project}"
+        );
+    }
+
+    #[tokio::test]
     async fn installed_components_carry_versions_and_upgrades() {
         let cluster = cluster();
         cluster.update(|s| {
@@ -1430,12 +2233,13 @@ mod tests {
         // `list`) must never become one, and two handlers sharing an id would type one path's
         // answer as the other's.
         const VERBS: &[&str] = &[
-            "apply", "convert", "create", "delete", "download", "export", "follow", "get",
-            "inspect", "list", "make", "open", "plan", "preview", "remove", "rename", "reveal",
-            "revoke", "set", "start", "trace", "upload",
+            "abort", "apply", "check", "complete", "convert", "count", "create", "delete",
+            "download", "export", "follow", "get", "inspect", "list", "make", "open", "plan",
+            "preview", "remove", "rename", "reveal", "revoke", "send", "set", "start", "trace",
+            "upload",
         ];
         let description = serde_json::to_value(zeabur_api::openapi()).unwrap();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for (path, item) in description["paths"].as_object().unwrap() {
             for (method, operation) in item.as_object().unwrap() {
                 let Some(id) = operation.get("operationId").and_then(Value::as_str) else {
@@ -1497,7 +2301,7 @@ mod tests {
         own::<ConfigMapList>(&mut expected);
         own::<RevealedSecret>(&mut expected);
         own::<zeabur_api::projects::usage::ProjectUsage>(&mut expected);
-        own::<zeabur_api::services::history::ServiceHistory>(&mut expected);
+        own::<zeabur_api::services::metrics::ServiceMetrics>(&mut expected);
         own::<zeabur_api::settings::MetricsStoreSetting>(&mut expected);
         own::<zeabur_api::settings::MetricsStoreChange>(&mut expected);
         own::<zeabur_core::problem::Problem>(&mut expected);
@@ -1511,6 +2315,41 @@ mod tests {
                 "the description's schema {name:?} is not the one its type gives"
             );
         }
+    }
+
+    /// Recent events count by the server's clock, not the machine's, so a fixed clock (tests,
+    /// the demo's screenshots) sees the same diagnoses on every run.
+    #[tokio::test]
+    async fn diagnoses_count_recent_events_by_the_servers_clock() {
+        let cluster = cluster();
+        let unhealthy: Event = serde_json::from_value(json!({
+            "metadata": {"name": "unhealthy", "namespace": "shop"},
+            "eventTime": "2026-10-14T08:05:00.000000Z",
+            "regarding": {"apiVersion": "v1", "kind": "Pod", "name": "web-1", "namespace": "shop",
+                "fieldPath": "spec.containers{web}"},
+            "type": "Warning", "reason": "Unhealthy",
+            "note": "Readiness probe failed: dial tcp 10.42.2.31:8080: connect: connection refused",
+            "reportingController": "kubelet", "reportingInstance": "vps-1", "action": "Unhealthy"
+        }))
+        .unwrap();
+        cluster.update(|s| s.events.get_mut("shop").unwrap().push(unhealthy));
+        let kinds = |clock: fn() -> Timestamp| {
+            let app = TestApi::new(&cluster).with_clock(clock).router();
+            async move {
+                let (status, _, body) = call(app, "GET", "/api/v1/projects/shop").await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                json(&body)["services"][0]["diagnoses"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|d| d["kind"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            }
+        };
+        let soon = kinds(|| "2026-10-14T08:06:00Z".parse().unwrap()).await;
+        assert!(soon.contains(&"probeFailure".to_owned()), "{soon:?}");
+        let later = kinds(|| "2026-10-15T08:06:00Z".parse().unwrap()).await;
+        assert!(!later.contains(&"probeFailure".to_owned()), "{later:?}");
     }
 
     #[tokio::test]
@@ -1549,17 +2388,54 @@ mod tests {
         assert_eq!(cluster_gaps["items"], json!([]));
     }
 
+    /// A project without the Pod Security warn label is advised to add it; one with any warn
+    /// level is not.
+    #[tokio::test]
+    async fn a_project_without_a_warn_label_is_advised_to_warn_at_restricted() {
+        let cluster = cluster();
+        let advice = |gaps: &Value| {
+            gaps["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["rule"] == "pod-security-warn")
+                .cloned()
+        };
+        let gap = advice(&get(&cluster, "/api/v1/projects/shop/gaps").await)
+            .expect("shop has no warn label");
+        assert_eq!(gap["severity"], "advice");
+        assert_eq!(gap["subject"]["kind"], "Namespace");
+        assert_eq!(gap["fix"]["id"], "podSecurity.warnRestricted");
+
+        cluster.update(|s| {
+            let shop = s
+                .namespaces
+                .iter_mut()
+                .find(|n| n.metadata.name.as_deref() == Some("shop"))
+                .unwrap();
+            shop.metadata.labels.get_or_insert_default().insert(
+                "pod-security.kubernetes.io/warn".to_owned(),
+                "baseline".to_owned(),
+            );
+        });
+        let labelled = get(&cluster, "/api/v1/projects/shop/gaps").await;
+        assert_eq!(advice(&labelled), None, "{labelled}");
+    }
+
     /// A route to a Service the namespace lacks is a gap, unless the Services could not be
     /// listed: then their absence from the read proves nothing.
     #[tokio::test]
     async fn a_missing_backend_is_a_gap_only_when_the_services_could_be_listed() {
         let cluster = cluster();
         cluster.update(|s| {
-            s.objects.get_mut("shop").unwrap().http_routes.push(json!({
-                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
-                "metadata": {"name": "typo", "namespace": "shop"},
-                "spec": {"rules": [{"backendRefs": [{"name": "frontned", "port": 80}]}]}
-            }));
+            s.objects.get_mut("shop").unwrap().http_routes.push(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+                    "metadata": {"name": "typo", "namespace": "shop"},
+                    "spec": {"rules": [{"backendRefs": [{"name": "frontned", "port": 80}]}]}
+                }))
+                .unwrap(),
+            );
         });
         let no_service = |gaps: &Value| {
             gaps["items"]
@@ -1579,11 +2455,11 @@ mod tests {
         let refused = get(&cluster, "/api/v1/projects/shop/gaps").await;
         assert_eq!(no_service(&refused), None, "{refused}");
         assert!(
-            refused["unreadable"]
+            refused["errors"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|u| u["resource"] == "services"),
+                .any(|u| u["details"]["kind"] == "services"),
             "{refused}"
         );
     }
@@ -1595,11 +2471,14 @@ mod tests {
     async fn no_service_is_diagnosed_only_when_the_services_could_be_listed() {
         let cluster = cluster();
         cluster.update(|s| {
-            s.objects.get_mut("shop").unwrap().http_routes.push(json!({
-                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
-                "metadata": {"name": "web", "namespace": "shop"},
-                "spec": {"rules": [{"backendRefs": [{"name": "web", "port": 80}]}]}
-            }));
+            s.objects.get_mut("shop").unwrap().http_routes.push(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+                    "metadata": {"name": "web", "namespace": "shop"},
+                    "spec": {"rules": [{"backendRefs": [{"name": "web", "port": 80}]}]}
+                }))
+                .unwrap(),
+            );
         });
         let causes = |document: &Value| -> Vec<String> {
             document["services"][0]["diagnoses"]
@@ -1626,11 +2505,11 @@ mod tests {
             "{refused}"
         );
         assert!(
-            refused["unreadable"]
+            refused["errors"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|u| u["resource"] == "services"),
+                .any(|u| u["details"]["kind"] == "services"),
             "{refused}"
         );
     }
@@ -1665,11 +2544,14 @@ mod tests {
                 }))
                 .unwrap(),
             );
-            shop.http_routes.push(json!({
-                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
-                "metadata": {"name": "web", "namespace": "shop"},
-                "spec": {"rules": [{"backendRefs": [{"name": "web", "port": 80}]}]}
-            }));
+            shop.http_routes.push(
+                serde_json::from_value(json!({
+                    "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+                    "metadata": {"name": "web", "namespace": "shop"},
+                    "spec": {"rules": [{"backendRefs": [{"name": "web", "port": 80}]}]}
+                }))
+                .unwrap(),
+            );
         });
         let routed = find(&get(&cluster, "/api/v1/projects/shop/gaps").await).unwrap();
         assert_eq!(routed["severity"], "advice");
@@ -1693,7 +2575,373 @@ mod tests {
     }
 
     #[test]
+    fn the_described_limits_are_the_ones_the_server_checks() {
+        let description = serde_json::to_value(zeabur_api::openapi()).unwrap();
+        let schemas = &description["components"]["schemas"];
+        let variant = |schema: &str, op: &str| -> Value {
+            schemas[schema]["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["properties"]["op"]["enum"][0] == op)
+                .unwrap()["properties"]
+                .clone()
+        };
+        let max = zeabur_model::DESCRIPTION_MAX;
+        assert_eq!(
+            variant("Change", "details")["description"]["maxLength"],
+            max
+        );
+        let name = &schemas["GitHubManifestRequest"]["properties"]["name"];
+        assert_eq!(name["maxLength"], zeabur_api::cluster::github_app::NAME_MAX);
+        assert_eq!(name["minLength"], 1);
+        let keep = &variant("BackupsPlanRequest", "schedule")["keepDays"];
+        let days = zeabur_modules::velero::cluster::KEEP_DAYS;
+        assert_eq!(keep["minimum"], *days.start());
+        assert_eq!(keep["maximum"], *days.end());
+        assert_eq!(
+            variant("BackupsPlanRequest", "restore")["into"]["maxLength"],
+            zeabur_modules::velero::cluster::NAMESPACE_MAX
+        );
+    }
+
+    /// Every change draft answers with one `Draft`, and the shapes it replaced are gone; usage
+    /// over time is `getServiceMetrics`.
+    #[test]
+    fn change_drafts_share_one_shape() {
+        let description = serde_json::to_value(zeabur_api::openapi()).unwrap();
+        let schemas = &description["components"]["schemas"];
+        for gone in ["ServiceYaml", "PrivateAddress", "ServiceHistory"] {
+            assert!(schemas.get(gone).is_none(), "{gone} is still described");
+        }
+        let operations: Vec<&Value> = description["paths"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|path| path.as_object().unwrap().values())
+            .collect();
+        let answer = |id: &str| {
+            operations.iter().find(|o| o["operationId"] == id).map(|o| {
+                o["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].clone()
+            })
+        };
+        assert_eq!(answer("getServiceHistory"), None);
+        assert_eq!(
+            answer("getServiceMetrics"),
+            Some(json!("#/components/schemas/ServiceMetrics"))
+        );
+        for id in [
+            "getAllowChanges",
+            "getDisallowChanges",
+            "getIsolationChanges",
+            "previewBuildOptions",
+            "previewImageService",
+            "getPrivateAddress",
+        ] {
+            assert_eq!(
+                answer(id),
+                Some(json!("#/components/schemas/Draft")),
+                "{id}"
+            );
+        }
+    }
+
+    fn described_schemas() -> Value {
+        serde_json::to_value(zeabur_api::openapi()).unwrap()["components"]["schemas"].clone()
+    }
+
+    /// An object's readiness is kstatus in every schema: a `readiness` field is
+    /// `ObjectReadiness`, no other schema is a readiness of its own, and conditions as written
+    /// come with the readiness or the phase they are read with, and no `ready` flag next to them.
+    #[test]
+    fn every_readiness_is_kstatus() {
+        let schemas = described_schemas();
+        let condition = json!({"$ref": "#/components/schemas/Condition"});
+        for (name, schema) in schemas.as_object().unwrap() {
+            assert!(
+                !name.ends_with("Readiness") || name == "ObjectReadiness",
+                "{name} is a readiness of its own"
+            );
+            let fields = &schema["properties"];
+            // A container's readiness probe is a probe, not an object's readiness.
+            if let Some(readiness) = fields.get("readiness").filter(|_| name != "Probes") {
+                assert!(
+                    readiness
+                        .to_string()
+                        .contains("#/components/schemas/ObjectReadiness"),
+                    "{name}.readiness is {readiness}"
+                );
+            }
+            if fields
+                .get("conditions")
+                .is_some_and(|c| c["items"] == condition)
+            {
+                assert!(
+                    fields.get("readiness").is_some() || fields.get("phase").is_some(),
+                    "{name} sends conditions without a readiness or a phase"
+                );
+                let ready = fields.get("ready").map(|r| r["type"].to_string());
+                assert!(
+                    !ready.is_some_and(|t| t.contains("boolean") || t.contains("string")),
+                    "{name} sends a ready of its own next to its conditions"
+                );
+            }
+        }
+    }
+
+    /// `schema` itself, or the schema it refers to.
+    fn resolved<'a>(schemas: &'a Value, schema: &'a Value) -> &'a Value {
+        schema["$ref"].as_str().map_or(schema, |r| {
+            &schemas[r.trim_start_matches("#/components/schemas/")]
+        })
+    }
+
+    /// The required properties of a union's variant that hold a single value: its tags.
+    fn tags_of(schemas: &Value, variant: &Value) -> BTreeSet<String> {
+        let variant = resolved(schemas, variant);
+        let required: Vec<&str> = variant["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let own = variant["properties"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, field)| {
+                required.contains(&name.as_str())
+                    && resolved(schemas, field)["enum"]
+                        .as_array()
+                        .is_some_and(|e| e.len() == 1)
+            })
+            .map(|(name, _)| name.clone());
+        let parts = variant["allOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|part| tags_of(schemas, part));
+        own.chain(parts).collect()
+    }
+
+    /// Every union the server sends tags its variants by `type`. Request unions tag them by
+    /// `op`, as JSON Patch does.
+    #[test]
+    fn every_response_union_tags_by_type() {
+        const REQUESTS: [(&str, &str); 6] = [
+            ("Change", "the changes of a project plan request"),
+            ("MemberChange", "the changes of a members plan request"),
+            ("BackupsPlanRequest", "the body of the cluster backups plan"),
+            ("NodeShellPlanRequest", "the body of the node shell plan"),
+            (
+                "NotificationsPlanRequest",
+                "the body of the notifications plan",
+            ),
+            (
+                "S3DestinationsPlanRequest",
+                "the body of the S3 destinations plan",
+            ),
+        ];
+        let schemas = described_schemas();
+        let mut unions = BTreeMap::new();
+        for (name, schema) in schemas.as_object().unwrap() {
+            let Some(variants) = schema["oneOf"].as_array() else {
+                continue;
+            };
+            let shared = variants
+                .iter()
+                .map(|v| tags_of(&schemas, v))
+                .reduce(|a, b| &a & &b)
+                .unwrap_or_default();
+            if !shared.is_empty() {
+                unions.insert(name.as_str(), shared);
+            }
+        }
+        for (name, tag) in &unions {
+            let expected = if REQUESTS.iter().any(|(r, _)| r == name) {
+                "op"
+            } else {
+                "type"
+            };
+            assert_eq!(
+                tag,
+                &BTreeSet::from([expected.to_owned()]),
+                "{name} tags by {tag:?}"
+            );
+        }
+        for (name, _) in REQUESTS {
+            assert!(unions.contains_key(name), "{name} is no request union");
+        }
+    }
+
+    /// The fields of the Git variant of `BuildSource`.
+    fn git_source(schemas: &Value) -> Value {
+        schemas["BuildSource"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["type"]["enum"][0] == "git")
+            .unwrap()["properties"]
+            .clone()
+    }
+
+    /// The fields of the `op` variant of `schema`.
+    fn variant_of(schemas: &Value, schema: &str, op: &str) -> Value {
+        schemas[schema]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["op"]["enum"][0] == op)
+            .unwrap()["properties"]
+            .clone()
+    }
+
+    /// Each name pattern a form reads is the one the server checks: the same constant.
+    #[test]
+    fn the_described_names_are_the_server_checks() {
+        use zeabur_model::kernel::dns::{
+            DNS_LABEL_PATTERN, DNS_SUBDOMAIN_PATTERN, LABEL_MAX, RFC1035_LABEL_PATTERN,
+            SUBDOMAIN_MAX,
+        };
+        use zeabur_model::kernel::s3::BUCKET_PATTERN;
+        use zeabur_plan::builds::{BUILD_PATH_PATTERN, MAX_BUILD_PATH};
+
+        let schemas = described_schemas();
+        let variant = |schema: &str, op: &str| variant_of(&schemas, schema, op);
+        let field = |schema: &str, name: &str| schemas[schema]["properties"][name].clone();
+        let rule = |found: &Value, max: usize, pattern: &str| {
+            assert_eq!(found["maxLength"], max, "{found}");
+            assert_eq!(found["pattern"], pattern, "{found}");
+        };
+        let backups = zeabur_modules::velero::cluster::NAMESPACE_MAX;
+        rule(
+            &variant("BackupsPlanRequest", "restore")["into"],
+            backups,
+            DNS_LABEL_PATTERN,
+        );
+        rule(&schemas["ProjectName"], LABEL_MAX, DNS_LABEL_PATTERN);
+        rule(
+            &schemas["DatabaseName"],
+            zeabur_model::kernel::names::DATABASE_NAME_MAX,
+            RFC1035_LABEL_PATTERN,
+        );
+        rule(
+            &variant("Change", "scheduleTask")["name"],
+            zeabur_plan::TASK_NAME_MAX,
+            DNS_LABEL_PATTERN,
+        );
+        rule(
+            &field("VolumeRequest", "name"),
+            LABEL_MAX,
+            DNS_LABEL_PATTERN,
+        );
+        rule(
+            &field("VolumeRequest", "claimName"),
+            SUBDOMAIN_MAX,
+            DNS_SUBDOMAIN_PATTERN,
+        );
+        rule(
+            &variant("MemberChange", "invite")["username"],
+            LABEL_MAX,
+            DNS_SUBDOMAIN_PATTERN,
+        );
+        rule(
+            &variant("MemberChange", "createToken")["name"],
+            LABEL_MAX,
+            DNS_LABEL_PATTERN,
+        );
+        rule(
+            &variant("NotificationsPlanRequest", "add")["name"],
+            zeabur_modules::alertmanager::NAME_MAX,
+            RFC1035_LABEL_PATTERN,
+        );
+        for schema in ["BuiltServiceChange", "ImageServiceChange"] {
+            rule(
+                &field(schema, "name"),
+                zeabur_plan::compose::SERVICE_NAME_MAX,
+                RFC1035_LABEL_PATTERN,
+            );
+        }
+        assert_eq!(
+            field("ImageServiceChange", "image")["pattern"],
+            zeabur_plan::IMAGE_PATTERN
+        );
+        assert_eq!(
+            git_source(&schemas)["branch"]["pattern"],
+            zeabur_plan::BRANCH_PATTERN
+        );
+        for (schema, name) in [
+            ("BuildInput", "directory"),
+            ("BuildInput", "dockerfile"),
+            ("BuildOptionsChange", "contextDir"),
+            ("BuildOptionsChange", "dockerfile"),
+        ] {
+            rule(&field(schema, name), MAX_BUILD_PATH, BUILD_PATH_PATTERN);
+        }
+        rule(
+            &field("S3DestinationFields", "name"),
+            LABEL_MAX,
+            DNS_LABEL_PATTERN,
+        );
+        assert_eq!(
+            field("S3DestinationFields", "bucket")["pattern"],
+            BUCKET_PATTERN
+        );
+        assert_eq!(
+            variant("BackupsPlanRequest", "location")["bucket"]["pattern"],
+            BUCKET_PATTERN
+        );
+    }
+
+    /// Each number limit and default a form reads is the one the server uses.
+    #[test]
+    fn the_described_limits_and_defaults_are_the_server_ones() {
+        let schemas = described_schemas();
+        let variant = |schema: &str, op: &str| variant_of(&schemas, schema, op);
+        let field = |schema: &str, name: &str| schemas[schema]["properties"][name].clone();
+        for op in ["createProject", "details"] {
+            assert_eq!(
+                variant("Change", op)["displayName"]["maxLength"],
+                zeabur_model::DISPLAY_NAME_MAX
+            );
+        }
+        assert_eq!(
+            field("ClusterNameChange", "name")["maxLength"],
+            zeabur_api::settings::CLUSTER_NAME_MAX
+        );
+        for (op, field) in [
+            ("scheduleTask", "keepSucceeded"),
+            ("scheduleTask", "keepFailed"),
+            ("editTask", "keepSucceeded"),
+            ("editTask", "keepFailed"),
+        ] {
+            let kept = &variant("Change", op)[field];
+            assert_eq!(kept["minimum"], 0);
+            assert_eq!(kept["maximum"], zeabur_plan::KEPT_RUNS_MAX);
+        }
+        let replicas = field("ImageServiceChange", "replicas");
+        assert_eq!(replicas["minimum"], 1);
+        assert_eq!(replicas["maximum"], zeabur_plan::compose::MAX_REPLICAS);
+        let schedule = variant("BackupsPlanRequest", "schedule");
+        assert_eq!(
+            schedule["cron"]["default"],
+            zeabur_modules::velero::cluster::DEFAULT_CRON
+        );
+        assert_eq!(
+            schedule["keepDays"]["default"],
+            zeabur_modules::velero::cluster::DEFAULT_KEEP_DAYS
+        );
+    }
+
+    #[test]
     fn the_committed_description_is_current() {
+        let clashes = zeabur_api::schema_clashes();
+        assert!(
+            clashes.is_empty(),
+            "two types share a schema name, so the description would keep only one of them; \
+             rename one with #[schema(as = …)]:\n{}",
+            clashes.join("\n")
+        );
         let committed =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.yaml"))
                 .unwrap_or_default();

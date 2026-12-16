@@ -6,6 +6,12 @@
 //! projection does not lose them, but a person sees them outside any service. Coverage is placed
 //! objects over all objects of those kinds; it must be at least 80%.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "tests build JSON fixtures"
+)]
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -118,21 +124,20 @@ mod tests {
             .filter(|p| p.extension().is_some_and(|e| e == "yaml"))
             .collect();
         files.sort();
-        // One chart per component of the bundled catalogue, named `<capability>__<id>`.
+        // One chart per component of the pinned catalogue (`components/<id>/component.yaml`), named
+        // `<id>`.
         let mut charts: Vec<String> = files
             .iter()
             .map(|f| f.file_stem().unwrap().to_string_lossy().into_owned())
             .collect();
-        let index: Value = serde_json::from_slice(
-            &std::fs::read(concat!(env!("ZEABUR_CATALOG_RELEASE"), "/index.json")).unwrap(),
-        )
-        .unwrap();
-        let mut components: Vec<String> = index["components"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c["id"].as_str().unwrap().replace('/', "__"))
-            .collect();
+        let mut components: Vec<String> =
+            std::fs::read_dir(concat!(env!("ZEABUR_CATALOG"), "/components"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.join("component.yaml").is_file())
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
         charts.sort();
         components.sort();
         assert_eq!(

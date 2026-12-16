@@ -2,23 +2,22 @@
 
 use std::collections::BTreeMap;
 
-use axum::Json;
-use axum::extract::Path;
 use axum::response::{IntoResponse, Response};
-use zeabur_core::problem::{MEDIA_TYPE as PROBLEM, Problem};
+use base64::Engine as _;
 use zeabur_kube::ClusterExt as _;
 use zeabur_kube::k8s_openapi::api::core::v1::ConfigMap;
-use zeabur_model::{Origin, ResourceKind, id};
+use zeabur_model::{ObjectReference, ResourceKind, id};
 
-use crate::error::{ApiError, get_read, list_read, read_problem};
+use crate::error::{ApiError, Problems, get_read, list_read, read_problem};
+use crate::extract::{Json, Path};
 use crate::handlers::Person;
 use crate::views::{ConfigMapList, ConfigMapView, RevealedSecret, SecretValue};
 
 /// The ConfigMaps of a project, in full, sorted by name. Lists ConfigMaps only.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/configmaps", tag = "resources",
     operation_id = "listConfigMaps",
-    params(("project" = String, Path)),
-    responses((status = 200, body = ConfigMapList), (status = 403, body = Problem, content_type = PROBLEM)))]
+    params(("project" = crate::rules::ProjectName, Path)),
+    responses((status = 200, body = ConfigMapList), Problems<403>))]
 pub(crate) async fn config_maps(
     Person(cluster): Person,
     Path(project): Path<String>,
@@ -39,7 +38,7 @@ pub(crate) async fn config_maps(
             let name = cm.metadata.name.as_deref().unwrap_or_default();
             ConfigMapView {
                 id: id::resource(&project, ResourceKind::ConfigMap, name),
-                origin: Origin::complete("v1", "ConfigMap", Some(&project), name),
+                origin: ObjectReference::complete("v1", "ConfigMap", Some(&project), name),
                 data: cm.data.unwrap_or_default(),
                 binary_keys: cm.binary_data.unwrap_or_default().into_keys().collect(),
             }
@@ -53,8 +52,8 @@ pub(crate) async fn config_maps(
 /// the response is never cached, and nothing in Zeabur logs or keeps it.
 #[utoipa::path(post, path = "/api/v1/projects/{project}/secrets/{name}/reveal", tag = "resources",
     operation_id = "revealSecret",
-    params(("project" = String, Path), ("name" = String, Path)),
-    responses((status = 200, body = RevealedSecret), (status = 403, body = Problem, content_type = PROBLEM)))]
+    params(("project" = crate::rules::ProjectName, Path), ("name" = String, Path)),
+    responses((status = 200, body = RevealedSecret), Problems<403>))]
 pub(crate) async fn reveal_secret(
     Person(cluster): Person,
     Path((project, name)): Path<(String, String)>,
@@ -67,7 +66,7 @@ pub(crate) async fn reveal_secret(
         )
     })?;
     let body = RevealedSecret {
-        origin: Origin::complete("v1", "Secret", Some(&project), &name),
+        origin: ObjectReference::complete("v1", "Secret", Some(&project), &name),
         values: values
             .into_iter()
             .map(|(key, bytes)| (key, secret_value(bytes)))
@@ -92,25 +91,7 @@ fn secret_value(bytes: Vec<u8>) -> SecretValue {
 
 /// Standard base64 with padding (RFC 4648 §4).
 fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk.first().copied().unwrap_or(0),
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        for (i, shift) in [18_u32, 12, 6, 0].into_iter().enumerate() {
-            if i <= chunk.len() {
-                let index = usize::try_from((n >> shift) & 0x3F).unwrap_or(0);
-                out.push(char::from(ALPHABET.get(index).copied().unwrap_or(b'=')));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 #[cfg(test)]

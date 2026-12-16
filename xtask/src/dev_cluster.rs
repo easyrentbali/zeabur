@@ -1,5 +1,5 @@
-//! A k3d cluster with Zeabur Identity and Zeabur, installed with zeabur-installer's own objects
-//! and values, at <https://zeabur.localhost> (`scripts/dev-cluster.sh`).
+//! A k3d cluster with Zeabur Identity and Zeabur, installed from Zeabur Identity's manifests and
+//! Zeabur's chart, at <https://zeabur.localhost> (`scripts/dev-cluster.sh`).
 
 mod catalog;
 pub(crate) mod certificates;
@@ -23,7 +23,7 @@ use crate::process::{Cmd, on_path};
 pub(crate) const IDENTITY_HOST: &str = "identity.localhost";
 /// Zeabur's host name.
 pub(crate) const ZEABUR_HOST: &str = "zeabur.localhost";
-/// The catalog's zot, as zeabur-installer sets it up: the node's containerd pulls `ZOT_HOST`
+/// The catalog's zot: the node's containerd pulls `ZOT_HOST`
 /// through a mirror to zot's fixed ClusterIP, checked against zot's CA.
 const ZOT_HOST: &str = "zot.zot.svc:5000";
 const ZOT_IP: &str = "10.43.0.50";
@@ -60,16 +60,16 @@ pub(crate) struct Up {
     /// What to install besides the cluster.
     #[arg(long, value_enum, default_value_t)]
     pub(crate) profile: Profile,
-    /// Build Zeabur Identity from this working tree, as it is, instead of the release that
-    /// `ZEABUR_IDENTITY_PINNED` names.
+    /// Build Zeabur Identity from this working tree, as it is, instead of the release that the
+    /// identity dependency in `deploy/chart/zeabur/Chart.yaml` names.
     #[arg(long, value_name = "DIR", env = "ZEABUR_IDENTITY_SRC")]
     pub(crate) identity_src: Option<PathBuf>,
     /// Build Zeabur Builder from this working tree, as it is (full profile), instead of
-    /// `ZEABUR_BUILDER_PINNED` fetched from `ZEABUR_BUILDER_GIT`.
+    /// `xtask/pins/zeabur-builder` fetched from `ZEABUR_BUILDER_GIT`.
     #[arg(long, value_name = "DIR", env = "ZEABUR_BUILDER_SRC")]
     pub(crate) builder_src: Option<PathBuf>,
-    /// Run this Zeabur image (a local image is imported, any other is pulled) instead of one
-    /// built from this checkout; Zeabur Proxy stays off.
+    /// Run this Zeabur image (a local image is pushed to the cluster's registry, any other is
+    /// pulled) instead of one built from this checkout; Zeabur Proxy stays off.
     #[arg(long, value_name = "IMAGE", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub(crate) zeabur_image: Option<String>,
     /// Install this chart (directory, `.tgz` or `oci://`) instead of `deploy/chart/zeabur`.
@@ -105,8 +105,8 @@ impl DevCluster {
         self.state.join("identityctl")
     }
 
-    /// A tool pointed at this cluster's kubeconfig. No attestation manifests in built images:
-    /// k3d's import of a multi-manifest index can fail on the node.
+    /// A tool pointed at this cluster's kubeconfig. No attestation manifests in built images: one
+    /// plain image per tag.
     fn cmd(&self, program: impl AsRef<std::ffi::OsStr>) -> Cmd {
         Cmd::new(program)
             .env("KUBECONFIG", self.kubeconfig())
@@ -124,6 +124,11 @@ impl DevCluster {
             .quiet()
     }
 
+    /// `kubectl apply` of `object`.
+    fn apply_object(&self, object: &impl serde::Serialize) -> Result<(), String> {
+        self.apply(serde_json::to_vec(object).map_err(|e| e.to_string())?)
+    }
+
     /// `kubectl create <args>` as YAML, applied, so that a second `up` updates the object.
     fn apply_created(&self, namespace: &str, args: &[&str]) -> Result<(), String> {
         let yaml = self
@@ -135,8 +140,8 @@ impl DevCluster {
         self.apply(yaml)
     }
 
-    /// Marks namespaces as the platform's, as zeabur-installer does: a project's NetworkPolicy
-    /// lets them in, and only then does Zeabur write one.
+    /// Marks namespaces as the platform's: a project's NetworkPolicy lets them in, and only then
+    /// does Zeabur write one.
     fn platform(&self, namespace: &str) -> Result<(), String> {
         self.kubectl()
             .args(["label", "namespace", namespace, "zeabur.com/platform=true"])
@@ -153,9 +158,19 @@ impl DevCluster {
     }
 
     /// Prints what a failed wait in `namespace` leaves no other trace of, since the cluster is
-    /// deleted when a CI job ends: the pods, the events, and the description and log tail of
-    /// each pod that is not Ready.
+    /// deleted when a CI job ends: the pods, the events, the description and log tail of each
+    /// pod that is not Ready, and the node's k3s and containerd logs with the host's memory and
+    /// disk, for a pod sandbox that never starts.
     fn diagnose(&self, namespace: &str) {
+        self.cmd("docker")
+            .args(["logs", "--tail=200", cluster::NODE])
+            .report();
+        self.cmd("docker")
+            .args(["exec", cluster::NODE, "tail", "-n", "200"])
+            .arg("/var/lib/rancher/k3s/agent/containerd/containerd.log")
+            .report();
+        self.cmd("free").arg("-m").report();
+        self.cmd("df").args(["-h", "/"]).report();
         self.kubectl()
             .args(["-n", namespace, "get", "pods", "-o", "wide"])
             .report();
@@ -232,26 +247,23 @@ pub(crate) fn up(options: &Up) -> Result<(), String> {
         return Err(format!("{tool} is not on PATH"));
     }
     fs::create_dir_all(&dev.state).map_err(|e| format!("creating {}: {e}", dev.state.display()))?;
+    // Every download comes before the cluster: its Traefik then holds this machine's port 443, and
+    // a host connection that reaches it gets a certificate for another name.
     images::busybox(&dev)?;
-    let built = if options.profile == Profile::Bare {
+    let prepared = if options.profile == Profile::Bare {
         None
     } else {
-        Some(images::build(
-            &dev,
-            options.identity_src.as_deref(),
-            options.zeabur_image.as_deref(),
-        )?)
+        Some(prepare(&dev, options)?)
     };
-    let chart = resolve_chart(&dev, options.zeabur_chart.as_deref())?;
 
     cluster::create(&dev)?;
-    let mut import = vec![images::BUSYBOX.to_owned()];
-    if let Some(built) = &built {
-        import.extend(built.import.iter().cloned());
+    let mut push = vec![images::BUSYBOX.to_owned()];
+    if let Some(prepared) = &prepared {
+        push.extend(prepared.built.push.iter().cloned());
     }
-    images::import(&dev, &import)?;
+    images::push(&dev, &push)?;
     cluster::traefik(&dev)?;
-    let Some(built) = built else {
+    let Some(prepared) = prepared else {
         dev.write("profile", "bare\n")?;
         output::say(&format!(
             "kubectl: export KUBECONFIG={}",
@@ -264,28 +276,58 @@ pub(crate) fn up(options: &Up) -> Result<(), String> {
 
     // cert-manager issues the certificate kube-apiserver checks on Zeabur Identity's internal
     // address, and the full profile's certificates.
-    catalog::install(
-        &dev,
-        "certificates/cert-manager",
-        "cert-manager",
-        &[],
-        catalog::stop_at_from_env().as_deref(),
-    )?;
+    catalog::install(&dev, &prepared.cert_manager)?;
     // Before Zeabur, so that e2e's removal check counts them as the cluster's own.
-    if options.profile == Profile::Full {
-        full::install(&dev, options.builder_src.as_deref())?;
+    if let Some(full) = &prepared.full {
+        full::install(&dev, full)?;
     }
-    identity::install(&dev, &built.identity)?;
+    identity::install(&dev, &prepared.built.identity)?;
     zeabur::install(
         &dev,
         &zeabur::Install {
             profile: options.profile,
-            identity_image: &built.identity,
-            zeabur_image: &built.zeabur,
-            proxy_image: built.proxy.as_deref(),
-            chart: &chart,
+            zeabur_image: &prepared.built.zeabur,
+            proxy_image: prepared.built.proxy.as_deref(),
+            chart: &prepared.chart,
         },
     )
+}
+
+/// What `up` installs past the bare cluster, downloaded and built.
+#[derive(Debug)]
+struct Prepared {
+    built: images::Built,
+    chart: PathBuf,
+    cert_manager: catalog::Script,
+    full: Option<full::Prepared>,
+}
+
+fn prepare(dev: &DevCluster, options: &Up) -> Result<Prepared, String> {
+    let built = images::build(
+        dev,
+        options.identity_src.as_deref(),
+        options.zeabur_image.as_deref(),
+    )?;
+    let chart = resolve_chart(dev, options.zeabur_chart.as_deref())?;
+    zeabur::dependencies(dev, &chart)?;
+    let cert_manager = catalog::prepare(
+        dev,
+        "cert-manager",
+        "cert-manager",
+        &[],
+        catalog::stop_at_from_env().as_deref(),
+    )?;
+    let full = if options.profile == Profile::Full {
+        Some(full::prepare(dev, options.builder_src.as_deref())?)
+    } else {
+        None
+    };
+    Ok(Prepared {
+        built,
+        chart,
+        cert_manager,
+        full,
+    })
 }
 
 /// The chart as a local path; an `oci://` chart is pulled into `target/dev-cluster/chart`.
@@ -293,25 +335,31 @@ fn resolve_chart(dev: &DevCluster, chart: Option<&str>) -> Result<PathBuf, Strin
     let chart = match chart {
         None => dev.root.join("deploy/chart/zeabur"),
         Some(oci) if oci.starts_with("oci://") => {
-            let dir = dev.state.join("chart");
-            if dir.exists() {
-                fs::remove_dir_all(&dir).map_err(|e| format!("removing {}: {e}", dir.display()))?;
-            }
-            fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-            dev.cmd("helm")
-                .args(["pull", oci, "--destination"])
-                .arg(&dir)
-                .run()?;
-            fs::read_dir(&dir)
-                .map_err(|e| format!("reading {}: {e}", dir.display()))?
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .find(|path| path.extension().is_some_and(|ext| ext == "tgz"))
-                .ok_or_else(|| format!("helm pull {oci} left no .tgz"))?
+            pull_chart(dev, oci, &[], &dev.state.join("chart"))?
         }
         Some(path) => PathBuf::from(path),
     };
     fs::canonicalize(&chart).map_err(|e| format!("no chart at {}: {e}", chart.display()))
+}
+
+/// `helm pull <chart> <args>` into `dir`, emptied first; returns the archive.
+fn pull_chart(dev: &DevCluster, chart: &str, args: &[&str], dir: &Path) -> Result<PathBuf, String> {
+    if dir.exists() {
+        fs::remove_dir_all(dir).map_err(|e| format!("removing {}: {e}", dir.display()))?;
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    dev.cmd("helm")
+        .args(["pull", chart])
+        .args(args)
+        .arg("--destination")
+        .arg(dir)
+        .run()?;
+    fs::read_dir(dir)
+        .map_err(|e| format!("reading {}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "tgz"))
+        .ok_or_else(|| format!("helm pull {chart} left no .tgz"))
 }
 
 /// Deletes the cluster, its volume, the images it tagged and its state, but not the checkouts.
@@ -340,7 +388,7 @@ pub(crate) fn down() -> Result<(), String> {
         "before.txt",
         "after.txt",
         "registries.yaml",
-        "install.yaml",
+        "values.json",
         "identityctl",
         "identity-release",
     ] {
@@ -368,6 +416,7 @@ mod tests {
     use std::path::PathBuf;
 
     use clap::Parser;
+    use serde_json::json;
 
     use super::{Profile, Up, not_ready};
 
@@ -383,15 +432,16 @@ mod tests {
 
     #[test]
     fn only_pods_that_are_neither_ready_nor_finished_are_listed() {
-        let json = r#"{"items": [
+        let json = json!({"items": [
             {"metadata": {"name": "up"}, "status": {"phase": "Running",
               "conditions": [{"type": "Ready", "status": "True"}]}},
             {"metadata": {"name": "stuck"}, "status": {"phase": "Running",
               "conditions": [{"type": "Ready", "status": "False"}]}},
             {"metadata": {"name": "new"}, "status": {"phase": "Pending"}},
             {"metadata": {"name": "job"}, "status": {"phase": "Succeeded",
-              "conditions": [{"type": "Ready", "status": "False"}]}}]}"#;
-        assert_eq!(not_ready(json), ["stuck", "new"]);
+              "conditions": [{"type": "Ready", "status": "False"}]}}]})
+        .to_string();
+        assert_eq!(not_ready(&json), ["stuck", "new"]);
     }
 
     #[test]

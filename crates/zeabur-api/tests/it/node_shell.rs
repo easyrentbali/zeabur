@@ -1,7 +1,7 @@
 //! Node shells: the plan that opens one (namespace, pod, Event), the list, the terminal that only
 //! its opener enters and that deletes the pod when it closes, the plan that removes a leftover,
 //! and the refusals: someone who is not a cluster administrator, a binding that lets others in,
-//! a plan the cluster moved past.
+//! a plan the cluster moved past, a write no node shell plan makes.
 
 #[cfg(test)]
 mod tests {
@@ -17,9 +17,11 @@ mod tests {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
     use zeabur_kube::memory::{MemoryCluster, State};
-    use zeabur_kube::{DynamicObject, Identity, ServedResource, WriteBody};
+    use zeabur_kube::{Identity, ServedResource, WriteBody};
+    use zeabur_telemetry::Feature;
 
     use crate::common::{app, send};
+    use crate::support::{TestApi, recorder, taken};
 
     type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -31,6 +33,7 @@ mod tests {
             identity: Identity {
                 username: PERSON.to_owned(),
                 groups: vec!["zeabur:admins".to_owned()],
+                ..Identity::default()
             },
             nodes: vec![
                 serde_json::from_value(json!({"metadata": {"name": "vps-1", "uid": "node-1"}}))
@@ -55,7 +58,7 @@ mod tests {
             app,
             "POST",
             "/api/v1/cluster/node-shells/apply",
-            Some(&json!({"token": planned["token"]})),
+            Some(&json!({"writes": planned["writes"]})),
         )
         .await
     }
@@ -107,7 +110,12 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|w| (w["action"].as_str().unwrap(), w["kind"].as_str().unwrap()))
+            .map(|w| {
+                (
+                    w["write"]["type"].as_str().unwrap(),
+                    w["target"]["kind"].as_str().unwrap(),
+                )
+            })
             .collect();
         assert_eq!(
             kinds,
@@ -120,13 +128,6 @@ mod tests {
         assert_eq!(planned["deadlineSeconds"], 1800);
         assert_eq!(planned["firstSessionSeconds"], 120);
         assert_eq!(planned["person"], PERSON);
-        assert_eq!(planned["exposed"], json!([]));
-        assert!(
-            planned["kubectl"]
-                .as_str()
-                .unwrap()
-                .starts_with("kubectl debug node/vps-1 ")
-        );
         let pod = applied["pod"].as_str().unwrap();
         assert_eq!(pod, planned["pod"]);
         assert!(pod.starts_with("zeabur-node-shell-vps-1-"));
@@ -162,6 +163,7 @@ mod tests {
 
         let (status, listed) = send(&app, "GET", "/api/v1/cluster/node-shells", None).await;
         assert_eq!(status, StatusCode::OK, "{listed}");
+        assert_eq!(listed["namespace"], NAMESPACE);
         assert_eq!(listed["shells"][0]["name"], pod);
         assert_eq!(listed["shells"][0]["phase"], "starting");
         assert_eq!(listed["shells"][0]["mine"], true);
@@ -171,7 +173,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|w| w["kind"].as_str().unwrap())
+            .map(|w| w["target"]["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["Pod", "Event"]);
     }
@@ -199,19 +201,9 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
-    fn rbac(kind: &str, namespace: Option<&str>, body: &Value) -> DynamicObject {
-        let mut object = body.clone();
-        object["apiVersion"] = json!("rbac.authorization.k8s.io/v1");
-        object["kind"] = json!(kind);
-        if let Some(namespace) = namespace {
-            object["metadata"]["namespace"] = json!(namespace);
-        }
-        serde_json::from_value(object).unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_binding_that_lets_others_create_or_enter_pods_there_blocks_the_plan() {
-        let cluster = cluster();
+    /// RBAC served, and an operator's service account that may exec into pods in every namespace,
+    /// as CloudNativePG's `cnpg-cloudnative-pg` ClusterRole grants.
+    fn with_operator_exec(cluster: &MemoryCluster) {
         cluster.update(|s| {
             for (plural, kind, namespaced) in [
                 ("clusterroles", "ClusterRole", false),
@@ -227,53 +219,36 @@ mod tests {
                     namespaced,
                 ));
             }
-            s.dynamic = vec![
-                rbac(
+            for (kind, body) in [
+                (
                     "ClusterRole",
-                    None,
-                    &json!({"metadata": {"name": "edit"}, "rules": [
-                    {"apiGroups": [""], "resources": ["pods", "pods/exec"],
-                     "verbs": ["create"]}]}),
+                    json!({"metadata": {"name": "cnpg-cloudnative-pg"}, "rules": [
+                        {"apiGroups": [""], "resources": ["pods/exec"],
+                         "verbs": ["create", "get"]}]}),
                 ),
-                rbac(
+                (
                     "ClusterRoleBinding",
-                    None,
-                    &json!({"metadata": {"name": "ops-edit"},
-                    "roleRef": {"kind": "ClusterRole", "name": "edit"},
-                    "subjects": [{"kind": "Group", "name": "ops"}]}),
+                    json!({"metadata": {"name": "cnpg-cloudnative-pg"},
+                        "roleRef": {"kind": "ClusterRole", "name": "cnpg-cloudnative-pg"},
+                        "subjects": [{"kind": "ServiceAccount", "name": "cnpg-cloudnative-pg",
+                                      "namespace": "cnpg-system"}]}),
                 ),
-            ];
+            ] {
+                let mut object = body;
+                object["apiVersion"] = json!("rbac.authorization.k8s.io/v1");
+                object["kind"] = json!(kind);
+                s.dynamic.push(serde_json::from_value(object).unwrap());
+            }
         });
-        let app = app(&cluster);
-        let (status, planned) = plan(&app, &json!({"op": "open", "node": "vps-1"})).await;
-        assert_eq!(status, StatusCode::OK, "{planned}");
-        assert_eq!(planned.get("token"), None);
-        assert_eq!(
-            planned["exposed"],
-            json!([{"kind": "ClusterRoleBinding", "name": "ops-edit",
-                    "role": "ClusterRole/edit",
-                    "rights": ["create pods/exec"],
-                    "subjects": [{"kind": "Group", "name": "ops"}]}])
-        );
+    }
 
-        cluster.update(|s| {
-            s.dynamic
-                .retain(|o| o.metadata.name.as_deref() != Some("ops-edit"));
-        });
-        let (_, planned) = plan(&app, &json!({"op": "open", "node": "vps-1"})).await;
-        assert!(planned["token"].is_string(), "{planned}");
-        cluster.update(|s| {
-            s.dynamic.push(rbac(
-                "ClusterRoleBinding",
-                None,
-                &json!({"metadata": {"name": "late"},
-                "roleRef": {"kind": "ClusterRole", "name": "edit"},
-                "subjects": [{"kind": "User", "name": "zeabur:bob"}]}),
-            ));
-        });
-        let (status, refused) = apply(&app, &planned).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-        assert!(cluster.inspect(|s| s.writes.is_empty()).unwrap());
+    #[tokio::test]
+    async fn an_operator_that_may_exec_everywhere_does_not_keep_the_shell_closed() {
+        let cluster = cluster();
+        with_operator_exec(&cluster);
+        let app = app(&cluster);
+        let (_, applied) = opened(&app).await;
+        assert!(pod_of(&cluster, applied["pod"].as_str().unwrap()).is_some());
     }
 
     #[tokio::test]
@@ -293,6 +268,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_apply_refuses_a_write_a_node_shell_plan_does_not_make() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        let (_, planned) = plan(&app, &json!({"op": "open", "node": "vps-1"})).await;
+        let mut someone_elses = planned.clone();
+        let pod = someone_elses["writes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|w| w["target"]["kind"] == "Pod")
+            .unwrap();
+        pod["write"]["body"]["metadata"]["labels"]["zeabur.com/node-shell-person"] = json!("bob");
+        let (status, refused) = apply(&app, &someone_elses).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        let mut secret = planned.clone();
+        secret["writes"].as_array_mut().unwrap().push(json!({
+            "target": {"apiVersion": "v1", "kind": "Secret", "plural": "secrets",
+                "namespace": NAMESPACE, "name": "keys"},
+            "write": {"type": "create", "body": {"apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": "keys", "namespace": NAMESPACE}}}
+        }));
+        let (status, refused) = apply(&app, &secret).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        let mut two = planned.clone();
+        let first = two["writes"][1].clone();
+        two["writes"].as_array_mut().unwrap().push(first);
+        let (status, refused) = apply(&app, &two).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(cluster.inspect(|s| s.writes.is_empty()).unwrap());
+    }
+
+    #[tokio::test]
     async fn a_leftover_shell_is_removed_by_a_plan_of_its_own() {
         let cluster = cluster();
         let app = app(&cluster);
@@ -300,7 +307,7 @@ mod tests {
         let pod = applied["pod"].as_str().unwrap();
         let (status, planned) = plan(&app, &json!({"op": "remove", "pod": pod})).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
-        assert_eq!(planned["writes"][0]["action"], "delete");
+        assert_eq!(planned["writes"][0]["write"]["type"], "delete");
         assert_eq!(planned["node"], "vps-1");
         let (status, _) = apply(&app, &planned).await;
         assert_eq!(status, StatusCode::OK);
@@ -423,6 +430,30 @@ mod tests {
             .unwrap();
         output_until(&mut first, "still").await;
         assert!(pod_of(&cluster, &pod).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_node_shell_is_reported_when_it_is_ready_and_a_refused_one_is_not() {
+        let cluster = cluster();
+        let (used, seen) = recorder();
+        let router = TestApi::new(&cluster).with_used(used).router();
+        let (_, applied) = opened(&router).await;
+        let pod = applied["pod"].as_str().unwrap().to_owned();
+        start(&cluster, &pod);
+        let address = serve(router).await;
+        let path = format!("/api/v1/cluster/node-shells/{pod}/terminal");
+
+        cluster.update(|s| {
+            s.refused_rights.insert("create pods/exec".to_owned());
+        });
+        let mut socket = connect(address, &path).await;
+        assert_eq!(frame(&mut socket).await["type"], "error");
+        assert_eq!(taken(&seen), []);
+
+        cluster.update(|s| s.refused_rights.clear());
+        let mut socket = connect(address, &path).await;
+        assert_eq!(frame(&mut socket).await["type"], "ready");
+        assert_eq!(taken(&seen), [Feature::TerminalOpened]);
     }
 
     #[tokio::test]

@@ -1,4 +1,12 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "tests build JSON fixtures; the non-test build checks production code"
+    )
+)]
 
 mod diagnose;
 mod durability;
@@ -7,7 +15,9 @@ mod incident;
 mod rules;
 mod trace;
 
-pub use diagnose::{Namespace, RECENT, diagnose, missing_claim, shortage};
+pub use diagnose::{
+    Namespace, Owner, RECENT, before_ready, diagnose, failed_job_owners, missing_claim, shortage,
+};
 pub use durability::EphemeralData;
 pub use event::Event;
 pub use incident::{
@@ -16,11 +26,11 @@ pub use incident::{
 };
 pub use rules::{
     BUILTIN, ClusterTraits, DanglingRoute, HealthChecks, IngressClassFact, IngressToHttpRoute,
-    Input, NamespaceFact, RETIRED_INGRESS_CONTROLLERS, ResourceLimits, Rule, cluster_gaps,
-    evaluate, retired_classes,
+    Input, NamespaceFact, OpenStore, RETIRED_INGRESS_CONTROLLERS, ResourceLimits, Rule,
+    cluster_gaps, evaluate, pod_security_warn, retired_classes,
 };
 pub use trace::{
-    Certificates, Resolved, TraceInput, diagnoses as trace_diagnoses, ingress_addresses,
-    names_to_resolve, trace,
+    Certificate, Certificates, Challenge, Resolved, TraceInput, diagnoses as trace_diagnoses,
+    ingress_records, names_to_resolve, public_addresses, trace,
 };
 pub use zeabur_model::kernel::names::GatewayRef;

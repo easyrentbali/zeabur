@@ -1,16 +1,21 @@
 {
   "$schema": "https://raw.githubusercontent.com/fallow-rs/fallow/v3.33.1/schema.json",
-  "entry": ["e2e/**/*.ts", "orval.config.ts", "playwright*.config.ts", "scripts/*.ts"],
-  // unplugin-icons loads these by name; `~icons/…` is its virtual module.
+  // lint/ holds the oxlint rule that .oxlintrc.json loads.
+  "entry": ["e2e/**/*.ts", "orval.config.ts", "playwright*.config.ts", "scripts/*.ts", "lint/*.js"],
+  // scripts/icons.ts requires @svgr/plugin-jsx, which fallow does not follow; unplugin-icons loads
+  // the icon set by name; `~icons/…` is its virtual module.
   "ignoreDependencies": ["@svgr/plugin-jsx", "@iconify-json/ph", "~icons"],
   // zeabur.ts is generated, a function per operation. router.tsx loads each page with
   // lazyRouteComponent(() => import(…), "<name>"), which fallow does not follow.
   "ignoreExports": [
     { "file": "src/api/zeabur.ts", "exports": ["*"] },
-    { "file": "src/routes/account.tsx", "exports": ["AccountPage"] },
     { "file": "src/routes/cluster/backups.tsx", "exports": ["BackupsPage"] },
     { "file": "src/routes/cluster/components.tsx", "exports": ["ComponentsPage"] },
-    { "file": "src/routes/cluster/github-app.tsx", "exports": ["GitHubAppPage"] },
+    { "file": "src/routes/cluster/settings.tsx", "exports": ["ClusterSettingsPage"] },
+    {
+      "file": "src/routes/cluster/github-app.tsx",
+      "exports": ["GitHubAppPage", "GitHubAppContinuePage"]
+    },
     { "file": "src/routes/cluster/notifications.tsx", "exports": ["NotificationsPage"] },
     { "file": "src/routes/cluster/page.tsx", "exports": ["ClusterPage"] },
     { "file": "src/routes/database/page.tsx", "exports": ["DatabasePage"] },
@@ -26,13 +31,9 @@
     { "file": "src/routes/service/page.tsx", "exports": ["ServicePage"] },
     { "file": "src/routes/settings.tsx", "exports": ["SettingsPage"] }
   ],
-  // Generated files, the catalogs, which repeat the same keys in each language, and the shots,
-  // each a few steps of the same kind.
+  // Generated files and the catalogs, which repeat the same keys in each language.
   "duplicates": {
     "ignore": [
-      "e2e/shots/cover.ts",
-      "e2e/shots/docs.ts",
-      "e2e/shots/readme.ts",
       "src/api/zeabur.ts",
       "src/i18n/server/**",
       "src/i18n/en.ts",
@@ -44,6 +45,7 @@
   // Each layer imports only the layers below it.
   "boundaries": {
     "zones": [
+      { "name": "stores", "patterns": ["src/lib/stores.ts"] },
       { "name": "i18n", "patterns": ["src/i18n/**"] },
       { "name": "session", "patterns": ["src/auth/session.ts"] },
       { "name": "api", "patterns": ["src/api/**"] },
@@ -57,17 +59,34 @@
       { "name": "test-support", "patterns": ["src/test/**"] }
     ],
     "rules": [
-      { "from": "i18n", "allow": [] },
-      { "from": "session", "allow": ["i18n"] },
-      { "from": "api", "allow": ["session", "i18n"] },
-      { "from": "lib", "allow": ["api", "session", "i18n"] },
-      { "from": "auth", "allow": ["session", "api", "lib", "i18n"] },
-      { "from": "model", "allow": ["auth", "api", "lib", "i18n"] },
-      { "from": "components", "allow": ["model", "auth", "session", "api", "lib", "i18n"] },
-      { "from": "modules", "allow": ["components", "model", "auth", "api", "lib", "i18n"] },
+      { "from": "stores", "allow": [] },
+      { "from": "i18n", "allow": ["stores"] },
+      { "from": "session", "allow": ["i18n", "stores"] },
+      { "from": "api", "allow": ["session", "i18n", "stores"] },
+      { "from": "lib", "allow": ["api", "session", "i18n", "stores"] },
+      { "from": "auth", "allow": ["session", "api", "lib", "i18n", "stores"] },
+      { "from": "model", "allow": ["auth", "api", "lib", "i18n", "stores"] },
+      {
+        "from": "components",
+        "allow": ["model", "auth", "session", "api", "lib", "i18n", "stores"]
+      },
+      {
+        "from": "modules",
+        "allow": ["components", "model", "auth", "api", "lib", "i18n", "stores"]
+      },
       {
         "from": "routes",
-        "allow": ["modules", "components", "model", "auth", "session", "api", "lib", "i18n"]
+        "allow": [
+          "modules",
+          "components",
+          "model",
+          "auth",
+          "session",
+          "api",
+          "lib",
+          "i18n",
+          "stores"
+        ]
       },
       {
         "from": "app",
@@ -80,15 +99,17 @@
           "session",
           "api",
           "lib",
-          "i18n"
+          "i18n",
+          "stores"
         ]
       },
-      { "from": "test-support", "allow": [] }
+      { "from": "test-support", "allow": ["api", "i18n"] }
     ],
     "coverage": {
       "requireAllFiles": true,
       "allowUnmatched": [
         "e2e/**",
+        "lint/**",
         "scripts/**",
         "*.config.ts",
         "index.html",

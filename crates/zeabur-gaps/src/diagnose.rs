@@ -9,7 +9,9 @@
 //! since is not diagnosed. The kubelet resets a container's back-off once it "has executed for
 //! 10 minutes without any problems" [k8s-restart-policy]; Zeabur uses the same window
 //! ([`RECENT`]): a failure counts while the container is not ready, waits in
-//! `CrashLoopBackOff`, or ended within the window.
+//! `CrashLoopBackOff`, or ended within the window. An event about a pod from before its `Ready`
+//! condition last turned `True` ([`before_ready`]) is its start-up and is not diagnosed. A pod
+//! that is being deleted is a replica a release replaces and is not diagnosed.
 //!
 //! **Exit codes.** 126 and 127 are the shell's "not executable" and "command not found"
 //! [bash-exit-status]; 128 + n is death by signal n, so 137 is `SIGKILL` and 143 `SIGTERM`.
@@ -56,17 +58,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Pod, PodSpec, Probe};
 use k8s_openapi::jiff::{SignedDuration, Timestamp};
-use serde_json::Value;
 use zeabur_graph::{Snapshot, Workload, workloads};
+use zeabur_model::http_route::HttpRoute;
 use zeabur_model::{
-    ContainerStatusSummary, ContainerTermination, Diagnosis, DiagnosisKind, Health, Message,
-    Origin, PodSummary, Service, StatusWord, WorkloadKind,
+    ContainerStatusSummary, ContainerTermination, Diagnosis, DiagnosisGroup, DiagnosisKind,
+    Evidence, Health, Message, ObjectReference, PodSummary, Service, StatusWord, WorkloadKind,
 };
 
 use crate::event::Event;
 
 pub(crate) mod fault;
+mod job;
 pub(crate) mod traffic;
+
+use job::{JobFailure, Owners};
+pub use job::{Owner, failed_job_owners};
 
 /// How long after a failure it still counts, the kubelet's back-off reset window.
 pub const RECENT: SignedDuration = SignedDuration::from_mins(10);
@@ -79,8 +85,8 @@ const OUTPUT_LIMIT: usize = 200;
 /// `snapshot` is the namespace as read: its workloads' conditions and pod templates, its pods'
 /// scheduling, and the time of the read ([`Snapshot::now`]), which decides what is recent;
 /// without it every failure the status still shows counts. `events` are the project's events
-/// and `http_routes` its `HTTPRoutes`, as JSON (any order; those about other objects are
-/// ignored).
+/// and `http_routes` its `HTTPRoutes`. Both can be in any order. Those about other objects are
+/// ignored.
 ///
 /// Each call reads the whole namespace again. To diagnose more than one service of a namespace,
 /// read it once with [`Namespace::new`] and call [`Namespace::diagnose`] for each.
@@ -89,7 +95,7 @@ pub fn diagnose(
     service: &Service,
     snapshot: &Snapshot,
     events: &[Event],
-    http_routes: &[Value],
+    http_routes: &[HttpRoute],
 ) -> Vec<Diagnosis> {
     Namespace::new(snapshot, events, http_routes).diagnose(service)
 }
@@ -112,13 +118,15 @@ pub struct Namespace<'a> {
     jobs: BTreeMap<&'a str, &'a Job>,
     /// The events by the kind and name of the object they are about, in the order given.
     events: BTreeMap<&'a str, BTreeMap<&'a str, Vec<&'a Event>>>,
+    /// The objects that control Jobs, by API group, kind and name.
+    owners: Owners<'a>,
     traffic: traffic::Traffic<'a>,
 }
 
 impl<'a> Namespace<'a> {
     /// Reads `snapshot`, `events` and `http_routes` as [`diagnose`] takes them.
     #[must_use]
-    pub fn new(snapshot: &'a Snapshot, events: &'a [Event], http_routes: &'a [Value]) -> Self {
+    pub fn new(snapshot: &'a Snapshot, events: &'a [Event], http_routes: &'a [HttpRoute]) -> Self {
         let sorted = workloads(snapshot);
         let mut by_name: BTreeMap<WorkloadKind, BTreeMap<&str, Workload<'_>>> = BTreeMap::new();
         for &workload in &sorted {
@@ -158,7 +166,25 @@ impl<'a> Namespace<'a> {
             pods,
             jobs,
             events: by_object,
+            owners: BTreeMap::new(),
         }
+    }
+
+    /// Gives the objects that control the namespace's Jobs, so a failed Job's diagnosis can say
+    /// what its owner recorded.
+    #[must_use]
+    pub fn owners(mut self, owners: &'a [Owner]) -> Self {
+        for owner in owners {
+            self.owners
+                .entry((
+                    owner.group.as_str(),
+                    owner.kind.as_str(),
+                    owner.name.as_str(),
+                    owner.uid.as_str(),
+                ))
+                .or_insert(owner);
+        }
+        self
     }
 
     /// Says whether the namespace's Services could be listed; [`Namespace::new`] assumes they
@@ -189,10 +215,18 @@ impl<'a> Namespace<'a> {
             .get(&service.workload.kind)
             .and_then(|by_name| by_name.get(service.workload.name.as_str()))
             .copied();
-        for pod in &service.pods {
+        for pod in service.pods.iter().filter(|pod| !pod.terminating) {
             // What a `CreateContainerConfigError` in this pod already names as missing.
             let mut missing = BTreeSet::new();
-            let pod_events = self.events_about("Pod", &pod.name);
+            // Events before the pod last became Ready are its start-up, not its state.
+            let ready_since = self.pod(&pod.name).and_then(ready_since);
+            let pod_events: Vec<&Event> = self
+                .events_about("Pod", &pod.name)
+                .iter()
+                .copied()
+                .filter(|e| !before_ready(e.last_seen, ready_since))
+                .collect();
+            let pod_events = pod_events.as_slice();
             for status in &pod.container_statuses {
                 let image = service
                     .containers
@@ -203,7 +237,9 @@ impl<'a> Namespace<'a> {
                 runs_as_root(&mut found, pod, status);
                 missing.extend(config_missing(&mut found, pod, status));
                 if runs {
-                    run_failed(&mut found, pod, status, self.job_of(&pod.name));
+                    let job = self.job_of(&pod.name);
+                    let failure = job.and_then(|job| JobFailure::of(job, &self.owners));
+                    run_failed(&mut found, pod, status, job, failure.as_ref());
                 } else {
                     crash_loop(&mut found, service, pod, status, now);
                 }
@@ -230,9 +266,14 @@ impl<'a> Namespace<'a> {
                     .and_then(|p| p.spec.as_ref())
                     .or_else(|| workload.and_then(Workload::pod_spec))
             };
+            let failure = (service.workload.kind == WorkloadKind::Job)
+                .then(|| self.jobs.get(service.workload.name.as_str()))
+                .flatten()
+                .and_then(|job| JobFailure::of(job, &self.owners));
             diagnoses.push(unexplained(
                 service,
                 stuck,
+                failure.as_ref(),
                 |pod| self.events_about("Pod", pod),
                 spec,
             ));
@@ -296,7 +337,7 @@ struct Gathered {
     cause: Message,
     why: Message,
     fix: Message,
-    evidence: BTreeSet<Origin>,
+    evidence: BTreeSet<Evidence>,
     last: Option<Timestamp>,
 }
 
@@ -307,7 +348,7 @@ impl Found {
         container: &str,
         pod: &str,
         (cause, why, fix): (Message, Message, Message),
-        evidence: Vec<Origin>,
+        evidence: Vec<Evidence>,
         when: Option<Timestamp>,
     ) {
         let entry = self
@@ -347,23 +388,34 @@ impl Found {
                         .is_some_and(|passed| *passed > gathered.last))
             })
             .map(|((kind, container, _), gathered)| Diagnosis {
+                refused_port: refused_port(&gathered.cause),
                 kind,
                 container,
                 pods: gathered.pods.into_iter().collect(),
                 fault: fault::fault(kind, &gathered.cause),
+                remedy: fault::remedy(kind, &gathered.cause, &gathered.fix),
+                consequence: fault::consequence(kind, &gathered.cause),
+                group: DiagnosisGroup::of(kind, &gathered.cause),
                 cause: gathered.cause,
                 why: gathered.why,
                 fix: gathered.fix,
                 evidence: gathered.evidence.into_iter().collect(),
-                last_seen: gathered.last.map(|t| t.to_string()),
+                last_seen_at: gathered.last,
                 incident: None,
             })
             .collect()
     }
 }
 
-fn parse(time: Option<&str>) -> Option<Timestamp> {
-    time.and_then(|t| t.parse().ok())
+/// The port a failing readiness check was refused on, from the probe's output as the kubelet
+/// writes it: `dial tcp 10.42.0.7:8080: connect: connection refused`.
+fn refused_port(cause: &Message) -> Option<u16> {
+    if cause.key != "diagnosis.probeFailure.cause.readiness" {
+        return None;
+    }
+    let output = cause.params.get("output")?;
+    let (before, _) = output.split_once(": connect: connection refused")?;
+    before.rsplit_once(':')?.1.parse().ok()
 }
 
 fn recent(when: Option<Timestamp>, now: Option<Timestamp>) -> bool {
@@ -373,13 +425,13 @@ fn recent(when: Option<Timestamp>, now: Option<Timestamp>) -> bool {
     }
 }
 
-fn status_field(pod: &PodSummary, status: &ContainerStatusSummary, rest: &str) -> Origin {
+fn status_field(pod: &PodSummary, status: &ContainerStatusSummary, rest: &str) -> ObjectReference {
     let list = if status.init {
         "initContainerStatuses"
     } else {
         "containerStatuses"
     };
-    Origin::field(
+    ObjectReference::field(
         "Pod",
         &pod.name,
         format!("status.{list}[name={}].{rest}", status.name),
@@ -467,8 +519,8 @@ fn image_pull(
     let fix =
         Message::new(&format!("diagnosis.imagePull.fix.{class}")).with("container", &status.name);
     let why = Message::new("diagnosis.imagePull.why").with("container", &status.name);
-    let mut evidence = vec![status_field(pod, status, "state.waiting")];
-    evidence.extend(pulls.iter().map(|e| e.origin.clone()));
+    let mut evidence: Vec<Evidence> = vec![status_field(pod, status, "state.waiting").into()];
+    evidence.extend(pulls.iter().map(|e| e.origin.clone().into()));
     let when = pulls.iter().filter_map(|e| e.last_seen).max();
     found.add(
         DiagnosisKind::ImagePull,
@@ -516,7 +568,7 @@ fn memory_limit<'a>(service: &'a Service, container: &str) -> Option<&'a str> {
         .iter()
         .find(|c| c.name == container)
         .and_then(|c| c.resources.as_ref())
-        .and_then(|r| r.limits.memory.as_deref())
+        .and_then(|r| r.limits.get("memory"))
 }
 
 fn out_of_memory(
@@ -551,7 +603,7 @@ fn out_of_memory(
             status_field(pod, status, &format!("{field}.reason"))
                 .with_value(termination.reason.clone().unwrap_or_default()),
         ],
-        parse(termination.finished.as_deref()),
+        termination.finished_at,
     );
 }
 
@@ -584,7 +636,7 @@ fn crash_loop(
         .waiting
         .as_ref()
         .is_some_and(|w| w.reason.as_deref() == Some("CrashLoopBackOff"));
-    let when = parse(last.finished.as_deref());
+    let when = last.finished_at;
     if status.restarts < 1 {
         return;
     }
@@ -659,13 +711,14 @@ fn run_failed(
     pod: &PodSummary,
     status: &ContainerStatusSummary,
     job: Option<&Job>,
+    failure: Option<&JobFailure<'_>>,
 ) {
     let (field, termination) = match (&status.terminated, &status.last_termination) {
         (Some(t), _) => ("state.terminated", t),
         (None, Some(t)) => ("lastState.terminated", t),
         (None, None) => return,
     };
-    let when = parse(termination.finished.as_deref());
+    let when = termination.finished_at;
     if termination.exit_code == 0 {
         let passed = found.succeeded.entry(status.name.clone()).or_insert(when);
         *passed = (*passed).max(when);
@@ -692,23 +745,30 @@ fn run_failed(
     })
     .with("container", &status.name)
     .with("exitCode", termination.exit_code.to_string());
+    if let Some(output) = termination.message.as_deref().filter(|m| !m.is_empty()) {
+        why = why.with("output", truncate(output));
+    }
     let mut evidence = vec![
         status_field(pod, status, &format!("{field}.exitCode"))
             .with_value(termination.exit_code.to_string()),
     ];
+    if let Some(failure) = failure {
+        why = failure.says(why);
+        evidence.extend(failure.evidence());
+    }
     if let Some(job) = job {
         let name = job.metadata.name.as_deref().unwrap_or_default();
         if let Some(limit) = job.spec.as_ref().and_then(|s| s.backoff_limit) {
             why = why.with("backoffLimit", limit.to_string());
             cause = cause.with("backoffLimit", limit.to_string());
             evidence.push(
-                Origin::field("Job", name, "spec.backoffLimit".to_owned())
+                ObjectReference::field("Job", name, "spec.backoffLimit".to_owned())
                     .with_value(limit.to_string()),
             );
         }
         if gave_up {
             evidence.push(
-                Origin::field("Job", name, "status.conditions[type=Failed]".to_owned())
+                ObjectReference::field("Job", name, "status.conditions[type=Failed]".to_owned())
                     .with_value("BackoffLimitExceeded"),
             );
         }
@@ -793,6 +853,29 @@ fn with_timing(why: Message, probe: &Probe) -> Message {
         .with("total", (i64::from(every) * i64::from(times)).to_string())
 }
 
+/// When `pod` last became Ready, while it is Ready: its `Ready` condition's
+/// `lastTransitionTime`.
+fn ready_since(pod: &Pod) -> Option<Timestamp> {
+    pod.status
+        .as_ref()?
+        .conditions
+        .iter()
+        .flatten()
+        .find(|c| c.type_ == "Ready" && c.status == "True")?
+        .last_transition_time
+        .as_ref()
+        .map(|t| t.0)
+}
+
+/// Whether an event about a pod, seen at `seen`, is from before the pod became Ready at `since`.
+///
+/// Such an event is the pod's start-up, not its state. `lastTransitionTime` has whole seconds,
+/// so an event within that second counts as before.
+#[must_use]
+pub fn before_ready(seen: Option<Timestamp>, since: Option<Timestamp>) -> bool {
+    since.is_some_and(|since| seen.is_none_or(|seen| seen.as_second() <= since.as_second()))
+}
+
 fn probe_failures(
     found: &mut Found,
     pod: &PodSummary,
@@ -830,7 +913,7 @@ fn probe_failures(
             &container,
             &pod.name,
             (cause, why, fix),
-            vec![event.origin.clone()],
+            vec![event.origin.clone().into()],
             event.last_seen,
         );
     }
@@ -896,9 +979,9 @@ fn config_missing(
         message
     };
     let why = Message::new("diagnosis.configMissing.why").with("container", &status.name);
-    let mut evidence = vec![status_field(pod, status, "state.waiting")];
+    let mut evidence: Vec<Evidence> = vec![status_field(pod, status, "state.waiting").into()];
     if let Some((kind, name, _)) = missing {
-        evidence.push(Origin::object(kind, name));
+        evidence.push(ObjectReference::object(kind, name).into());
     }
     found.add(
         DiagnosisKind::ConfigMissing,
@@ -974,7 +1057,10 @@ fn volume_missing(
                 sentence("diagnosis.configMissing.why.volume"),
                 sentence("diagnosis.configMissing.fix.volume"),
             ),
-            vec![event.origin.clone(), Origin::object(kind, name)],
+            vec![
+                event.origin.clone().into(),
+                ObjectReference::object(kind, name).into(),
+            ],
             event.last_seen,
         );
     }
@@ -1052,11 +1138,14 @@ fn unschedulable(found: &mut Found, service: &Service, pods: Vec<&Pod>) {
             "",
             pod_name,
             (cause, why, fix),
-            vec![Origin::field(
-                "Pod",
-                pod_name,
-                "status.conditions[type=PodScheduled]".to_owned(),
-            )],
+            vec![
+                ObjectReference::field(
+                    "Pod",
+                    pod_name,
+                    "status.conditions[type=PodScheduled]".to_owned(),
+                )
+                .into(),
+            ],
             condition.last_transition_time.as_ref().map(|t| t.0),
         );
     }
@@ -1077,7 +1166,7 @@ fn quota_of(message: &str) -> Option<&str> {
 /// A quota that refuses the workload's pods; `events` are those about the workload.
 fn quota_blocked(found: &mut Found, workload: Workload<'_>, events: &[&Event]) {
     let (kind, name) = (workload.kind().as_str(), workload.name());
-    let mut add = |message: &str, evidence: Origin, when: Option<Timestamp>| {
+    let mut add = |message: &str, evidence: ObjectReference, when: Option<Timestamp>| {
         let Some(quota) = quota_of(message) else {
             return;
         };
@@ -1093,7 +1182,10 @@ fn quota_blocked(found: &mut Found, workload: Workload<'_>, events: &[&Event]) {
             "",
             "",
             (cause, why, fix),
-            vec![evidence, Origin::object("ResourceQuota", quota)],
+            vec![
+                evidence.into(),
+                ObjectReference::object("ResourceQuota", quota).into(),
+            ],
             when,
         );
     };
@@ -1106,7 +1198,7 @@ fn quota_blocked(found: &mut Found, workload: Workload<'_>, events: &[&Event]) {
         {
             add(
                 condition.message.as_deref().unwrap_or_default(),
-                Origin::field(
+                ObjectReference::field(
                     kind,
                     name,
                     "status.conditions[type=ReplicaFailure]".to_owned(),
@@ -1158,7 +1250,7 @@ fn runs_as_root(found: &mut Found, pod: &PodSummary, status: &ContainerStatusSum
             sentence("diagnosis.podSecurity.why.runAsNonRoot"),
             sentence(&format!("diagnosis.podSecurity.fix.{fix}")),
         ),
-        vec![status_field(pod, status, "state.waiting")],
+        vec![status_field(pod, status, "state.waiting").into()],
         None,
     );
 }
@@ -1179,7 +1271,7 @@ fn pod_security_of(message: &str) -> Option<(&str, &str)> {
 /// Pod Security admission refusing the workload's pods; `events` are those about the workload.
 fn pod_security_refused(found: &mut Found, workload: Workload<'_>, events: &[&Event]) {
     let name = workload.name();
-    let mut add = |message: &str, evidence: Origin, when: Option<Timestamp>| {
+    let mut add = |message: &str, evidence: ObjectReference, when: Option<Timestamp>| {
         let Some((level, breaks)) = pod_security_of(message) else {
             return;
         };
@@ -1199,7 +1291,7 @@ fn pod_security_refused(found: &mut Found, workload: Workload<'_>, events: &[&Ev
             "",
             "",
             (cause, why, fix),
-            vec![evidence],
+            vec![evidence.into()],
             when,
         );
     };
@@ -1212,7 +1304,7 @@ fn pod_security_refused(found: &mut Found, workload: Workload<'_>, events: &[&Ev
         {
             add(
                 condition.message.as_deref().unwrap_or_default(),
-                Origin::field(
+                ObjectReference::field(
                     "Deployment",
                     name,
                     "status.conditions[type=ReplicaFailure]".to_owned(),
@@ -1281,6 +1373,7 @@ fn readiness(spec: &PodSpec, container: &str) -> Option<String> {
 fn unexplained<'e, 's>(
     service: &Service,
     stuck: bool,
+    failure: Option<&JobFailure<'_>>,
     events: impl Fn(&str) -> &'e [&'e Event],
     spec: impl Fn(&str) -> Option<&'s PodSpec>,
 ) -> Diagnosis {
@@ -1306,9 +1399,9 @@ fn unexplained<'e, 's>(
     let mut fix = Message::new(&format!("diagnosis.unexplained.fix.{variant}"))
         .with("service", name)
         .with("stuck", stuck.to_string());
-    let mut evidence: Vec<Origin> = affected
+    let mut evidence: Vec<Evidence> = affected
         .iter()
-        .map(|pod| Origin::field("Pod", &pod.name, "status".to_owned()))
+        .map(|pod| ObjectReference::field("Pod", &pod.name, "status".to_owned()).into())
         .collect();
     let mut why = Message::new("diagnosis.unexplained.why.noEvent");
     let mut last_seen = None;
@@ -1322,16 +1415,28 @@ fn unexplained<'e, 's>(
         {
             cause = cause.with("check", check);
         }
-        let newest = events(&pod.name)
+    }
+    let newest = first.and_then(|pod| {
+        events(&pod.name)
             .iter()
-            .max_by_key(|e| (e.kind == "Warning", e.last_seen));
+            .max_by_key(|e| (e.kind == "Warning", e.last_seen))
+    });
+    if let Some(failure) = failure {
+        why = failure.why("diagnosis.unexplained.why.jobFailed");
+        evidence.extend(failure.evidence());
+        last_seen = failure.since();
         if let Some(event) = newest {
-            why = Message::new("diagnosis.unexplained.why.event")
+            why = why
                 .with("event", &event.reason)
                 .with("note", truncate(&event.note));
-            evidence.push(event.origin.clone());
-            last_seen = event.last_seen;
+            evidence.push(event.origin.clone().into());
         }
+    } else if let Some(event) = newest {
+        why = Message::new("diagnosis.unexplained.why.event")
+            .with("event", &event.reason)
+            .with("note", truncate(&event.note));
+        evidence.push(event.origin.clone().into());
+        last_seen = event.last_seen;
     }
     if let Some(container) = container {
         cause = cause.with("container", container);
@@ -1342,18 +1447,58 @@ fn unexplained<'e, 's>(
     if stuck {
         why = why.with("serving", serving.to_string());
     }
+    let fix = if failure.is_some() {
+        Message::new("diagnosis.unexplained.fix.jobFailed")
+    } else {
+        concrete_fix(&why, state, name).unwrap_or(fix)
+    };
     Diagnosis {
         kind: DiagnosisKind::Unexplained,
         container: container.unwrap_or_default().to_owned(),
         pods: affected.iter().map(|pod| pod.name.clone()).collect(),
         fault: fault::fault(DiagnosisKind::Unexplained, &cause),
+        remedy: fault::remedy(DiagnosisKind::Unexplained, &cause, &fix),
+        consequence: false,
+        group: DiagnosisGroup::of(DiagnosisKind::Unexplained, &cause),
         cause,
         why,
         fix,
         evidence,
-        last_seen: last_seen.map(|t| t.to_string()),
+        last_seen_at: last_seen,
         incident: None,
+        refused_port: None,
     }
+}
+
+/// A step to take, with its cost, where the fallback's fix only says where to look: a volume
+/// that the replica being replaced still holds, a container stopped for its memory, or a replica
+/// that its node evicted. `why` names the newest event and `reason` the container's state.
+fn concrete_fix(why: &Message, reason: Option<&str>, service: &str) -> Option<Message> {
+    let event = why.params.get("event").map(String::as_str);
+    let note = why.params.get("note").map_or("", String::as_str);
+    if event == Some("FailedAttachVolume") && note.contains("Multi-Attach") {
+        return Some(
+            Message::new("diagnosis.unexplained.fix.multiAttach").with("service", service),
+        );
+    }
+    if reason == Some("OOMKilled") {
+        return Some(Message::new("diagnosis.unexplained.fix.outOfMemory"));
+    }
+    if reason != Some("Evicted") && event != Some("Evicted") {
+        return None;
+    }
+    let note = note.to_ascii_lowercase();
+    let short = if ["ephemeral-storage", "nodefs", "imagefs", "disk"]
+        .iter()
+        .any(|word| note.contains(word))
+    {
+        "evictedDisk"
+    } else if note.contains("memory") {
+        "evictedMemory"
+    } else {
+        "evicted"
+    };
+    Some(Message::new(&format!("diagnosis.unexplained.fix.{short}")))
 }
 
 #[cfg(test)]
@@ -1524,5 +1669,71 @@ mod tests {
         let cut = truncate(&long);
         assert_eq!(cut.chars().count(), OUTPUT_LIMIT + 1);
         assert!(cut.ends_with('…'));
+    }
+
+    #[test]
+    fn a_refused_readiness_check_names_its_port() {
+        let cause = |key: &str, output: &str| Message::new(key).with("output", output);
+        let readiness = "diagnosis.probeFailure.cause.readiness";
+        assert_eq!(
+            refused_port(&cause(
+                readiness,
+                "Get \"http://10.42.0.7:8080/\": dial tcp 10.42.0.7:8080: connect: connection refused"
+            )),
+            Some(8080)
+        );
+        assert_eq!(
+            refused_port(&cause(readiness, "HTTP probe failed with statuscode: 503")),
+            None
+        );
+        assert_eq!(
+            refused_port(&cause(
+                "diagnosis.probeFailure.cause.liveness",
+                "dial tcp 10.42.0.7:8080: connect: connection refused"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn the_fallback_says_the_concrete_fix_its_event_or_state_allows() {
+        let event = |reason: &str, note: &str| {
+            Message::new("diagnosis.unexplained.why.event")
+                .with("event", reason)
+                .with("note", note)
+        };
+        let key = |why: &Message, reason: Option<&str>| {
+            concrete_fix(why, reason, "web").map(|fix| fix.key)
+        };
+        let held = concrete_fix(
+            &event(
+                "FailedAttachVolume",
+                "Multi-Attach error for volume \"pvc-1\"",
+            ),
+            None,
+            "web",
+        )
+        .unwrap();
+        assert_eq!(held.key, "diagnosis.unexplained.fix.multiAttach");
+        assert_eq!(held.params.get("service").map(String::as_str), Some("web"));
+        let quiet = Message::new("diagnosis.unexplained.why.noEvent");
+        assert_eq!(
+            key(&quiet, Some("OOMKilled")).as_deref(),
+            Some("diagnosis.unexplained.fix.outOfMemory")
+        );
+        let evicted = |note: &str| key(&event("Evicted", note), None);
+        assert_eq!(
+            evicted("The node was low on resource: ephemeral-storage.").as_deref(),
+            Some("diagnosis.unexplained.fix.evictedDisk")
+        );
+        assert_eq!(
+            evicted("The node was low on resource: memory.").as_deref(),
+            Some("diagnosis.unexplained.fix.evictedMemory")
+        );
+        assert_eq!(
+            key(&quiet, Some("Evicted")).as_deref(),
+            Some("diagnosis.unexplained.fix.evicted")
+        );
+        assert_eq!(key(&event("BackOff", "Back-off"), Some("Error")), None);
     }
 }

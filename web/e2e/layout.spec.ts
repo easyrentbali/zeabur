@@ -1,6 +1,8 @@
 import type { Locator, Page } from "@playwright/test"
 
+import { answer, change } from "./api.ts"
 import { expect, test } from "./fixtures.ts"
+import { present } from "./present.ts"
 
 // The page's frame and edges. Runs where ui.spec.ts runs, with its variables, and:
 //
@@ -92,7 +94,7 @@ for (const width of [390, 1440]) {
     const space = await page.locator("main").evaluate(
       (main, panel) => {
         main.scrollTop = main.scrollHeight
-        return main.getBoundingClientRect().bottom - panel!.getBoundingClientRect().bottom
+        return main.getBoundingClientRect().bottom - panel.getBoundingClientRect().bottom
       },
       await panel.elementHandle(),
     )
@@ -112,7 +114,7 @@ for (const width of [1440, 1960]) {
     await expect(panel).toBeVisible()
     await expect(panel).not.toHaveCSS("translate", /%/)
     const box = async (locator: Locator) => {
-      const rect = (await locator.boundingBox())!
+      const rect = present(await locator.boundingBox())
       return { left: Math.round(rect.x), right: Math.round(rect.x + rect.width) }
     }
     const sheet = await box(panel)
@@ -127,7 +129,7 @@ for (const width of [1440, 1960]) {
 }
 
 test("every settings card starts its values at one left edge", async ({ page }) => {
-  await page.goto("/settings")
+  await page.goto("/cluster/settings")
   const cards = page.locator("main section")
   await expect(
     page.getByRole("region", { name: "Usage history" }).locator("dd").first(),
@@ -146,23 +148,30 @@ test("every settings card starts its values at one left edge", async ({ page }) 
 test.describe("in a project with many services", () => {
   test.skip(!crowded, "ZEABUR_E2E_CROWDED is not set")
 
-  for (const width of widths) {
-    test(`the document never scrolls, only the sidebar and main do, at ${width}px`, async ({
+  for (const width of [...widths, 1960]) {
+    test(`the document never scrolls, only the sidebar, the services and main do, at ${width}px`, async ({
       page,
     }) => {
       await page.setViewportSize({ width, height: 800 })
       await page.goto(`/projects/${encodeURIComponent(crowded)}?view=list`)
       await expect(services(page)).toBeVisible()
       const documentHeight = () =>
-        page.evaluate(() => [document.scrollingElement!.scrollHeight, window.innerHeight])
+        page.evaluate(() => [
+          (document.scrollingElement ?? document.documentElement).scrollHeight,
+          window.innerHeight,
+        ])
       const [height, inner] = await documentHeight()
       expect(height).toBe(inner)
       expect(await mainOverflows(page)).toBe(false)
 
-      const main = page.locator("main")
-      await main.hover()
+      // A table scrolls inside its own frame; a phone lists the first few services, and all of
+      // them in the page, which main scrolls.
+      let scroller = page.locator("main")
+      if (width < 768) await page.getByRole("button", { name: /^Show all/ }).click()
+      else scroller = services(page).locator("..")
+      await scroller.hover()
       await page.mouse.wheel(0, 2000)
-      await expect.poll(() => main.evaluate((m) => m.scrollTop)).toBeGreaterThan(0)
+      await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
       expect(await page.evaluate(() => window.scrollY)).toBe(0)
 
       if (width < 768) return
@@ -225,24 +234,20 @@ for (const width of [1440, 390, 1960]) {
 }
 
 test("the account card's lines share one left edge", async ({ page }) => {
-  await page.route("**/api/v1/session", (route) => route.fulfill({ json: { signsIn: true } }))
-  await page.route("**/api/v1/whoami", (route) =>
-    route.fulfill({
-      json: {
-        username: "zeabur:ada.lovelace.with.a.rather.long.address@example.com",
-        groups: ["system:authenticated"],
-      },
-    }),
-  )
-  await page.route("**/api/v1/cluster", (route) =>
-    route.fulfill({
-      json: {
-        name: "zeabur-l2",
-        nameSource: "install",
-        kubernetesVersion: "v1.36.5+k3s1",
-      },
-    }),
-  )
+  await answer(page, "getSession", [], { signsIn: true })
+  await answer(page, "getWhoAmI", [], {
+    username: "zeabur:ada.lovelace.with.a.rather.long.address@example.com",
+    displayName: "ada.lovelace.with.a.rather.long.address@example.com",
+    groups: ["system:authenticated"],
+    member: true,
+    admin: false,
+  })
+  await change(page, "getCluster", [], (cluster) => ({
+    ...cluster,
+    name: "zeabur-l2",
+    nameSource: "install" as const,
+    kubernetesVersion: "v1.36.5+k3s1",
+  }))
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto("/")
   const card = page

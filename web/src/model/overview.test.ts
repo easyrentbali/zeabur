@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test"
 
 import type { Schemas } from "@/api/client"
 import { en } from "@/i18n/en"
-import { concreteFix, eventWord, explainedBy, overviewOf, suggestionsOf } from "@/model/overview"
+import { eventWord, explainedBy, overviewOf, suggestionsOf, warningsAbout } from "@/model/overview"
 import type { Event } from "@/model/service"
+import { gap as gapOf, origin } from "@/test/fixtures"
 
 type Diagnosis = Schemas.Diagnosis
 type Rollout = Schemas.RolloutProgress
@@ -15,11 +16,14 @@ const diagnosis = (
   more: Partial<Diagnosis> = {},
 ): Diagnosis => ({
   kind,
+  group: { key: kind },
   cause: { key: `diagnosis.${kind}.cause.${cause}` },
   why: { key: "w" },
   fix: { key: "f" },
   evidence: [],
+  fault: { layer: "configuration", fixer: "you" },
   pods: [],
+  remedy: "readEvents",
   ...more,
 })
 
@@ -27,7 +31,7 @@ const imagePull = diagnosis("imagePull", "notFound", {
   pods: ["web-1"],
   evidence: [{ kind: "Event", name: "b1" }],
 })
-const noReady = diagnosis("unreachable", "noReadyEndpoints")
+const noReady = diagnosis("unreachable", "noReadyEndpoints", { consequence: true })
 
 const hop = (step: Schemas.HopStep, status: Schemas.HopStatus): Schemas.Hop => ({
   step,
@@ -74,7 +78,7 @@ const rollout = (more: Partial<Rollout>): Rollout => ({
   oldReady: 1,
   revision: 5,
   evidence: [],
-  unreadable: [],
+  errors: [],
   ...more,
 })
 
@@ -89,13 +93,11 @@ describe("a service's overview", () => {
     expect(o.causes).toStrictEqual([imagePull])
     expect(o.waiting.get("blog.example.com")).toBe("cause")
     expect(o.waiting.get("web.blog.svc.cluster.local")).toBe("cause")
-    expect(o.alsoDown).toStrictEqual({ domains: ["blog.example.com"], private: true })
   })
 
   test("keeps no ready replica as the cause when nothing else explains it", () => {
     const o = overviewOf({ diagnoses: [noReady], stopped: false }, undefined, [privateAddress], [])
     expect(o.causes).toStrictEqual([noReady])
-    expect(o.alsoDown).toStrictEqual({ domains: [], private: true })
   })
 
   test("leaves an address red when its own hop fails", () => {
@@ -105,13 +107,29 @@ describe("a service's overview", () => {
     ])
     const o = overviewOf({ diagnoses: [imagePull], stopped: false }, undefined, [wrongPort], [])
     expect(o.waiting.size).toBe(0)
-    expect(o.alsoDown).toBeUndefined()
   })
 
   test("says an address of a service scaled to zero waits for it, without a cause", () => {
     const o = overviewOf({ diagnoses: [], stopped: true }, undefined, [privateAddress], [])
     expect(o.waiting.get("web.blog.svc.cluster.local")).toBe("stopped")
-    expect(o.alsoDown).toBeUndefined()
+  })
+
+  test("an address the cluster could not check waits while no replica is ready", () => {
+    const unverified = route("domain", "blog.example.com", [hop("dns", "unknown")], "unknown")
+    const o = overviewOf(
+      { diagnoses: [], stopped: false, replicas: { desired: 1, ready: 0 } },
+      undefined,
+      [unverified],
+      [],
+    )
+    expect(o.waiting.get("blog.example.com")).toBe("noReplica")
+    const some = overviewOf(
+      { diagnoses: [], stopped: false, replicas: { desired: 2, ready: 1 } },
+      undefined,
+      [unverified],
+      [],
+    )
+    expect(some.waiting.size).toBe(0)
   })
 
   test("without a diagnosis or a known reason, an address stays not reachable", () => {
@@ -131,14 +149,22 @@ describe("a rollout on the overview", () => {
     expect(shown(undefined)).toStrictEqual({ as: "none" })
   })
 
-  test("joins the cause it waits on, and is stuck when that cause never passes", () => {
-    expect(shown(rollout({}), [imagePull])).toStrictEqual({ as: "line", stuck: true })
+  test("joins the cause it waits on, and is stuck when the server says so", () => {
+    expect(shown(rollout({}), [imagePull])).toStrictEqual({ as: "line", label: "waits" })
     expect(shown(rollout({ status: "stuck" }), [imagePull])).toStrictEqual({
       as: "line",
-      stuck: true,
+      label: "stuck",
     })
-    const probe = diagnosis("probeFailure", "readiness")
-    expect(shown(rollout({}), [probe])).toStrictEqual({ as: "line", stuck: false })
+  })
+
+  test("of a StatefulSet or DaemonSet is never a stuck Deployment", () => {
+    for (const kind of ["StatefulSet", "DaemonSet"] as const) {
+      const workload = { kind, name: "db" }
+      const notReady = rollout({ workload, status: "stuck", reason: "notReady" })
+      expect(shown(notReady, [imagePull])).toStrictEqual({ as: "line", label: "notReady" })
+      const crashing = rollout({ workload, status: "stuck", reason: "crashLoop" })
+      expect(shown(crashing, [imagePull])).toStrictEqual({ as: "line", label: "waits" })
+    }
   })
 
   test("says nothing of its own when no release is under way", () => {
@@ -201,12 +227,12 @@ describe("warnings on the overview", () => {
 
 describe("a project's suggestions", () => {
   const gap = (key: string, kind: string, name: string, container = name) =>
-    ({
+    gapOf({
       rule: key.split(".")[1],
       severity: "warning",
-      subject: { kind, name },
+      subject: origin(kind, name),
       message: { key, params: { container } },
-    }) as unknown as Schemas.Gap
+    })
 
   test("services without a traffic check fold into one row after the others", () => {
     const backups = gap("gap.volumeWithoutBackup", "PersistentVolumeClaim", "data-db-0")
@@ -236,58 +262,14 @@ describe("a project's suggestions", () => {
   })
 })
 
-describe("concreteFix", () => {
-  const waiting = (why: Record<string, string>, reason = "ContainerCreating") =>
-    diagnosis("unexplained", "waiting", {
-      cause: {
-        key: "diagnosis.unexplained.cause.waiting",
-        params: { service: "gateway", reason },
-      },
-      why: { key: "diagnosis.unexplained.why.event", params: why },
-      fix: { key: "diagnosis.unexplained.fix.waiting" },
-    })
+describe("the warnings on a map node", () => {
+  const gap = (severity: Schemas.Gap["severity"], kind: string, name: string) =>
+    gapOf({ severity, subject: origin(kind, name), rule: "r" })
 
-  test("keeps the API's fix where it has nothing more concrete", () => {
-    expect(concreteFix(imagePull)).toBe(imagePull)
-    const other = waiting({ event: "FailedMount", note: "timed out" })
-    expect(concreteFix(other)).toBe(other)
-  })
-
-  test("a volume still held by the old replica names the strategy to change", () => {
-    const d = waiting({
-      event: "FailedAttachVolume",
-      note: 'Multi-Attach error for volume "pvc-3f1c" Volume is already used by pod(s) gateway-old',
-    })
-    expect(concreteFix(d).fix).toEqual({ key: "fix.multiAttach", params: { service: "gateway" } })
-    expect(en["sentence.fix.multiAttach"]({ service: "gateway" })).toContain("Recreate")
-  })
-
-  test("running out of memory points to the maximum and to Usage", () => {
-    const limited = diagnosis("outOfMemory", "limit", {
-      why: { key: "diagnosis.outOfMemory.why.limit", params: { limit: "512Mi" } },
-      fix: { key: "diagnosis.outOfMemory.fix.limit" },
-    })
-    expect(concreteFix(limited).fix).toEqual({
-      key: "fix.outOfMemory",
-      params: { limit: "512Mi" },
-    })
-    const unlimited = diagnosis("outOfMemory", "noLimit", {
-      fix: { key: "diagnosis.outOfMemory.fix.noLimit" },
-    })
-    expect(concreteFix(unlimited)).toBe(unlimited)
-    expect(concreteFix(waiting({}, "OOMKilled")).fix.key).toBe("fix.outOfMemory")
-  })
-
-  test("an eviction says which resource ran short", () => {
-    const evicted = (note: string) => concreteFix(waiting({ event: "Evicted", note })).fix.key
-    expect(evicted("The node was low on resource: ephemeral-storage.")).toBe("fix.evicted.disk")
-    expect(evicted("The node was low on resource: memory.")).toBe("fix.evicted.memory")
-    expect(evicted("")).toBe("fix.evicted")
-  })
-
-  test("the Overview shows every cause with its concrete fix", () => {
-    const held = waiting({ event: "FailedAttachVolume", note: "Multi-Attach error" })
-    const o = overviewOf({ diagnoses: [held, imagePull], stopped: false }, undefined, [], [])
-    expect(o.causes.map((d) => d.fix.key)).toEqual(["fix.multiAttach", "f"])
+  test("are the warnings about that object, not its advice or another object's", () => {
+    const db = gap("warning", "Cluster", "pg")
+    const gaps = [db, gap("advice", "Cluster", "pg"), gap("warning", "Cluster", "other")]
+    expect(warningsAbout(gaps, { kind: "Cluster", name: "pg" })).toStrictEqual([db])
+    expect(warningsAbout(gaps, { kind: "Deployment", name: "pg" })).toStrictEqual([])
   })
 })

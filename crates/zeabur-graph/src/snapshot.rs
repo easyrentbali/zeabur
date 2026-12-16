@@ -3,13 +3,16 @@
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
+use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::{
     ConfigMap, PersistentVolumeClaim, Pod, Secret, Service as KubeService,
 };
 use k8s_openapi::api::networking::v1::Ingress;
+use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::jiff::Timestamp;
+use zeabur_model::readiness::GenericStatus;
 
 /// The objects of one namespace, as read with a person's credential.
 ///
@@ -49,9 +52,69 @@ pub struct Snapshot {
     pub persistent_volume_claims: Vec<PersistentVolumeClaim>,
     /// The Ingresses.
     pub ingresses: Vec<Ingress>,
+    /// The `HorizontalPodAutoscalers`.
+    pub horizontal_pod_autoscalers: Vec<HorizontalPodAutoscaler>,
+    /// The `PodDisruptionBudgets`.
+    pub pod_disruption_budgets: Vec<PodDisruptionBudget>,
+    /// Objects of other kinds, such as custom resources, by metadata alone.
+    pub others: Vec<OtherObject>,
+    /// The objects of the kinds the catalog declares a placement for
+    /// ([`crate::placement::place`]), in full.
+    pub declared: Vec<DeclaredObject>,
+    /// The owners of other kinds that the objects above name, and their owners in turn, as
+    /// whoever builds the snapshot found them through discovery.
+    pub owners: Vec<OwnerObject>,
     /// When the objects were read. It decides whether a container's last crash is recent (see
     /// [`crate::failing`]); without it only the reasons the kubelet reports count.
     pub now: Option<Timestamp>,
+}
+
+/// An object of a kind the snapshot does not hold, named as a controller by one it does.
+#[derive(Debug, Clone, Default)]
+pub struct OwnerObject {
+    /// Its `apiVersion`, at the version the cluster serves.
+    pub api_version: String,
+    /// Its kind.
+    pub kind: String,
+    /// Its plural resource name.
+    pub resource: String,
+    /// Its metadata. For one that could not be read: the namespace, and the name and UID its
+    /// dependents name.
+    pub metadata: ObjectMeta,
+    /// The fields of its `status` that kstatus reads; `None` when it could not be read.
+    pub status: Option<GenericStatus>,
+}
+
+/// An object of a kind the catalog declares a placement for.
+#[derive(Debug, Clone, Default)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "an object of a kind the catalogue declares, read only at the paths it names"
+)]
+pub struct DeclaredObject {
+    /// Its `apiVersion`, as read.
+    pub api_version: String,
+    /// Its kind.
+    pub kind: String,
+    /// Its metadata.
+    pub metadata: ObjectMeta,
+    /// The fields of its `status` that kstatus reads.
+    pub status: GenericStatus,
+    /// The object as kube-apiserver sent it, for the fields a declaration names.
+    ///
+    /// Edge: an object of a kind the catalogue declares, read only at the paths it names.
+    pub object: serde_json::Value,
+}
+
+/// An object of a kind the snapshot has no list for.
+#[derive(Debug, Clone, Default)]
+pub struct OtherObject {
+    /// Its `apiVersion`.
+    pub api_version: String,
+    /// Its kind.
+    pub kind: String,
+    /// Its metadata.
+    pub metadata: ObjectMeta,
 }
 
 /// The name of an object, empty when it has none (kube-apiserver never returns such an
@@ -65,9 +128,16 @@ impl Snapshot {
     /// values, keeping only how many keys it holds. `Ok(false)` for a kind a snapshot does not
     /// hold (an `Event`, an `HTTPRoute`), which is left to the caller.
     ///
+    /// Edge: `object` is a wire object of any kind, the cluster reader's answer.
+    ///
     /// # Errors
     ///
     /// When `object` is not an object of its kind.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "`object` is a wire object of any kind, the cluster reader's answer"
+    )]
     pub fn insert(&mut self, object: serde_json::Value) -> Result<bool, serde_json::Error> {
         use serde_json::from_value;
         let kind = object
@@ -85,6 +155,8 @@ impl Snapshot {
             "ConfigMap" => self.config_maps.push(from_value(object)?),
             "PersistentVolumeClaim" => self.persistent_volume_claims.push(from_value(object)?),
             "Ingress" => self.ingresses.push(from_value(object)?),
+            "HorizontalPodAutoscaler" => self.horizontal_pod_autoscalers.push(from_value(object)?),
+            "PodDisruptionBudget" => self.pod_disruption_budgets.push(from_value(object)?),
             "Secret" => {
                 let mut secret: Secret = from_value(object)?;
                 let keys = secret.data.take().map_or(0, |data| data.len())

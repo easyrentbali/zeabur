@@ -1,7 +1,6 @@
 ---
 title: 部署容器映像檔
 description: 從公開或私有 registry 執行映像檔，設定連接埠、環境變數與持久儲存空間。
-source: "cbed8a928dff"
 ---
 
 在專案選擇**新增** → **Docker 映像檔**，填入映像檔與連接埠，完成**檢查變更**後套用，就能啟動服務。需要保留檔案、登入私有 registry 或調整資源時，展開**更多設定**。
@@ -29,7 +28,7 @@ source: "cbed8a928dff"
 
 ### 確認連接埠與網域
 
-Zeabur 會讀取映像檔宣告的連接埠。確認**連接埠**和應用程式真正監聽的號碼相同。映像檔宣告多個號碼時，依應用程式用途選擇。
+Zeabur 開源版會讀取映像檔宣告的連接埠。確認**連接埠**和應用程式真正監聽的號碼相同。映像檔宣告多個號碼時，依應用程式用途選擇。
 
 不接受連線的背景服務，把**連接埠**留空。這時只建立 Deployment，沒有私有位址，也不能加公開網域。
 
@@ -47,10 +46,9 @@ Zeabur 會讀取映像檔宣告的連接埠。確認**連接埠**和應用程式
 | **環境變數** | 每行一個 `KEY=value`。應用程式靠 `PORT` 決定監聽位置時，在這裡自己加上 `PORT`。 |
 | **把值放在 Secret** `<名稱>-env` | 預設開啟，變數的值存進這個機密變數。沒有建立機密變數的權限時，變數會直接寫在 Deployment 裡，也不能使用私有 registry。這時不要在這裡填密碼。 |
 | **磁碟區** | 開啟後填入**掛載路徑**，例如 `/data`，以及**磁碟區大小**，例如 `5Gi`。建立的是新的空白磁碟區。 |
-| **規格** | 選擇**小**、**中**或**大**，欄位下方會列出 CPU 保留量、記憶體保留量與上限。 |
 | **副本數** | 可選 1 到 20，掛載磁碟區時固定為 1。 |
-| **私有 registry** | 開啟後填入 **Registry**、**帳號**、**密碼**，例如 registry 主機 `ghcr.io`。Zeabur 會建立下載映像檔用的機密變數。 |
-| **安全性** | Zeabur 讀取映像檔的 `User`：數字 UID 不是 0（例如 `101`、`1000:1000`）時選**嚴格**；沒有指定使用者，或指定 `root`、`0`、`nginx` 這類使用者名稱時選**相容**。表單會說明原因，建立前仍能切換。 |
+| **私有 registry** | 開啟後填入 **Registry**、**帳號**、**密碼**，例如 registry 主機 `ghcr.io`。Zeabur 開源版會建立下載映像檔用的機密變數。 |
+| **安全性** | Zeabur 開源版讀取映像檔的 `User`：數字 UID 不是 0（例如 `101`、`1000:1000`）時選**嚴格**；沒有指定使用者，或指定 `root`、`0`、`nginx` 這類使用者名稱時選**相容**。表單會說明原因，建立前仍能切換。 |
 
 <Callout type="warn">
 掛載磁碟區的服務只執行一個副本。更新時會先停止舊副本，再啟動新副本，這段時間服務會中斷。
@@ -72,13 +70,13 @@ Zeabur 會讀取映像檔宣告的連接埠。確認**連接埠**和應用程式
 
 ## 確認結果
 
-在服務**概覽**確認副本就緒，再看**日誌**是否已啟動應用程式。填了連接埠時，Zeabur 會替服務加上 TCP 就緒檢查，副本能接受連線後才開始收到流量。
+在服務**概覽**確認副本就緒，再看**日誌**是否已啟動應用程式。填了連接埠時，Zeabur 開源版會替服務加上 TCP 就緒檢查，副本能接受連線後才開始收到流量。
 
 ![服務概覽，顯示副本狀態與公開網址](../images/shots/service-overview.avif)
 
 有公開網域時，到**網路**開啟網址，確認應用程式能回應。私有服務可從叢集內其他服務連到**私有網路**顯示的位址。
 
-用 kubectl 查看時，Zeabur 建立的物件都帶有 `app.kubernetes.io/name: <服務名稱>`：
+用 kubectl 查看時，Zeabur 開源版建立的物件都帶有 `app.kubernetes.io/name: <服務名稱>`：
 
 ```sh
 kubectl -n shop get deploy,svc,ingress,secret,pvc -l app.kubernetes.io/name=web
@@ -91,7 +89,7 @@ kubectl -n shop rollout status deployment/web
 
 ## 用 kubectl 做同樣的事
 
-表單建立的是一般的 Kubernetes 物件，沒有 Zeabur 專屬的欄位。把下面的 YAML 存成 `web.yaml`，用 `kubectl -n shop apply -f web.yaml` 套用，結果和表單選**嚴格**、**小**規格、開啟公開網域相同：
+表單建立的是一般的 Kubernetes 物件，沒有 Zeabur 開源版專屬的欄位。把下面的 YAML 存成 `web.yaml`，用 `kubectl -n shop apply -f web.yaml` 套用，結果和表單選**嚴格**、開啟公開網域相同：
 
 ```yaml
 apiVersion: v1
@@ -135,7 +133,7 @@ spec:
                 name: web-env
           resources:
             requests:
-              cpu: 100m
+              cpu: 20m
               memory: 128Mi
             limits:
               memory: 256Mi
@@ -189,7 +187,7 @@ spec:
 和表單選項的對應：
 
 - **相容**：Pod 的 `securityContext` 只留 `seccompProfile`，容器的 `securityContext` 只留 `allowPrivilegeEscalation: false`。
-- **中**、**大**規格：CPU 和記憶體保留量分別是 `250m`／`256Mi`（上限 `512Mi`）和 `500m`／`512Mi`（上限 `1Gi`）。
+- CPU 與記憶體：新服務一律從 `20m`／`128Mi`（上限 `256Mi`）開始，之後到**設定** → **運算資源**調整。
 - 沒有憑證簽發者時，Ingress 不帶 annotation 和 `tls`。`letsencrypt` 換成叢集實際的 ClusterIssuer 名稱，用 `kubectl get clusterissuer` 查看。
 - 多個連接埠：Service 的第一個連接埠叫 `http`，其他叫 `port-<號碼>`。
 - **把值放在 Secret** 關閉時，變數改寫在容器的 `env`，不建立 `web-env`。
@@ -235,7 +233,7 @@ spec:
 
 ## 刪除服務
 
-在服務右上角的**更多**選**刪除服務**。刪除流程會列出服務建立、且沒有其他服務使用的網路、機密變數與磁碟區。其他服務還在使用的物件會保留。
+在服務右上角的**更多**選**刪除服務**。刪除流程會列出只有這個服務在用的網路、ConfigMap、機密變數與磁碟區，不論是誰建立的。勾選要跟服務一起刪除的物件。預設勾選 Zeabur 為服務建立的物件，但不勾選磁碟區。其他物件預設不勾選：可能還有 Zeabur 看不到的程式在用，例如用 Kubernetes API 讀取它們的應用程式。其他服務或其他 Pod（例如用 `kubectl run` 建立的 Pod、其他服務的舊 Pod）在用的物件，以及由 Helm、Argo CD、Flux 或其他物件管理的物件會保留。
 
 <Callout type="warn">
 刪除磁碟區可能連同檔案一起刪除，結果取決於底層磁碟的回收政策。套用前查看變更中列出的磁碟區與回收政策，先移出要保留的資料。

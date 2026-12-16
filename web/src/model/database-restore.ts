@@ -2,14 +2,16 @@
 // copies the original's spec and starts from the backup; the original is not changed. The
 // `zeabur.com/restored-*` annotations tie the two together for the pages.
 import type { Schemas } from "@/api/client"
+import { rules } from "@/api/rules"
 import { databaseOfEnv, type Target } from "@/model/connect"
 import {
   APP_DATABASE,
   APP_SECRET,
+  backupEngine,
   jobAccount,
   MOCO_JOB_RESOURCES,
   madeFor,
-  newPassword,
+  passwordSecret,
   perThreadCaches,
   splitDestination,
   type Database,
@@ -21,7 +23,7 @@ type Manifest = Record<string, unknown>
 
 /** A backup a new database can start from. */
 export interface RestorePoint {
-  /** The run's name; `latest` for Dragonfly's newest snapshot. */
+  /** The run's name. */
   backup: string
   /** When the backup finished, if known. */
   time?: string
@@ -36,7 +38,7 @@ export interface RestorePoint {
 export function recoveryRange(database: Database, now: Date): { from: Date; to: Date } | undefined {
   const window = database.backups.recoveryWindow
   if (database.engine !== "postgresql" || !window) return undefined
-  const from = new Date(window.first)
+  const from = new Date(window.earliestAt)
   const to = new Date(now.getTime() - window.lagSeconds * 1000)
   if (Number.isNaN(from.getTime()) || to <= from) return undefined
   return { from, to }
@@ -57,44 +59,32 @@ export const pointInTime = (time: Date): RestorePoint => {
   return { backup: target, time: target, target }
 }
 
-/** The backups a database can be restored from, newest first. Dragonfly keeps one snapshot set
- * per save and loads the newest. */
+/** The backups a database can be restored from, newest first. */
 export function restorePoints(database: Database): RestorePoint[] {
-  if (database.engine === "dragonfly")
-    return database.backups.store?.inUse ? [{ backup: "latest" }] : []
   return database.backups.runs
     .filter((r) => r.outcome === "succeeded" && r.restoreFrom)
     .map((r) => ({
       backup: r.name,
-      time: r.finished ?? r.started ?? undefined,
+      time: r.finishedAt ?? r.startedAt ?? undefined,
       from: r.restoreFrom ?? undefined,
     }))
 }
 
-const NAME_MAX = 30
-
 /** `<name>-restored-<MMDD>`, the original's name cut to fit `max`. */
-export function restoredName(name: string, now: Date, max = NAME_MAX): string {
+export function restoredName(
+  name: string,
+  now: Date,
+  max: number = rules.DatabaseName.maxLength,
+): string {
   const suffix = `-restored-${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}`
   return `${name.slice(0, max - suffix.length).replace(/-+$/, "")}${suffix}`
 }
 
 const PLUGIN = "barman-cloud.cloudnative-pg.io"
-/** Copies the newest snapshot set into the new folder before Dragonfly starts. */
-const AWS_CLI = "amazon/aws-cli:2.27.0"
-
-// The newest `dump-<time>-summary.dfs` names its set; the copy runs once, into an empty folder.
-const COPY_SNAPSHOT = `set -eu
-endpoint=\${ENDPOINT:+--endpoint-url=$ENDPOINT}
-if [ -n "$(aws s3 ls $endpoint "$TO/")" ]; then exit 0; fi
-latest=$(aws s3 ls $endpoint "$FROM/" | awk '{print $4}' | grep -- '-summary.dfs$' | sort | tail -n 1)
-if [ -z "$latest" ]; then exit 0; fi
-aws s3 cp $endpoint --recursive --exclude '*' --include "\${latest%-summary.dfs}-*" "$FROM/" "$TO/"`
-
 type Spec = Manifest
 type Store = NonNullable<Database["backups"]["store"]>
 
-const create = (body: Manifest): Change => ({ op: "create", object: body as Record<string, never> })
+const create = (body: Manifest): Change => ({ op: "create", object: { ...body } })
 
 /** What one engine adds to the copy: it edits `spec` in place and returns the writes. */
 interface Restoring {
@@ -106,7 +96,7 @@ interface Restoring {
   store?: Store
   /** The copy's object, once `spec` is set. */
   object: Manifest
-  /** A new Secret with a password, key `password`. */
+  /** A new Secret with a password Zeabur makes at apply, key `password`. */
   secret: (name: string) => Change
   /** The values of the original's Secret that `keptSecret` names, for the copy's own. */
   copied?: Record<string, string>
@@ -123,7 +113,7 @@ export function keptSecret(source: Database): { name: string; suffix: string } |
   const spec = object?.spec ?? {}
   if (source.engine === "mongodb") {
     const users = (spec.secrets as { users?: string } | undefined)?.users
-    return { name: users ?? `${source.name}-secrets`, suffix: "secrets" }
+    return { name: users ?? "percona-server-mongodb-users", suffix: "secrets" }
   }
   if (source.engine === "mysql") {
     const app = (object?.metadata?.annotations as Record<string, string> | undefined)?.[APP_SECRET]
@@ -139,7 +129,7 @@ export function keptSecret(source: Database): { name: string; suffix: string } |
 /** Where the original archives: its object store and the server name its backups are under,
  * its own name unless set. */
 function archiveOf(spec: Spec, source: Database, store?: Store) {
-  const plugins = (spec.plugins as Manifest[] | undefined) ?? []
+  const plugins = Array.isArray(spec.plugins) ? (spec.plugins as Manifest[]) : []
   const parameters = (plugins.find((p) => p.name === PLUGIN)?.parameters ?? {}) as Manifest
   return {
     barmanObjectName: parameters.barmanObjectName ?? store?.name,
@@ -172,10 +162,12 @@ function backupS3(backup: Manifest, store?: Store) {
 }
 
 // A logical dump holds the system users, so the copy's users Secret has the original's values.
+// Percona runs a restore through the backup agent, so the copy has backups on even when the
+// original has them off, without scheduled tasks.
 function restoreMongodb({ source, point, name, spec, store, object, copied }: Restoring): Change[] {
   const backup = (spec.backup as Manifest | undefined) ?? {}
   const s3 = backupS3(backup, store)
-  spec.backup = { ...backup, tasks: [] }
+  spec.backup = { ...backup, enabled: true, tasks: [] }
   const users = copied ? `${name}-secrets` : keptSecret(source)?.name
   spec.secrets = { ...(spec.secrets as Manifest | undefined), users }
   perThreadCaches(spec, source.version)
@@ -206,7 +198,7 @@ function restoreMysql({ source, point, name, project, spec, store, object, copie
     jobConfig: {
       serviceAccountName: account,
       bucketConfig: { bucketName: bucket, ...endpoint, usePathStyle: true },
-      envFrom: [{ secretRef: { name: store?.secret ?? `${source.name}-backups-s3` } }],
+      envFrom: [{ secretRef: { name: store?.secretName ?? `${source.name}-backups-s3` } }],
       ...MOCO_JOB_RESOURCES,
       workVolume: {
         ephemeral: {
@@ -242,43 +234,11 @@ function restoreMariadb({ point, name, spec, store, object, secret, copied }: Re
   return [...kept, secret(`${name}-app`), create(object)]
 }
 
-function restoreDragonfly({ name, spec, store, object, secret }: Restoring): Change[] {
-  const { bucket } = splitDestination(store?.destination)
-  const to = `s3://${bucket}/${name}`
-  const aws = ((spec.env as Manifest[] | undefined) ?? []).filter((e) =>
-    String(e.name).startsWith("AWS_"),
-  )
-  const others = ((spec.initContainers as Manifest[] | undefined) ?? []).filter(
-    (c) => c.name !== "zeabur-restore",
-  )
-  spec.snapshot = { ...(spec.snapshot as Manifest | undefined), dir: to }
-  spec.initContainers = [
-    ...others,
-    {
-      name: "zeabur-restore",
-      image: AWS_CLI,
-      command: ["sh", "-c", COPY_SNAPSHOT],
-      env: [
-        { name: "FROM", value: store?.destination ?? "" },
-        { name: "TO", value: to },
-        { name: "ENDPOINT", value: store?.endpoint ?? "" },
-        { name: "HOME", value: "/tmp" },
-        ...aws,
-      ],
-      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } },
-    },
-  ]
-  if (!spec.authentication) return [create(object)]
-  spec.authentication = { passwordFromSecret: { name: `${name}-auth`, key: "password" } }
-  return [secret(`${name}-auth`), create(object)]
-}
-
 const RESTORE = {
   postgresql: restorePostgresql,
   mongodb: restoreMongodb,
   mysql: restoreMysql,
   mariadb: restoreMariadb,
-  dragonfly: restoreDragonfly,
 }
 
 /** The copy's metadata: its name, the original's finalizers, and where it came from. MOCO's
@@ -313,7 +273,6 @@ export function restoreChanges(
   point: RestorePoint,
   name: string,
   project: string,
-  password = newPassword,
   copied?: Record<string, string>,
 ): Change[] {
   const original = source.object as Manifest & { metadata?: Manifest; spec?: Manifest }
@@ -324,10 +283,9 @@ export function restoreChanges(
     metadata: copyMetadata(original.metadata, source.name, point, name),
     spec,
   }
-  const secret = (secretName: string) => secretOf(secretName, { password: password() })
   return madeFor(
     name,
-    RESTORE[source.engine]({
+    RESTORE[backupEngine(source)]({
       source,
       point,
       name,
@@ -335,7 +293,7 @@ export function restoreChanges(
       spec,
       store: source.backups.store ?? undefined,
       object,
-      secret,
+      secret: passwordSecret,
       copied,
     }),
   )
@@ -356,8 +314,8 @@ type Env = Target["containers"][number]["env"][number]
 
 /** The Secret of `to` that matches the one of `from` that `secret` names. */
 function matchingSecret(secret: string, from: Repoint, to: Repoint) {
-  if (secret === from.app?.secret) return to.app?.secret
-  if (secret === from.connection.secret) return to.connection.secret
+  if (secret === from.app?.secretName) return to.app?.secretName
+  if (secret === from.connection.secretName) return to.connection.secretName
   return undefined
 }
 

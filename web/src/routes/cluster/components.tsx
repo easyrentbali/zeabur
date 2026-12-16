@@ -1,8 +1,8 @@
 import { useQuery } from "@tanstack/react-query"
-import { getRouteApi, Link, useNavigate } from "@tanstack/react-router"
-import { useState } from "react"
+import { type ReactNode, useState } from "react"
 import ArchiveIcon from "~icons/ph/archive"
 import ArrowSquareOutIcon from "~icons/ph/arrow-square-out"
+import ArrowUpIcon from "~icons/ph/arrow-up"
 import ArrowsClockwiseIcon from "~icons/ph/arrows-clockwise"
 import CertificateIcon from "~icons/ph/certificate"
 import ChartLineIcon from "~icons/ph/chart-line"
@@ -17,32 +17,33 @@ import HardDrivesIcon from "~icons/ph/hard-drives"
 import HeartbeatIcon from "~icons/ph/heartbeat"
 import LightningIcon from "~icons/ph/lightning"
 import MagnifyingGlassIcon from "~icons/ph/magnifying-glass"
-import MinusCircleIcon from "~icons/ph/minus-circle"
 import PackageIcon from "~icons/ph/package"
 import PulseIcon from "~icons/ph/pulse"
 import ShieldCheckIcon from "~icons/ph/shield-check"
 import SignpostIcon from "~icons/ph/signpost"
+import SlidersHorizontalIcon from "~icons/ph/sliders-horizontal"
 import TextAlignLeftIcon from "~icons/ph/text-align-left"
 
 import { isStatus, type Schemas } from "@/api/client"
-import { capabilitiesQuery, clusterIncidentsQuery } from "@/api/queries"
+import { capabilitiesQuery, catalogQuery, clusterIncidentsQuery } from "@/api/queries"
 import { useCapabilityLabel } from "@/components/capabilities"
+import { useOpenComponent } from "@/components/component-installs"
 import { Segmented } from "@/components/bits"
-import { LazyInstallerSheet } from "@/components/lazy-installer-sheet"
-import { LoadingRows } from "@/components/page"
 import { Problem } from "@/components/problem"
 import { StatusPill } from "@/components/status"
-import { buttonVariants } from "@zeabur-oss/design-system/components/button"
+import { Button } from "@zeabur-oss/design-system/components/button"
 import { Skeleton } from "@zeabur-oss/design-system/components/skeleton"
+import { Alert, AlertDescription, AlertTitle } from "@zeabur-oss/design-system/components/alert"
 import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
 import { type Locale, useI18n, useT } from "@/i18n"
 import type { Icon } from "@/lib/icon"
-import { cn } from "@/lib/utils"
-import { componentsRole, Forbidden } from "@/routes/cluster/forbidden"
+import { docsUrl } from "@/lib/docs"
+import { formatAgo } from "@/lib/format"
+import { useQuantityFormat } from "@/lib/quantity"
+import { buttonOf } from "@/model/component-button"
+import { type Need, needOf, rankOf, updateOf } from "@/model/component-state"
+import { Forbidden } from "@/routes/cluster/forbidden"
 import { ClusterFrame } from "@/routes/cluster/frame"
-import { Section } from "@/routes/cluster/section"
-
-const route = getRouteApi("/cluster/components")
 
 const categories: {
   key: "traffic" | "observability" | "scaling" | "security" | "data" | "operations"
@@ -58,7 +59,10 @@ const categories: {
     key: "security",
     names: ["intrusion-prevention", "runtime-security", "vulnerability-scanning"],
   },
-  { key: "data", names: ["databases", "postgres", "object-storage", "replicated-storage"] },
+  {
+    key: "data",
+    names: ["databases", "postgres", "object-storage", "replicated-storage"],
+  },
   {
     key: "operations",
     names: ["node-updates", "volume-backup", "builds", "image-updates"],
@@ -88,16 +92,62 @@ const icons: Record<string, Icon> = {
   "image-updates": ArrowsClockwiseIcon,
 }
 
-type Filter = "all" | "installed" | "recommended"
+type Filter = "all" | "installed" | "attention"
+
+const NO_CAPABILITIES: Pick<Schemas.CapabilityList, "items" | "installed"> = {
+  items: [],
+  installed: 0,
+}
+
+/** One card: a component of a capability, what is installed of it, and what it needs. */
+type Entry = {
+  capability: Schemas.Capability
+  component: Schemas.Component
+  installation: Schemas.Installation | undefined
+  need: Need | undefined
+}
+
+const inFilter = (entry: Entry, filter: Filter) =>
+  filter === "all" ||
+  (filter === "installed" ? entry.installation !== undefined : entry.need !== undefined)
+
+/** Every component of every capability, with what is installed of it and what it needs. */
+const entriesOf = (
+  list: Schemas.Capability[],
+  isDown: (capability: string, component: string) => boolean,
+) =>
+  list.flatMap((capability) =>
+    capability.components.map((component): Entry => {
+      const installation = installationOf(capability, component)
+      const down = installation !== undefined && isDown(capability.name, component.id)
+      return { capability, component, installation, need: needOf(installation, down) }
+    }),
+  )
+
+const searchText = (entry: Entry, capLabel: (name: string) => string, locale: Locale) =>
+  `${entry.capability.name} ${capLabel(entry.capability.name)} ${entry.component.displayName} ${summaryOf(entry.component, locale)}`.toLowerCase()
+
+const known = new Set(categories.flatMap((c) => c.names))
+
+/** Cards by category, the ones that need something first. */
+const groupsOf = (entries: Entry[]) =>
+  [
+    ...categories.map((cat) => ({
+      key: cat.key as string,
+      items: entries.filter((e) => cat.names.includes(e.capability.name)),
+    })),
+    { key: "other", items: entries.filter((e) => !known.has(e.capability.name)) },
+  ]
+    .map((g) => ({ key: g.key, items: g.items.sort((a, b) => rankOf(a.need) - rankOf(b.need)) }))
+    .filter((g) => g.items.length > 0)
 
 export function ComponentsPage() {
   const { t, locale } = useI18n()
   const capLabel = useCapabilityLabel()
   const capabilities = useQuery(capabilitiesQuery)
-  const search = route.useSearch()
-  const navigate = useNavigate({ from: "/cluster/components" })
   const [filter, setFilter] = useState<Filter>("all")
   const [query, setQuery] = useState("")
+  const isDown = useDown()
 
   if (capabilities.isError && isStatus(capabilities.error, 403))
     return (
@@ -105,56 +155,32 @@ export function ComponentsPage() {
         <Forbidden
           error={capabilities.error}
           what={t("cluster.whatComponents")}
-          missing={componentsRole.rules}
-          role={componentsRole}
+          role="components"
         />
       </ClusterFrame>
     )
 
-  const list = capabilities.data?.items ?? []
-  const installed = list.filter((c) => c.existing).length
-  const recommended = list.filter((c) => !c.existing && c.suggestion === "recommended").length
-  const keep = (c: Schemas.Capability) =>
-    (filter === "all" ||
-      (filter === "installed" && c.existing) ||
-      (filter === "recommended" && !c.existing && c.suggestion === "recommended")) &&
-    (!query ||
-      `${c.name} ${capLabel(c.name)} ${c.components.map((x) => `${x.displayName} ${summaryOf(x, locale)}`).join(" ")}`
-        .toLowerCase()
-        .includes(query.toLowerCase()))
-  const known = new Set(categories.flatMap((c) => c.names))
-  const groups = [
-    ...categories.map((cat) => ({
-      key: cat.key as string,
-      items: list.filter((c) => cat.names.includes(c.name)),
-    })),
-    { key: "other", items: list.filter((c) => !known.has(c.name)) },
-  ]
-    .map((g) => ({ key: g.key, items: g.items.filter(keep) }))
-    .filter((g) => g.items.length > 0)
-
-  const open = search.component
-  const opened = open
-    ? list.flatMap((c) => c.components).find((x) => `${x.capability}/${x.id}` === open)
-    : undefined
+  const { items: list } = capabilities.data ?? NO_CAPABILITIES
+  const entries = entriesOf(list, isDown)
+  const keep = (entry: Entry) =>
+    inFilter(entry, filter) &&
+    (!query || searchText(entry, capLabel, locale).includes(query.toLowerCase()))
+  const groups = groupsOf(entries.filter(keep))
+  const counts = {
+    all: entries.length,
+    installed: entries.filter((e) => e.installation).length,
+    attention: entries.filter((e) => e.need).length,
+  }
 
   return (
     <ClusterFrame tab="components">
-      {open ? (
-        <LazyInstallerSheet
-          components={[{ id: open, name: opened?.displayName ?? open }]}
-          remove={list.some((c) => opened !== undefined && isInstalled(c, opened))}
-          onClose={() =>
-            void navigate({ search: (previous) => ({ ...previous, component: undefined }) })
-          }
-        />
-      ) : null}
-      <InstalledSection />
+      <CatalogStatus />
 
       <section aria-labelledby="components-catalogue" className="flex flex-col gap-4">
         <h2 id="components-catalogue" className="type-heading">
           {t("cluster.catalogue")}
         </h2>
+        <Attention entries={entries} onShow={() => setFilter("attention")} />
         <div className="flex flex-wrap items-center gap-2">
           <Segmented
             label={t("settings.filter")}
@@ -162,9 +188,9 @@ export function ComponentsPage() {
             onChange={setFilter}
             options={(
               [
-                ["all", t("common.all"), list.length],
-                ["installed", t("settings.installed"), installed],
-                ["recommended", t("settings.recommended"), recommended],
+                ["all", t("common.all"), counts.all],
+                ["installed", t("settings.installed"), counts.installed],
+                ["attention", t("components.needsAttention"), counts.attention],
               ] as const
             ).map(([value, label, count]) => ({
               value,
@@ -188,84 +214,140 @@ export function ComponentsPage() {
           </label>
         </div>
 
-        {capabilities.isPending ? (
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-            {Array.from({ length: 6 }, (_, i) => (
-              <Skeleton key={i} variant="card" className="h-44" />
-            ))}
-          </div>
-        ) : capabilities.isError ? (
-          <Problem error={capabilities.error} />
-        ) : (
-          groups.map((group) => (
-            <section key={group.key} className="mt-2 flex flex-col gap-3">
-              <h2 className="type-meta font-medium text-muted-foreground">
-                {t(`category.${group.key as "traffic"}`)}
-              </h2>
-              <ul className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                {group.items.flatMap((capability) =>
-                  capability.components
-                    .filter(
-                      (component) => filter !== "installed" || isInstalled(capability, component),
-                    )
-                    .map((component) => (
-                      <li key={component.id} className="flex">
-                        <ComponentCard capability={capability} component={component} />
-                      </li>
-                    )),
-                )}
-              </ul>
-            </section>
-          ))
-        )}
+        <CatalogBody
+          pending={capabilities.isPending}
+          error={capabilities.isError ? capabilities.error : undefined}
+          groups={groups}
+          filter={filter}
+        />
       </section>
     </ClusterFrame>
   )
 }
 
-/** This component itself, not another of its capability: metrics-server covers "metrics" without
- * VictoriaMetrics being installed. */
+function CatalogBody({
+  pending,
+  error,
+  groups,
+  filter,
+}: {
+  pending: boolean
+  error: unknown
+  groups: ReturnType<typeof groupsOf>
+  filter: Filter
+}) {
+  const { t } = useI18n()
+  if (pending)
+    return (
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+        {Array.from({ length: 6 }, (_, i) => (
+          <Skeleton key={i} variant="card" className="h-44" />
+        ))}
+      </div>
+    )
+  if (error) return <Problem error={error} />
+  if (groups.length === 0)
+    return (
+      <p className="max-w-prose text-muted-foreground">
+        {t(filter === "attention" ? "components.nothingNeeded" : "cluster.noComponents")}
+      </p>
+    )
+  return groups.map((group) => (
+    <section key={group.key} className="mt-2 flex flex-col gap-3">
+      <h2 className="type-meta font-medium text-muted-foreground">
+        {t(`category.${group.key as "traffic"}`)}
+      </h2>
+      <ul className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
+        {group.items.map((entry) => (
+          <li key={entry.component.id} className="flex">
+            <ComponentCard entry={entry} />
+          </li>
+        ))}
+      </ul>
+    </section>
+  ))
+}
+
 /** What the component gives the cluster, in the catalogue's words for `locale`. */
 const summaryOf = (component: Schemas.Component, locale: Locale) =>
   component.summary[locale] ?? component.summary.en
 
-const isInstalled = (capability: Schemas.Capability, component: Schemas.Component) =>
-  capability.installations.some((i) => i.component === component.id)
+/** This component itself, not another of its capability: metrics-server covers "metrics" without
+ * VictoriaMetrics being installed. */
+const installationOf = (capability: Schemas.Capability, component: Schemas.Component) =>
+  capability.installations.find((i) => i.component === component.id)
 
-/** What a component incident names, as the catalogue's capability or `capability/component`. */
-const incidentComponents: Record<string, string> = {
-  "ingress-controller": "ingress",
-  "cert-manager": "certificates",
-  "metrics-server": "metrics/metrics-server",
+/** Installed only once Zeabur has started every step; unsupported when no component of a missing
+ * capability runs here. */
+function stateOf({ installation, capability, need }: Entry) {
+  if (need === "down") return "down"
+  if (installation?.unstarted?.length) return "incomplete"
+  if (need === "apply") return "changed"
+  if (need) return need
+  if (installation) return "installed"
+  return capability.existing || capability.install ? undefined : "unsupported"
 }
 
-/** The installed components an incident says are down, by capability or `capability/component`. */
+/** The installed components an incident says are down, by capability or component id: the
+ * catalogue's names, as the incident gives them. */
 function useDown() {
   const incidents = useQuery(clusterIncidentsQuery).data?.items ?? []
   const down = new Set(
     incidents
       .filter((i) => i.kind === "componentDown" && i.fault.component)
-      .map((i) => incidentComponents[i.fault.component ?? ""])
-      .filter((key): key is string => !!key),
+      .flatMap((i) => (i.fault.component ? [i.fault.component] : [])),
   )
-  return (capability: string, component: string) =>
-    down.has(capability) || down.has(`${capability}/${component}`)
+  return (capability: string, component: string) => down.has(capability) || down.has(component)
 }
 
-function ComponentCard({
-  capability,
-  component,
-}: {
-  capability: Schemas.Capability
-  component: Schemas.Component
-}) {
+/** Which Zeabur Catalog release the page shows, and why Zeabur could not read a newer one. */
+function CatalogStatus() {
+  const { t, locale } = useI18n()
+  const query = useQuery(catalogQuery)
+  const catalog = query.data
+  if (!catalog) return null
+  if (!catalog.version)
+    return (
+      <Alert variant="warn">
+        <AlertTitle>{t("components.catalogUnreachable")}</AlertTitle>
+        <AlertDescription>
+          <p>{t("components.catalogUnaffected")}</p>
+          <p className="font-mono break-all" translate="no">
+            {catalog.url}
+            {catalog.error ? `: ${catalog.error}` : ""}
+          </p>
+          <p>{t("components.catalogMirror")}</p>
+          <Button
+            variant="outline"
+            size="xs"
+            loading={query.isFetching}
+            onClick={() => void query.refetch()}
+          >
+            {t("common.retry")}
+          </Button>
+        </AlertDescription>
+      </Alert>
+    )
+  return (
+    <p className="type-meta text-muted-foreground">
+      {t(
+        "components.catalog",
+        catalog.version,
+        catalog.fetchedAt ? formatAgo(catalog.fetchedAt, locale) : "",
+      )}
+      {catalog.error ? `${t("common.sep")}${t("components.catalogKept", catalog.error)}` : ""}
+      {catalog.cacheError
+        ? `${t("common.sep")}${t("components.catalogInMemory", catalog.cacheError)}`
+        : ""}
+    </p>
+  )
+}
+
+function ComponentCard({ entry }: { entry: Entry }) {
   const { t, locale } = useI18n()
   const capLabel = useCapabilityLabel()
+  const { capability, component, installation, need } = entry
   const CapIcon = icons[capability.name] ?? HardDrivesIcon
-  const isDown = useDown()
-  const installed = isInstalled(capability, component)
-  const down = installed && isDown(capability.name, component.id)
-  const state = down ? "down" : installed ? "installed" : (capability.suggestion ?? "optional")
   return (
     <article className="flex w-full flex-col gap-3 rounded-xl border border-v2-border bg-card p-4 transition-colors hover:border-foreground/20">
       <div className="flex items-start gap-3">
@@ -276,12 +358,25 @@ function ComponentCard({
           <h3 className="truncate font-semibold">{component.displayName}</h3>
           <span className="text-xs text-muted-foreground">{capLabel(capability.name)}</span>
         </div>
-        <StateChip state={state} evidence={capability.evidence} />
+        <StateChip state={stateOf(entry)} evidence={capability.evidence} />
       </div>
+      {installation ? (
+        <>
+          <InstalledVersion installation={installation} />
+          <InstalledVersions installation={installation} />
+        </>
+      ) : null}
       <p className="line-clamp-3 type-body leading-normal text-muted-foreground">
         {summaryOf(component, locale)}
       </p>
-      <div className="mt-auto flex min-h-8 items-center gap-2 pt-1">
+      <MemoryNote memory={component.memory} />
+      <UnstartedNote installation={installation} />
+      {installation?.packagedChart ? (
+        <PackagedNote by={t(sourceKey[installation.source])} chart={installation.packagedChart} />
+      ) : null}
+      {installation?.source === "zeabur" ? <ValuesNote /> : null}
+      {installation ? null : <UnsupportedNote why={component.unsupported} />}
+      <div className="mt-auto flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1 pt-1">
         <span className="type-meta text-muted-foreground" translate="no">
           {component.license}
         </span>
@@ -289,38 +384,137 @@ function ComponentCard({
           href={component.homepage}
           target="_blank"
           rel="noreferrer noopener"
-          className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+          className="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
         >
           {t("settings.homepage")}
           <ArrowSquareOutIcon className="size-3" aria-hidden="true" />
           <span className="sr-only">{t("settings.opensInNewTab")}</span>
         </a>
-        <Link
-          from="/cluster/components"
-          search={(previous) => ({
-            ...previous,
-            component: `${capability.name}/${component.id}`,
-          })}
-          className={cn(buttonVariants({ variant: "outline", size: "xs" }), "ml-auto")}
-        >
-          {installed ? (
-            <MinusCircleIcon aria-hidden="true" data-icon="inline-start" />
-          ) : (
-            <DownloadSimpleIcon aria-hidden="true" data-icon="inline-start" />
-          )}
-          {installed ? t("settings.removeCommand") : t("settings.installCommand")}
-        </Link>
+        <CardAction
+          id={component.id}
+          button={buttonOf(installation)}
+          label={<ActionLabel entry={entry} />}
+          need={need}
+        />
       </div>
     </article>
   )
 }
 
-function StateChip({ state, evidence }: { state: string; evidence: string[] }) {
+/** The memory Zeabur Catalog measured for the component, with one unit of its heaviest work. */
+function MemoryNote({ memory }: { memory: Schemas.Component["memory"] }) {
+  const t = useT()
+  const format = useQuantityFormat()
+  if (!memory) return null
+  const total = format.memory(memory.totalBytes)
+  const idle = format.memory(memory.idle.memoryBytes)
+  const text = !memory.work
+    ? t("components.memoryIdle", idle)
+    : memory.work.name === "build"
+      ? t("components.memoryBuild", total, idle)
+      : memory.work.name === "load"
+        ? t("components.memoryLoad", total, idle)
+        : t("components.memoryWork", total, idle)
+  return <p className="type-meta text-muted-foreground">{text}</p>
+}
+
+/** The steps Zeabur has not started, or else that its own objects are out of date. */
+function UnstartedNote({ installation }: { installation: Schemas.Installation | undefined }) {
+  const t = useT()
+  if (installation?.unstarted?.length)
+    return (
+      <p className="type-meta text-warn-strong">
+        {t("components.unstarted", t("common.list", installation.unstarted))}
+      </p>
+    )
+  if (installation?.outdated)
+    return <p className="type-meta text-warn-strong">{t("components.outdatedNote")}</p>
+  return null
+}
+
+/** Where the values of a component Zeabur installed change, so a person or an AI agent does not
+ * edit its HelmChart, which Zeabur writes again. */
+function ValuesNote() {
+  const { t, locale } = useI18n()
+  return (
+    <p className="type-meta text-muted-foreground">
+      {t("components.valuesWhere")}{" "}
+      <a
+        href={docsUrl(locale, "cluster/components", t("components.valuesAnchor"))}
+        target="_blank"
+        rel="noreferrer noopener"
+        className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-foreground"
+      >
+        {t("components.valuesHow")}
+        <ArrowSquareOutIcon className="size-3" aria-hidden="true" />
+        <span className="sr-only">{t("settings.opensInNewTab")}</span>
+      </a>
+    </p>
+  )
+}
+
+/** A component K3s or RKE2 deployed as a chart: its values change through a HelmChartConfig. */
+function PackagedNote({ by, chart }: { by: string; chart: string }) {
+  const { t, locale } = useI18n()
+  return (
+    <p className="type-meta text-muted-foreground">
+      {t("components.packaged", by, chart)}{" "}
+      <a
+        href={docsUrl(locale, "cluster/components", t("components.packagedAnchor"))}
+        target="_blank"
+        rel="noreferrer noopener"
+        className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-foreground"
+      >
+        {t("components.packagedHow")}
+        <ArrowSquareOutIcon className="size-3" aria-hidden="true" />
+        <span className="sr-only">{t("settings.opensInNewTab")}</span>
+      </a>
+    </p>
+  )
+}
+
+/** Opens the component's plan. A component Zeabur cannot install yet opens the same dialog, which
+ * says how to install it another way. */
+function CardAction({
+  id,
+  button,
+  label,
+  need,
+}: {
+  id: string
+  button: "install" | "manage" | undefined
+  label: ReactNode
+  need: Need | undefined
+}) {
+  const open = useOpenComponent()
+  const catalog = useQuery(catalogQuery).data
+  const offline = catalog !== undefined && !catalog.version
+  if (!button) return null
+  return (
+    <Button
+      variant={button === "manage" && !need ? "ghost" : "outline"}
+      size="xs"
+      disabled={offline}
+      onClick={() => open(id)}
+      className="ml-auto"
+    >
+      {label}
+    </Button>
+  )
+}
+
+function StateChip({ state, evidence }: { state: string | undefined; evidence: string[] }) {
   const t = useT()
   if (state === "down")
     return (
       <StatusPill health="fail" size="sm" className="shrink-0">
         {t("status.failing")}
+      </StatusPill>
+    )
+  if (state === "incomplete" || state === "changed" || state === "update")
+    return (
+      <StatusPill health="warn" size="sm" className="shrink-0">
+        {t(chipKey[state])}
       </StatusPill>
     )
   if (state === "installed")
@@ -343,60 +537,116 @@ function StateChip({ state, evidence }: { state: string; evidence: string[] }) {
         </span>
       </Tooltip>
     )
-  if (state === "recommended")
-    return <span className="shrink-0 type-meta font-medium">{t("settings.recommended")}</span>
   if (state === "unsupported")
     return (
       <span className="shrink-0 type-meta text-muted-foreground">{t("settings.unsupported")}</span>
     )
-  return <span className="shrink-0 type-meta text-muted-foreground">{t("settings.optional")}</span>
+  return null
 }
 
-function UpgradeTag({ installation }: { installation: Schemas.Installation }) {
+const chipKey = {
+  incomplete: "components.incomplete",
+  changed: "components.changed",
+  update: "components.updateAvailable",
+} as const
+
+/** The installed version, the tested one it updates to, and what installed it. */
+function InstalledVersion({ installation }: { installation: Schemas.Installation }) {
   const t = useT()
-  if (installation.managedBy)
-    return (
-      <span className="type-meta text-muted-foreground">
-        {t("common.managedBy", installation.managedBy)}
-      </span>
-    )
-  const tested = installation.tested ?? ""
-  switch (installation.upgrade) {
-    case "behind-major":
-      return (
-        <StatusPill health="warn" size="sm">
-          {t("cluster.tested", tested)}
-        </StatusPill>
-      )
-    case "behind-minor":
-    case "behind-patch":
-      return (
-        <StatusPill health="warn" size="sm">
-          {t("cluster.tested", tested)}
-        </StatusPill>
-      )
-    case "current":
-      return (
-        <StatusPill health="ok" size="sm">
-          {t("cluster.testedVersion")}
-        </StatusPill>
-      )
-    case "ahead":
-      return (
+  const update = updateOf(installation)
+  const by = installation.managedBy
+    ? t("common.managedBy", installation.managedBy)
+    : installation.source === "other"
+      ? undefined
+      : t(sourceKey[installation.source])
+  return (
+    <p className="flex flex-wrap items-center gap-x-2 gap-y-1 type-meta text-muted-foreground">
+      {installation.version ? (
+        <span className="type-mono text-foreground" translate="no">
+          {installation.version}
+          {update ? ` → ${update}` : ""}
+        </span>
+      ) : null}
+      {update && installation.upgrade === "behind-major" ? (
         <StatusPill health="idle" size="sm">
-          {t("cluster.newerThanTested")}
+          {t("components.majorUpdate")}
         </StatusPill>
-      )
-    case "unknown":
-    case null:
-    case undefined:
-      return null
-  }
+      ) : null}
+      {installation.upgrade === "ahead" ? <span>{t("cluster.newerThanTested")}</span> : null}
+      {by ? <span>{by}</span> : null}
+    </p>
+  )
+}
+
+/** The button's words: what clicking it does to this component. */
+function ActionLabel({ entry }: { entry: Entry }) {
+  const t = useT()
+  const { installation, need, component } = entry
+  if (!installation) return <InstallLabel unsupported={Boolean(component.unsupported)} />
+  const update = updateOf(installation)
+  if (need === "update" && update)
+    return (
+      <>
+        <ArrowUpIcon aria-hidden="true" data-icon="inline-start" />
+        {t("components.updateTo", update)}
+      </>
+    )
+  if (need === "apply") return t("components.applyChanges")
+  return (
+    <>
+      <SlidersHorizontalIcon aria-hidden="true" data-icon="inline-start" />
+      {t("components.manage")}
+    </>
+  )
+}
+
+/** How many installed components need a person, with a button that lists only them. */
+function Attention({ entries, onShow }: { entries: Entry[]; onShow: () => void }) {
+  const t = useT()
+  const count = (need: Need) => entries.filter((e) => e.need === need).length
+  const parts = [
+    [count("update"), "components.attention.update"],
+    [count("apply"), "components.attention.apply"],
+    [count("down"), "components.attention.down"],
+  ] as const
+  const shown = parts.filter(([n]) => n > 0).map(([n, key]) => t(key, n))
+  if (shown.length === 0) return null
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-warn/30 bg-warn-soft/40 px-3 py-2 text-sm">
+      <span>{t("common.list", shown)}</span>
+      <Button variant="outline" size="xs" onClick={onShow}>
+        {t("components.attention.show")}
+      </Button>
+    </div>
+  )
+}
+
+/** Why Zeabur cannot install a component yet, on its card. */
+function UnsupportedNote({ why }: { why: Schemas.Component["unsupported"] }) {
+  const t = useT()
+  if (!why) return null
+  return (
+    <p className="type-meta text-pretty text-muted-foreground">
+      {t(`components.unsupported.${why}`)}
+    </p>
+  )
+}
+
+function InstallLabel({ unsupported }: { unsupported: boolean }) {
+  const t = useT()
+  if (unsupported) return t("components.howToInstall")
+  return (
+    <>
+      <DownloadSimpleIcon aria-hidden="true" data-icon="inline-start" />
+      {t("settings.installCommand")}
+    </>
+  )
 }
 
 const sourceKey = {
   k3s: "cluster.sourceK3s",
   rke2: "cluster.sourceRke2",
+  zeabur: "cluster.sourceZeabur",
   "helm-chart": "cluster.sourceHelmChart",
   helm: "cluster.sourceHelm",
   other: "cluster.sourceOther",
@@ -412,7 +662,6 @@ type InstallationWithImages = Schemas.Installation & {
   }[]
 }
 
-/** Image references identify application builds; chart versions remain explicitly labelled. */
 export function InstalledVersions({ installation }: { installation: InstallationWithImages }) {
   const images = installation.runtimeImages ?? []
   const versions = [...new Set(images.flatMap((image) => (image.version ? [image.version] : [])))]
@@ -445,57 +694,5 @@ export function InstalledVersions({ installation }: { installation: Installation
         </details>
       ) : null}
     </span>
-  )
-}
-
-function InstalledSection() {
-  const t = useT()
-  const capLabel = useCapabilityLabel()
-  const capabilities = useQuery(capabilitiesQuery)
-  const isDown = useDown()
-  const items = capabilities.data?.items ?? []
-  const installed = items.flatMap((c) => c.installations.map((i) => ({ capability: c.name, i })))
-  return (
-    <Section
-      id="cluster-installed"
-      title={t("settings.installed")}
-      count={capabilities.data ? installed.length : undefined}
-    >
-      {capabilities.isPending ? (
-        <LoadingRows label={t("common.loading")} rows={3} />
-      ) : capabilities.isError ? (
-        <Problem error={capabilities.error} />
-      ) : installed.length === 0 ? (
-        <p className="max-w-prose text-muted-foreground">{t("cluster.noComponents")}</p>
-      ) : (
-        <ul className="flex flex-col">
-          {installed.map(({ capability, i }) => (
-            <li
-              key={`${capability}/${i.component}`}
-              className="flex items-center gap-4 border-t border-rule py-2.5 first:border-t-0"
-            >
-              <span className="flex min-w-0 flex-1 flex-col">
-                <span className="font-medium">{i.displayName}</span>
-                <span className="type-meta text-muted-foreground">
-                  {capLabel(capability)}
-                  {i.source === "other" ? "" : `${t("common.sep")}${t(sourceKey[i.source])}`}
-                </span>
-              </span>
-              <span className="flex min-w-0 flex-col items-end gap-1 sm:flex-row sm:items-center sm:gap-4">
-                <InstalledVersions installation={i} />
-                <span className="flex justify-end gap-1.5 sm:w-44">
-                  {isDown(capability, i.component) ? (
-                    <StatusPill health="fail" size="sm">
-                      {t("status.failing")}
-                    </StatusPill>
-                  ) : null}
-                  <UpgradeTag installation={i} />
-                </span>
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </Section>
   )
 }

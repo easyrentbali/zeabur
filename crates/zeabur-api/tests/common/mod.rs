@@ -10,11 +10,18 @@ use http_body_util::BodyExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use zeabur_api::access::SingleCluster;
+use zeabur_api::cluster::catalog::Fixture;
 use zeabur_kube::Cluster;
 
-/// The API over `cluster`, with the default settings.
+/// The API over `cluster`, with the default settings and the catalog fixture.
 pub(crate) fn app<C: Cluster + Clone + 'static>(cluster: &C) -> Router {
-    zeabur_api::router(Arc::new(SingleCluster(Arc::new(cluster.clone()))))
+    zeabur_api::router_with(
+        Arc::new(SingleCluster(Arc::new(cluster.clone()))),
+        zeabur_api::Options {
+            catalog: Some(Arc::new(Fixture::default())),
+            ..zeabur_api::Options::default()
+        },
+    )
 }
 
 /// Sends one request, with `body` as JSON; the status and the answer as JSON (`null` when it is
@@ -40,6 +47,25 @@ pub(crate) async fn send(
     )
 }
 
+/// The apply request a person sends for the plan `planned` of `changes`: the changes and the
+/// planned writes, unchanged.
+pub(crate) fn apply_body(changes: &Value, planned: &Value) -> Value {
+    let writes: Vec<Value> = planned["objects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| {
+            json!({
+                "target": o["target"],
+                "write": o["write"],
+                "fills": o.get("fills").cloned().unwrap_or_else(|| json!([])),
+                "change": o["change"],
+            })
+        })
+        .collect();
+    json!({"changes": changes, "writes": writes})
+}
+
 /// Plans `changes` for `project`, then applies the plan: the status and answer of the apply, or
 /// of the plan when planning failed.
 pub(crate) async fn plan_and_apply(
@@ -61,7 +87,7 @@ pub(crate) async fn plan_and_apply(
         app,
         "POST",
         &format!("/api/v1/projects/{project}/apply"),
-        Some(&json!({"token": planned["token"]})),
+        Some(&apply_body(&changes, &planned)),
     )
     .await
 }
@@ -80,7 +106,7 @@ pub(crate) async fn planned_and_applied(app: &Router, project: &str, changes: Va
         app,
         "POST",
         &format!("/api/v1/projects/{project}/apply"),
-        Some(&json!({"token": planned["token"]})),
+        Some(&apply_body(&changes, &planned)),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{applied}");

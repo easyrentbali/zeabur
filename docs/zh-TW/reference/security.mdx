@@ -1,26 +1,25 @@
 ---
 title: 安全性
-description: 了解登入、機密、變更套用、終端機與 installer 的權限及資料邊界。
-source: "6a1b767cfd46"
+description: 了解登入、機密、變更套用、終端機與主機的權限及資料邊界。
 ---
 
-把同事設為**開發者**之前，先檢查專案裡有哪些 Secret 和 ServiceAccount：開發者都拿得到。開啟**節點終端機**等於取得整台主機的 root。Zeabur 沿用 Kubernetes 的身分和准入規則，下面依功能說明每一種存取的範圍。
+把同事設為**開發者**之前，先檢查專案裡有哪些 Secret 和 ServiceAccount：開發者都拿得到。開啟**節點終端機**等於取得整台主機的 root。Zeabur 開源版沿用 Kubernetes 的身分和准入規則，下面依功能說明每一種存取的範圍。
 
-角色對照見[權限](./permissions.mdx)，安裝設定見[在既有叢集安裝](../install/existing-cluster.mdx)和 [installer 設定](./installer-configuration.mdx)。
+角色對照見[權限](./permissions.mdx)，安裝設定見[在既有叢集安裝](../install/existing-cluster.mdx)。
 
 ## 登入與認證資訊
 
-叢集內的 Zeabur 透過 Zeabur Identity 登入，每個送到 Kubernetes 的請求都帶著使用者自己的權杖。Zeabur 的 ServiceAccount 沒有綁定任何 Role，Zeabur 的副本也不掛載這個 ServiceAccount 的 token。登入工作階段只存在伺服器程序的記憶體裡，Zeabur 重新啟動後要重新登入。
+叢集內的 Zeabur 開源版透過 Zeabur Identity 登入，每個送到 Kubernetes 的請求都帶著使用者自己的權杖。Zeabur 開源版的 ServiceAccount 沒有綁定任何 Role，Zeabur 開源版的副本也不掛載這個 ServiceAccount 的 token。登入工作階段只存在伺服器程序的記憶體裡，Zeabur 開源版重新啟動後要重新登入。
 
-Zeabur 自己持有的機密只有 OAuth client secret 和變更權杖金鑰。Chart 只接受事先建立好的 client Secret，不接受把 client secret 寫成 Helm value。能讀 Zeabur Namespace 的 Secret，或能 exec 進 Zeabur 副本的權限，只給管理員。
+Zeabur 開源版自己持有的機密只有 OAuth client secret 和 plan key。Chart 只接受事先建立好的 client Secret，不接受把 client secret 寫成 Helm value。能讀 Zeabur 開源版 Namespace 的 Secret，或能 exec 進 Zeabur 開源版副本的權限，只給管理員。
 
 管理員帳號只能用通行密鑰登入，登入後就有整個叢集的完整權限，中間沒有再確認的步驟，所以管理員的日常工作最好改用另一個一般帳號。工作階段閒置 1 小時後結束，管理員帳號可改成 15 分鐘，開啟 AAL3 時也是 15 分鐘；最長 12 小時。在這之前權杖會自動更新。帳號類型、時間和 AAL3 見[權限](./permissions.mdx#管理員帳號和一般帳號)。
 
 ### Zeabur Identity 的內部憑證
 
-API server 從叢集內部連到 Zeabur Identity，取得驗證權杖用的公開金鑰。這條連線的憑證由 cert-manager 簽發，預設 90 天，到期前 30 天自動續期，不用再執行 `apply`。API server 只信任一個效期 10 年的根 CA，續期時根 CA 不變，API server 的設定也不用改。
+API server 從叢集內部連到 Zeabur Identity，取得驗證權杖用的公開金鑰。這條連線的憑證由 cert-manager 簽發，預設 90 天，到期前 30 天自動續期。API server 只信任一個效期 10 年的根 CA，續期時根 CA 不變，API server 的設定也不用改。
 
-用叢集管理員的 kubeconfig 檢查，兩張憑證的 `READY` 都要是 `True`。`sudo zeabur-installer doctor` 也會檢查：
+用叢集管理員的 kubeconfig 檢查，兩張憑證的 `READY` 都要是 `True`：
 
 ```sh
 kubectl -n zeabur-identity get certificate
@@ -35,10 +34,9 @@ kubectl -n zeabur-identity delete secret zeabur-identity-internal-ca
 kubectl -n zeabur-identity wait certificate/zeabur-identity-internal-ca --for=condition=Ready --timeout=2m
 kubectl -n zeabur-identity delete secret zeabur-identity-internal-tls
 kubectl -n zeabur-identity wait certificate/zeabur-identity-internal-tls --for=condition=Ready --timeout=2m
-sudo zeabur-installer apply
 ```
 
-從刪掉 `zeabur-identity-internal-tls` 到 `apply` 完成，用 Zeabur Identity 登入的 kubectl 和 Zeabur 會暫時無法使用。叢集有多台 server 時，其他 server 也要各執行一次 `sudo zeabur-installer apply`。
+從刪掉 `zeabur-identity-internal-tls` 到 API server 信任新的根 CA 之前，用 Zeabur Identity 登入的 kubectl 和 Zeabur 開源版會暫時無法使用。
 
 ## 本機介面
 
@@ -47,7 +45,7 @@ sudo zeabur-installer apply
 - `Host` header 只能是這個連接埠的 `127.0.0.1` 或 `localhost`，擋下 DNS rebinding。
 - 啟動連結裡的隨機權杖只能換一次工作階段 cookie。
 - cookie 設為 `HttpOnly` 和 `SameSite=Strict`。
-- 會修改東西的請求，還要通過含連接埠的同源檢查，並帶有 Zeabur 網頁送出的 header。
+- 會修改東西的請求，還要通過含連接埠的同源檢查，並帶有 Zeabur 開源版網頁送出的 header。
 
 ## 把面板放到 VPN 後面
 
@@ -72,21 +70,38 @@ sudo zeabur-installer apply
 
 - `access.mode: domain` 時，Let's Encrypt 用 HTTP-01 驗證，TCP 80 要對網際網路開放。改用 DNS-01 簽發憑證就可以關掉，見[建立萬用字元網域的簽發者](../configure/domains.mdx#建立萬用字元網域的簽發者)。
 - 服務自己的公開網域照舊對外，不受影響。
-- Kubernetes API 用 TCP 6443，節點加入用 9345。這兩個不經過面板，請另外限制來源，只留給管理員和節點。
+- RKE2 的節點加入用 TCP 9345，和 Kubernetes API 一樣不經過面板，只開給節點。
+
+## Kubernetes API
+
+Zeabur 開源版讓 kube-apiserver 直接連得到（TCP 6443）。每個請求都由 kube-apiserver 自己驗證，接受 Zeabur Identity 權杖和 ServiceAccount 權杖，匿名存取已關閉。
+
+6443 只開給需要用到 API 的對象：
+
+- 節點。
+- 管理員的位址。
+- 位址固定的 CI runner。
+
+盡量不要對網際網路開放，改用下面的做法：
+
+- 透過私有網路或 VPN 連線。
+- 只為一件事（例如部署步驟）在叢集裡執行一個小服務，放在 HTTPS 後面，使用專用的 ServiceAccount。呼叫端就不需要連 API。
+
+K3s 的工作節點也是透過 6443 加入。對網際網路關閉 6443 時，工作節點要走私有網路加入，見[節點](../cluster/nodes.mdx)。
 
 ## Secret 與一般設定
 
 能讀 Secret（包括 `list secrets`）就看得到 Secret 的值。**檢視者**讀不到 Secret 和日誌，**開發者**可以讀寫 Secret、讀日誌、在容器裡執行指令。日誌、ConfigMap 和工作負載裡直接寫的環境變數，也可能有應用程式寫出的敏感資料。
 
-**檢查變更**畫面不顯示 Secret 的值，要寫入的機密放在加密的變更權杖裡帶到套用步驟。寫進 ConfigMap 的值仍是明文，誰能讀 ConfigMap 由 RBAC 決定。
+**檢查變更**畫面不顯示 Secret 的值，你看不到的值，例如 GitHub App 的私鑰，會加密後帶到套用步驟。寫進 ConfigMap 的值仍是明文，誰能讀 ConfigMap 由 RBAC 決定。
 
 已登錄的 S3 目的地，連線資訊放在 ConfigMap，金鑰放在 Secret。Chart 讓所有登入的人讀得到目的地清單，但讀不到那些 Secret。備份選用目的地時，金鑰會複製一份到備份所在的 Namespace。之後換金鑰，[已複製的副本](../cluster/s3-destinations.mdx)也要一起更新。
 
 ## 檢查變更與套用
 
-變更權杖以 AES-256-GCM 加密和驗證，綁定使用者名稱、群組、專案、請求和物件版本，10 分鐘內有效。換掉金鑰後，還沒套用的權杖都會失效。`zeaburctl ui` 每次啟動都產生新金鑰。
+檢查時加密帶著的值以 AES-256-GCM 加密和驗證，綁定物件、使用者名稱和群組，10 分鐘內有效。換掉 plan key 後，還沒套用的這些值都會失效。`zeaburctl ui` 每次啟動都產生新金鑰。
 
-套用前，Zeabur 重讀物件、核對版本，並以使用者當下的權限 dry-run 每一筆寫入。正式寫入時帶著 `resourceVersion` 或刪除前置條件，這段時間有人改過物件，就不會寫入。
+套用前，Zeabur 開源版重讀物件、核對版本，並以使用者當下的權限 dry-run 每一筆寫入。正式寫入時帶著 `resourceVersion` 或刪除前置條件，這段時間有人改過物件，就不會寫入。
 
 多個物件依序寫入，後面失敗時，前面寫成功的會留在叢集。依錯誤訊息列出的已套用項目確認現況，再重新**檢查變更**。
 
@@ -94,7 +109,7 @@ sudo zeabur-installer apply
 
 新專案的 Pod Security `enforce`、`audit`、`warn` 都是 `baseline`，開發者可以直接部署需要 root 的映像檔。服務設為**嚴格**時，以非 root 執行、不能提升權限、移除所有 capabilities，並使用 `RuntimeDefault` seccomp profile。
 
-新增 Docker 映像檔服務時，Zeabur 會讀取映像檔的 `User`。數字 UID 不是 0（例如 `101`、`1000:1000`）時選**嚴格**；沒有指定使用者，或指定 `root`、`0`、`nginx` 這類使用者名稱時選**相容**。表單會說明選擇原因，建立前仍能切換。從 Git 部署時，Railpack 映像檔以 UID 1000 執行，預設選**嚴格**；Dockerfile 預設選**相容**，也能自行切換。Compose 匯入的服務使用**相容**。
+新增 Docker 映像檔服務時，Zeabur 開源版會讀取映像檔的 `User`。數字 UID 不是 0（例如 `101`、`1000:1000`）時選**嚴格**；沒有指定使用者，或指定 `root`、`0`、`nginx` 這類使用者名稱時選**相容**。表單會說明選擇原因，建立前仍能切換。從 Git 部署時，Railpack 映像檔以 UID 1000 執行，預設選**嚴格**；Dockerfile 預設選**相容**，也能自行切換。Compose 匯入的服務使用**相容**。
 
 既有服務切換**嚴格**或**相容**時，變更只影響該服務，不改 Namespace 標籤，也不需要管理員權限。套用後服務副本會替換。Chart 的 `zeabur-project-namespace` 政策仍禁止開發者修改 Namespace 標籤，包括任何 Pod Security 標籤。
 
@@ -107,20 +122,20 @@ kubectl label namespace <ns> \
   pod-security.kubernetes.io/warn=baseline --overwrite
 ```
 
-installer 建立的 K3s 和 RKE2 叢集，對未加標籤的 Namespace 仍預設使用 `restricted`，專案自己的 `baseline` 標籤會覆蓋這個預設值。`kube-system` 和 Zeabur 自己的 Namespace 維持原設定。
+叢集若把未加標籤的 Namespace 預設為 `restricted`（K3s 和 RKE2 套用 CIS 設定時就是如此），專案自己的 `baseline` 標籤會覆蓋這個預設值。`kube-system` 和 Zeabur 開源版自己的 Namespace 維持原設定。
 
 Pod Security 不管網路，專案之間的連線見下一節。
 
 ## 專案之間的網路
 
-Zeabur 的信任範圍是整個叢集：能登入的人都是可信任的使用者，Zeabur 沒有團隊的概念。要把彼此不信任的人分開，就分成不同的叢集。專案之間的網路隔離是為了減少意外：一個服務出問題或被入侵時，不會直接連到別的專案。
+Zeabur 開源版的信任範圍是整個叢集：能登入的人都是可信任的使用者，Zeabur 開源版沒有團隊的概念。要把彼此不信任的人分開，就分成不同的叢集。專案之間的網路隔離是為了減少意外：一個服務出問題或被入侵時，不會直接連到別的專案。
 
 ### 新專案裡有什麼
 
-用 installer 安裝的叢集，平台元件所在的 Namespace 都有 `zeabur.com/platform: "true"` 標籤。叢集裡有這個標籤時，Zeabur 建立專案會寫入三個物件：
+平台元件所在的 Namespace 帶有 `zeabur.com/platform: "true"` 標籤。叢集裡有這個標籤時，Zeabur 開源版建立專案會寫入三個物件：
 
 - Namespace，帶 `zeabur.com/project` 標籤和 Pod Security 標籤。
-- ServiceAccount `default`，`automountServiceAccountToken: false`。沒指定 ServiceAccount 的副本不會拿到 token；要呼叫 Kubernetes API 的工作負載要自己指定 ServiceAccount。
+- ServiceAccount `default`，`automountServiceAccountToken: false`。沒指定 ServiceAccount 的副本不會拿到 token。要呼叫 Kubernetes API 的工作負載要自己指定 ServiceAccount。
 - NetworkPolicy `zeabur-project`：專案裡每個副本都只收以下來源的連線，往外的連線不限制。
   - 同一個專案的副本。
   - 帶 `zeabur.com/platform: "true"` 的 Namespace，也就是 Ingress controller、指標收集和資料庫 operator 這些平台元件。
@@ -146,13 +161,15 @@ spec:
 
 同一台節點上的 kubelet 健康檢查不需要規則。公開網域、NodePort 和 LoadBalancer 的流量也照常進來。
 
-叢集裡沒有任何 Namespace 帶這個標籤時（例如在既有叢集上直接執行 `zeaburctl ui`），Zeabur 分不出哪些 Namespace 是平台元件，所以不寫 NetworkPolicy，以免擋掉 Ingress controller。要啟用，先替平台元件的 Namespace 加上標籤：
+會把請求送到使用者指定網址的平台元件，例如 Alertmanager 的通知 webhook，連得到每個專案的服務。
+
+叢集裡沒有任何 Namespace 帶這個標籤時（例如在既有叢集上直接執行 `zeaburctl ui`），Zeabur 開源版分不出哪些 Namespace 是平台元件，所以不寫 NetworkPolicy，以免擋掉 Ingress controller。要啟用，先替平台元件的 Namespace 加上標籤：
 
 ```sh
 kubectl label namespace traefik cert-manager zeabur.com/platform=true
 ```
 
-NetworkPolicy 要叢集的網路外掛（CNI）支援才會生效。installer 裝的 K3s 用 Calico、RKE2 用 Canal，都支援；一般 K3s 內建的 kube-router 也支援。KubeSolo 的 bridge CNI 不支援，寫了也不會擋任何連線。
+NetworkPolicy 要叢集的網路外掛（CNI）支援才會生效。K3s 內建的網路政策控制器和 RKE2 的 Canal 都支援。KubeSolo 的 bridge CNI 不支援，寫了也不會擋任何連線。
 
 ### 讓另一個專案連進來
 
@@ -197,48 +214,50 @@ kubectl -n shop delete networkpolicy zeabur-allow-from-blog
 
 容器終端機用你自己的 `pods/exec` 權限，能讀到這個容器掛載的磁碟區、Secret 和 ServiceAccount token。
 
-沒有 shell 的容器，Zeabur 會加一個除錯容器。副本或容器有指定使用者時，除錯容器用同一個使用者執行，移除所有 capabilities，用 `targetContainerName` 共享目標容器的程序空間，並在相同路徑掛上目標容器的磁碟區。Kubernetes 不會移除 ephemeral container，關閉終端機後，副本替換之前除錯容器都會留在副本裡。
+沒有 shell 的容器，Zeabur 開源版會加一個除錯容器。副本或容器有指定使用者時，除錯容器用同一個使用者執行，移除所有 capabilities，用 `targetContainerName` 共享目標容器的程序空間，並在相同路徑掛上目標容器的磁碟區。Kubernetes 不會移除 ephemeral container，關閉終端機後，副本替換之前除錯容器都會留在副本裡。
 
 ### kubectl 終端機
 
-Zeabur 在短暫的 tools 副本裡提供 `kubectl` 和 `helm`，使用登入者當下的權杖。專案的 kubectl 終端機從搜尋開啟，整個叢集的從**叢集**頁標題旁的**開啟 kubectl 終端機**開啟。kubeconfig 透過 exec 的標準輸入寫進記憶體型的 `emptyDir`，不會出現在 Pod spec、環境變數、ConfigMap 或 Secret 裡。
+Zeabur 開源版在短暫的 tools 副本裡提供 `kubectl` 和 `helm`，使用登入者當下的權杖。專案的 kubectl 終端機從搜尋開啟，整個叢集的從**叢集**頁標題旁的**開啟 kubectl 終端機**開啟。kubeconfig 透過 exec 的標準輸入寫進記憶體型的 `emptyDir`，不會出現在 Pod spec、環境變數、ConfigMap 或 Secret 裡。
 
-所有 tools 副本都放在 chart 建立的 `zeabur-terminals` Namespace（`terminal.namespace`），kubectl 預設在你開啟終端機的專案。Zeabur 先請 kube-apiserver 確認你能在專案的容器裡執行指令（整個叢集的則要是叢集管理員），再用 Zeabur 自己的 ServiceAccount 建立副本並開啟終端機。
+所有 tools 副本都放在 chart 建立的 `zeabur-terminals` Namespace（`terminal.namespace`），kubectl 預設在你開啟終端機的專案。Zeabur 開源版先請 kube-apiserver 確認你能在專案的容器裡執行指令（整個叢集的則要是叢集管理員），再用 Zeabur 開源版自己的 ServiceAccount 建立副本並開啟終端機。
 
 <Callout type="warn">
-在權杖到期前，能讀到這份 kubeconfig 的只有 Zeabur 本身、叢集管理員，以及副本所在節點的管理員。不要把 `zeabur-terminals` 的權限給其他人。
+在權杖到期前，能讀到這份 kubeconfig 的有 Zeabur 開源版本身、叢集管理員、副本所在節點的管理員，以及角色綁定允許在所有 Namespace 的副本裡執行指令的帳號（例如部分 operator 的 ServiceAccount）。不要把 `zeabur-terminals` 的權限給其他人。
 </Callout>
 
-tools 副本預設最多執行 30 分鐘。最後一個終端機關閉時，Zeabur 立刻刪掉 kubeconfig，60 秒後刪除副本。
+tools 副本預設最多執行 30 分鐘。最後一個終端機關閉時，Zeabur 開源版立刻刪掉 kubeconfig，60 秒後刪除副本。
 
 ### 節點終端機
 
 **節點終端機**用 privileged 副本、host PID／network／IPC 和 `nsenter` 進入主機，取得完整的 root 權限，在裡面做的事不會經過**檢查變更**。
 
-節點終端機只給叢集管理員，終端機副本放在專用的 privileged Namespace。只要有 RBAC binding 讓管理員和 Kubernetes 元件以外的人能在那裡建立副本或執行指令，Zeabur 就拒絕開啟。每次開啟都會在節點上記一筆 Event，`kubectl describe node` 看得到誰在什麼時候開過。終端機關閉時 Zeabur 刪除終端機副本。
+節點終端機只給叢集管理員，終端機副本放在專用的 privileged Namespace。角色綁定允許在所有 Namespace 的副本裡執行指令的帳號（例如 CloudNativePG 的 operator）也進得去。Zeabur 開源版照樣開啟：這類帳號本來就能在叢集裡每個副本執行指令，擋下終端機也保護不了什麼。每次開啟都會在節點上記一筆 Event，`kubectl describe node` 看得到誰在什麼時候開過。終端機關閉時 Zeabur 開源版刪除終端機副本。
 
 ## 指標與歷史日誌
 
-能透過 `services/proxy` 查詢 metrics store 的人，也查得到同一個 metrics store 裡其他專案的指標。
+對 metrics store 的 Service 有 `get services/proxy` 權限的人，也查得到同一個 metrics store 裡其他專案的指標。叢集裡的 Zeabur 開源版會替每位使用者檢查這個權限，再直接連到預設 metrics store 的 Service 位址讀取。在設定裡另選的 store，以及在你電腦上執行的 Zeabur 開源版（`zeaburctl ui`、Zeabur Desktop），都透過 kube-apiserver 的 `services/proxy` 讀取。
+
+Zeabur Catalog 裝的 VictoriaMetrics store 在加上 NetworkPolicy 之前，任何副本都能連線。叢集頁面的**缺少的設定**會提供這個 NetworkPolicy，按**修正**就能檢查內容再套用。套用後，只有 store 自己的 vmagent、vmalert、Zeabur 開源版和 Zeabur Proxy 能連線，專案裡的副本就查詢不到。在你電腦上執行的 Zeabur 開源版仍透過 `services/proxy` 讀取，所以 store 要在 kube-apiserver 所在的節點上，才看得到用量歷史。
 
 Zeabur Proxy 啟用後，用量歷史改由 Proxy 讀取預設的 metrics store。使用者要能在該 Namespace `get metrics.proxy.zeabur.com`，每個查詢也會加上 VictoriaMetrics 的 `extra_label=namespace=<Namespace>`，所以只拿得到這個 Namespace 的 series。Proxy 只開放查詢、範圍查詢、series、label 名稱和 label 值這幾個 API，匯出、federate 和 TSDB 狀態都拒絕。
 
-Zeabur Proxy 啟用後（chart 預設關閉，安裝器在裝了 VictoriaLogs 或 VictoriaMetrics 時會打開；沒裝 VictoriaLogs 時，`proxy.logs.enabled` 設為 false，Proxy 只提供用量歷史），使用者要能在該 Namespace `get logs.proxy.zeabur.com`，才讀得到這個 Namespace 的歷史日誌，查詢也只限於這個 Namespace。VictoriaLogs 本身如果能直接連線，就能繞過這層檢查，要另外限制。
+Zeabur Proxy 啟用後（chart 預設關閉，裝了 VictoriaLogs 或 VictoriaMetrics 時用 `proxy.enabled` 打開；沒裝 VictoriaLogs 時，把 `proxy.logs.enabled` 設為 false，Proxy 只提供用量歷史），使用者要能在該 Namespace `get logs.proxy.zeabur.com`，才讀得到這個 Namespace 的歷史日誌，查詢也只限於這個 Namespace。VictoriaLogs 本身如果能直接連線，就能繞過這層檢查。Zeabur Catalog 裝的 VictoriaLogs store 和 metrics store 一樣，**缺少的設定**會提供 NetworkPolicy，套用後只有 store 自己的收集器和 vmagent、Zeabur 開源版和 Zeabur Proxy 能連線。沒有 Zeabur Proxy 時，叢集裡的 Zeabur 開源版會替每位使用者檢查 store 的 Service 的 `get services/proxy` 權限，再直接連到 Service 位址讀取。
 
 ## 機密的加密與存取紀錄
 
 ### 存下來的 Secret 怎麼加密
 
-K3s 和 RKE2 一律加密存下來的 Secret，加密方式是 AES-CBC（`aescbc`）。K3s 存在 SQLite，RKE2 存在 etcd。有人複製走資料庫、上傳到 S3 的 etcd 快照或資料目錄，只要沒有金鑰和 server token，看到的機密都是密文，值以 `k8s:enc:aescbc:v1:<金鑰名稱>:` 開頭。
+K3s 和 RKE2 開啟機密加密後，會加密存下來的 Secret，加密方式是 AES-CBC（`aescbc`）。K3s 存在 SQLite，RKE2 存在 etcd。有人複製走資料庫、上傳到 S3 的 etcd 快照或資料目錄，只要沒有金鑰和 server token，看到的機密都是密文，值以 `k8s:enc:aescbc:v1:<金鑰名稱>:` 開頭。
 
 金鑰放在每台 server 上，權限 `0600`，和資料在同一顆磁碟：
 
 - K3s：`/var/lib/rancher/k3s/server/cred/encryption-config.json`
 - RKE2：`/var/lib/rancher/rke2/server/cred/encryption-config.json`
 
-拿到 server 磁碟或 root 權限的人，也拿得到金鑰，這部分靠磁碟加密（`host.requireEncryptedDisk`）。透過 API 讀取時，Kubernetes 會自動解密，RBAC 允許 `get`、`list` 或 `watch` Secret 的人都看得到值，這部分靠[成員權限](./permissions.mdx)。
+拿到 server 磁碟或 root 權限的人，也拿得到金鑰，這部分靠磁碟加密。透過 API 讀取時，Kubernetes 會自動解密，RBAC 允許 `get`、`list` 或 `watch` Secret 的人都看得到值，這部分靠[成員權限](./permissions.mdx)。
 
-`sudo zeabur-installer doctor` 會檢查加密：找不到金鑰檔，或 Secret 的第一個 provider 是 `identity` 時回報 `CRITICAL`，有加密時顯示 `Secrets are stored encrypted (aescbc)`。也可以在 server 上執行：
+要檢查加密狀態，在 server 上執行：
 
 ```sh
 sudo k3s secrets-encrypt status    # K3s
@@ -304,7 +323,7 @@ sudo grep '"resource":"secrets"' /var/lib/rancher/k3s/server/logs/audit.log \
 
 RKE2 把路徑裡的 `k3s` 換成 `rke2`。`watch` 開始時記一筆 `ResponseStarted`，結束時才有 `ResponseComplete`。一次 `list` 或 `watch` 整個 Namespace 的 Secret 時，紀錄裡沒有名稱，要拿掉名稱那一行，改用 Namespace 篩選。
 
-installer 寫入稽核政策（權限 `0600`），K3s 或 RKE2 依這份政策在每台 server 上記錄，只有 root 能讀。
+套用下面的稽核政策後，K3s 或 RKE2 會在每台 server 上記錄，只有 root 能讀。
 
 | | K3s | RKE2 |
 |---|---|---|
@@ -317,31 +336,32 @@ installer 寫入稽核政策（權限 `0600`），K3s 或 RKE2 依這份政策�
 
 兩者都在檔案到 100 MB 時換新檔，最多留 10 個舊檔，最長 30 天。沒什麼操作的單台 RKE2 server 每 5 分鐘約寫 13 到 23 KB，一天不到 7 MB。想把紀錄留在別處，用日誌收集工具收這個檔案。
 
-## Zeabur 和 Zeabur Identity 的網域
+## Zeabur 開源版和 Zeabur Identity 的網域
 
-開發者可以在專案裡建立 Ingress 和 HTTPRoute。如果沒有限制，他只要在 Zeabur 的網域寫一條路徑比較長的規則，就能搶走 Zeabur 某段網址，把請求導到自己的服務。所以 installer 安裝 Zeabur 時，會一起加上 `zeabur-system-hosts` 准入政策。專案新增或修改 Ingress、HTTPRoute 時，政策會檢查：
+開發者可以在專案裡建立 Ingress 和 HTTPRoute。如果沒有限制，他只要在 Zeabur 開源版的網域寫一條路徑比較長的規則，就能搶走 Zeabur 開源版某段網址，把請求導到自己的服務。所以 chart 會加上 `zeabur-system-hosts` 准入政策（`systemHosts.enabled`，預設開啟）。專案新增或修改 Ingress、HTTPRoute 時，政策會檢查：
 
-- 不能用 `zeabur` 和 `zeabur-identity` Namespace 的 Ingress 正在用的網域，寫在 `spec.tls` 也不行。
-- 不能用涵蓋這些網域的萬用網域。例如 Zeabur 在 `zeabur.example.com` 時，政策會擋下 `*.example.com`。
-- Ingress 的每條規則都要寫 `host`，HTTPRoute 至少要有一個 `hostnames`。路由沒寫網域時，會接下每個網域的請求，包括 Zeabur 的。
+- 不能用 `zeabur` 和 `zeabur-identity` Namespace 的 Ingress 正在用的網域，寫在 `spec.tls` 也不行。Zeabur 開源版用 HTTPRoute 對外時（`httpRoute.enabled`），`zeabur` Namespace 的 HTTPRoute 用的網域也算。
+- 不能用涵蓋這些網域的萬用網域。例如 Zeabur 開源版在 `zeabur.example.com` 時，政策會擋下 `*.example.com`。
+- Ingress 的每條規則都要寫 `host`，HTTPRoute 至少要有一個 `hostnames`。路由沒寫網域時，會接下每個網域的請求，包括 Zeabur 開源版的。
+- Ingress 不能設 `spec.defaultBackend`。預設後端會接下所有沒有規則的網域的請求。
 
-政策直接讀這兩個 Namespace 的 Ingress，Zeabur 或 Zeabur Identity 換網域時不用改政策。installer 建立的 Namespace（標籤 `zeabur.com/platform: "true"`）可以不寫網域，但一樣不能用 Zeabur 和 Zeabur Identity 的網域。只改標籤或 annotation、沒動 `spec` 的更新不檢查。管理員也受這條政策限制。
+政策直接讀這兩個 Namespace 的路由，Zeabur 開源版或 Zeabur Identity 換網域時不用改政策。帶有 `zeabur.com/platform: "true"` 標籤的 Namespace 可以不寫網域，但一樣不能用 Zeabur 開源版和 Zeabur Identity 的網域。只改標籤或 annotation、沒動 `spec` 的更新不檢查。管理員也受這條政策限制。
 
-政策只在寫入時檢查，安裝前就有的路由會留著。用下面的指令找出用到 Zeabur 網域或沒寫網域的 Ingress，再自己處理：
+政策只在寫入時檢查，安裝前就有的路由會留著。用下面的指令找出用到 Zeabur 開源版網域或沒寫網域的 Ingress，再自己處理：
 
 ```sh
 kubectl get ingress --all-namespaces \
   -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,HOSTS:.spec.rules[*].host'
 ```
 
-要讓政策只警告、不擋下，把 binding 改成 `Warn`。Zeabur Identity 的 binding 是 `zeabur-system-hosts-zeabur-identity`，改法相同。之後再執行 `apply`，installer 不會改回來：
+要讓政策只警告、不擋下，把 binding 改成 `Warn`。Zeabur Identity 的 binding 是 `zeabur-system-hosts-zeabur-identity`，Zeabur 開源版 HTTPRoute 的 binding 是 `zeabur-system-hosts-httproutes-zeabur`，改法相同：
 
 ```sh
 kubectl patch validatingadmissionpolicybinding zeabur-system-hosts-zeabur \
   --type merge -p '{"spec":{"validationActions":["Warn"]}}'
 ```
 
-刪掉 binding 或政策也可以，但下次 `apply` 會重新建立，要長期關掉就改成 `Warn`。移除 Zeabur 時政策會留下，Zeabur Identity 的網域繼續受保護。沒有安裝 Zeabur（`zeabur: false`）時，installer 不加這條政策。
+要關掉政策，把 chart 的 `systemHosts.enabled` 設為 `false`。只刪掉 binding 或政策的話，下次升級 chart 會重新建立。移除 chart 時，政策也會一起移除。
 
 ### 確認政策還在擋
 
@@ -355,42 +375,15 @@ kubectl get validatingadmissionpolicybinding \
 
 兩列的 `ACTIONS` 都應該是 `[Deny]`。
 
-- 顯示 `Warn`：有人改成只警告，政策不會擋下請求。`apply` 不會改回來，用下面的指令改回 `Deny`。
-- 顯示 `NotFound`：binding 不見了。執行 `sudo zeabur-installer apply`，installer 會重新建立。
+- 顯示 `Warn`：有人改成只警告，政策不會擋下請求。用下面的指令改回 `Deny`。
+- 顯示 `NotFound`：binding 不見了。升級 chart 會重新建立，見[用 Helm 升級](../upgrade/steps.mdx#用-helm-升級)。
 
 ```sh
 kubectl patch validatingadmissionpolicybinding zeabur-system-hosts-zeabur \
   --type merge -p '{"spec":{"validationActions":["Deny"]}}'
 ```
 
-`zeabur-system-hosts-zeabur-identity` 的改法相同。
-
-## Installer 的主機與下載權限
-
-installer 以 root 寫入 K3s 或 RKE2 的設定和 systemd unit、調整 kernel 參數。用 RKE2 時還會建立 `etcd` 使用者。選了 Longhorn 時還會安裝主機套件。GUI 以明文 HTTP 提供，讓 GUI 只監聽 loopback，經由 SSH tunnel 連線。
-
-預設的 K3s 或 RKE2 版本用編譯進 installer 的 SHA-256 digest 驗證，信任來自 installer 本身的簽章。指定其他 `k3sVersion` 或 `rke2Version` 時，只能用該 release 頁面上的 checksum 清單驗證。`sources` 指定的檔案、映像檔和 chart 不在釘選範圍內，使用前先依[發行檔與驗證](./releases.mdx)確認來源。
-
-Catalog 元件的 chart 和 manifest 檔，installer 會先下載，跟 Catalog 寫的 SHA-256 比對，不一樣就停止安裝。比對過的 chart 直接放進 `HelmChart`，helm-controller 不會再自己下載一次。元件的映像檔在 Catalog 裡也用 digest 指定，上游換掉同一個 tag 的內容也不會裝到。
-
-K3s 和 RKE2 都做一樣的 CIS 強化，也都加密存下來的 Secret，見[機密的加密與存取紀錄](#機密的加密與存取紀錄)。RKE2 用自己的 CIS profile；K3s 則由 installer 照 [K3s 的 CIS 強化指南](https://docs.k3s.io/security/hardening-guide)設定：
-
-- CIS 要求的 kernel 參數，用 `protect-kernel-defaults` 強制檢查。
-- 開啟 `NodeRestriction` 和 `EventRateLimit` 准入外掛。沒有自己標籤的 Namespace 預設 Pod Security `restricted`，`kube-system` 除外。
-- 稽核紀錄的政策和換檔方式都和 RKE2 一樣。
-- kubelet 的串流連線閒置 5 分鐘就關閉，只用安全的 TLS 加密套件。
-- `kube-system`、`kube-public`、`default` 三個 Namespace 加上 NetworkPolicy，只讓同一個 Namespace 的副本連進來，CoreDNS 則所有副本都連得到；預設 ServiceAccount 不掛載權杖。
-- 管理員 kubeconfig 和 TLS 憑證只有 root 能讀。
-
-K3s 改用 Calico 取代 flannel，由 Calico 執行 NetworkPolicy。
-
-主機磁碟有沒有加密另外檢查。設 `host.requireEncryptedDisk: true` 時，沒加密就不安裝。
-
-### 自己用的安裝
-
-自己用的安裝在 KubeSolo 上執行，沒有上面這些保護。拿到 `/etc/zeabur-installer/kubeconfig.yaml` 的人可以控制整個叢集。KubeSolo 不執行網路政策，Zeabur 為專案建立的網路政策不會生效，專案之間也就沒有隔離。KubeSolo 把資料存在 SQLite，installer 不替 Secret 另外加密，也不套用 CIS profile。這樣的安裝只適合一個人用，見[自己用：在小機器上安裝](../install/personal.mdx)。
-
-helm-controller 照上游的設定執行，ServiceAccount 有整個叢集的權限，安裝元件的 Job 也用同一個身分。
+`zeabur-system-hosts-zeabur-identity` 的改法相同。開啟 `httpRoute.enabled` 時，也要檢查 `zeabur-system-hosts-httproutes-zeabur`。
 
 ## 私下回報漏洞
 

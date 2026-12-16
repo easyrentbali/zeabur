@@ -1,6 +1,7 @@
 // Databases an operator runs: the objects Zeabur's forms create, and what the pages show of them.
 //
-// PostgreSQL is a CloudNativePG `Cluster`; its backups go through the Barman Cloud plugin (an
+// PostgreSQL is a CloudNativePG `Cluster`, created from Zeabur Catalog's `postgresql` template; its
+// image follows the CloudNativePG component's image catalog. Its backups go through the Barman Cloud plugin (an
 // `ObjectStore` with the S3 target, named in the cluster's `spec.plugins`, and `ScheduledBackup` /
 // `Backup` objects with `method: plugin`). The in-tree `barmanObjectStore` is deprecated and gone in
 // CloudNativePG 1.32.
@@ -18,14 +19,21 @@
 // MariaDB is a mariadb-operator `MariaDB`; its backups are `Backup` objects, scheduled or not.
 // https://github.com/mariadb-operator/mariadb-operator/blob/main/docs/logical_backup.md
 //
-// Dragonfly is a Dragonfly Operator `Dragonfly`; it snapshots to a volume, or to a bucket when
-// `spec.snapshot.dir` is `s3://…`.
+// Dragonfly is a Dragonfly Operator `Dragonfly`; it snapshots to its volume. It loads the same
+// snapshots when it starts, so they are not a separate copy, and Zeabur offers no backups for it.
 // https://www.dragonflydb.io/docs/managing-dragonfly/backups
 import type { Schemas } from "@/api/client"
 import type { ObjectAddress } from "@/api/queries"
+import { rules } from "@/api/rules"
+import { parseQuantity } from "@/lib/amount"
+import { getExportDatabaseUrl } from "@/api/zeabur"
+import { inputProblem, type AppTemplate } from "@/model/app-templates"
 import type { Translate } from "@/i18n"
-import { AWS_KEYS, keysSecret, needsKeys, type S3Target } from "@/model/s3-destinations"
-import type { Event, Health } from "@/model/service"
+import { type BackupTime, backupTimeOf, DEFAULT_TIME, timeWords } from "@/lib/backup-time"
+import { fits, textProblem } from "@/model/rules"
+import { AWS_KEYS, needsKeys, type S3Target } from "@/model/s3-destinations"
+import type { Event } from "@/model/service"
+import { unreadAsWhole } from "@/lib/status"
 
 export type Database = Schemas.Database
 export type Engine = Schemas.DatabaseEngine
@@ -33,15 +41,6 @@ type Change = Schemas.Change
 type Manifest = Record<string, unknown>
 
 export const engines: Engine[] = ["postgresql", "mongodb", "mysql", "mariadb", "dragonfly"]
-
-/** The catalogue component whose operator runs each engine. */
-export const engineOperator: Record<Engine, string> = {
-  postgresql: "databases/cloudnative-pg",
-  mongodb: "databases/percona-mongodb",
-  mysql: "databases/moco",
-  mariadb: "databases/mariadb-operator",
-  dragonfly: "databases/dragonfly-operator",
-}
 
 const ENGINE_NAMES: Record<Engine, string> = {
   postgresql: "PostgreSQL",
@@ -53,18 +52,37 @@ const ENGINE_NAMES: Record<Engine, string> = {
 
 export const engineName = (engine: Engine) => ENGINE_NAMES[engine]
 
+/** The provider of MongoDB Controllers for Kubernetes, whose databases Zeabur does not create. */
+const MCK = "mongodb-kubernetes"
+
+/** The operator's name where the engine's alone would be ambiguous. */
+export const operatorName = (operator: Schemas.DatabaseOperator) =>
+  operator.module === MCK ? "MongoDB Controllers for Kubernetes" : engineName(operator.engine)
+
 /** The server's licence, when it is not an open-source one. */
 export const engineLicence: Partial<Record<Engine, string>> = {
   dragonfly: "Apache-2.0 AND BUSL-1.1",
 }
 
-/** Server versions the form offers, newest first; the first is the default. */
-export const versions: Record<Engine, { label: string; image: string }[]> = {
-  postgresql: [
-    { label: "18", image: "ghcr.io/cloudnative-pg/postgresql:18-standard-trixie" },
-    { label: "17", image: "ghcr.io/cloudnative-pg/postgresql:17-standard-trixie" },
-    { label: "16", image: "ghcr.io/cloudnative-pg/postgresql:16-standard-trixie" },
-  ],
+/** The Zeabur Catalog template of each engine. It gives a new database its starting CPU, memory
+ * and disk; the engines in `FROM_TEMPLATE` are also created from it. */
+const TEMPLATES: Record<Engine, string> = {
+  postgresql: "postgresql",
+  mongodb: "mongodb",
+  mysql: "mysql",
+  mariadb: "mariadb",
+  dragonfly: "dragonfly",
+}
+
+/** The engines whose new databases the template creates; the others are built here. */
+const FROM_TEMPLATE: ReadonlySet<Engine> = new Set(["postgresql"])
+
+/** The template of `engine`, among `templates`. */
+const templateOf = (engine: Engine, templates: readonly AppTemplate[]) =>
+  templates.find((t) => t.id === TEMPLATES[engine])
+
+/** Server versions the form offers for the engines not made from a template, newest first. */
+const versions: Partial<Record<Engine, { label: string; image: string }[]>> = {
   mongodb: [
     { label: "8.0", image: "percona/percona-server-mongodb:8.0.32-14" },
     { label: "7.0", image: "percona/percona-server-mongodb:7.0.43-23" },
@@ -77,66 +95,93 @@ export const versions: Record<Engine, { label: string; image: string }[]> = {
   dragonfly: [{ label: "1.34", image: "docker.dragonflydb.io/dragonflydb/dragonfly:v1.34.1" }],
 }
 
+const templateInput = (template: AppTemplate | undefined, name: string) =>
+  template?.inputs.find((i) => i.name === name)
+
+/** Whether the template of `engine` is not among `templates` yet. */
+export const missingTemplate = (engine: Engine, templates: readonly AppTemplate[]) =>
+  !templateOf(engine, templates)
+
+/** The component the engine's template needs whose installation Zeabur has not finished: a
+ * catalog update added a step that its plan has not applied. Unknown without `installations`. */
+export function unfinishedRequirement(
+  engine: Engine,
+  templates: readonly AppTemplate[],
+  installations: readonly Schemas.Installation[] | undefined,
+): Schemas.Requirement | undefined {
+  return templateOf(engine, templates)?.requires.find((r) =>
+    installations?.some((i) => i.component === r.component && (i.unstarted?.length ?? 0) > 0),
+  )
+}
+
+/** Whether the form's storage is no size, or one the engine's template refuses. */
+export function storageBad(form: NewDatabase, templates: readonly AppTemplate[]): boolean {
+  const input = templateInput(templateOf(form.engine, templates), "storage")
+  const storage = form.storage.trim()
+  if (parseQuantity(storage) === undefined) return true
+  return input !== undefined && inputProblem(input, storage) !== undefined
+}
+
+/** The versions the form offers, newest first: the template's choices, or the images here. */
+export function versionChoices(engine: Engine, templates: readonly AppTemplate[]): string[] {
+  if (!FROM_TEMPLATE.has(engine)) return (versions[engine] ?? []).map((v) => v.label)
+  const choices = templateInput(templateOf(engine, templates), "version")?.schema.enum ?? []
+  return choices
+    .map(Number)
+    .toSorted((a, b) => b - a)
+    .map(String)
+}
+
+/** The member counts the form offers: the template's range, or the counts here. */
+export function memberOptions(engine: Engine, templates: readonly AppTemplate[]): number[] {
+  const { minimum, maximum } = templateInput(templateOf(engine, templates), "members")?.schema ?? {}
+  if (!FROM_TEMPLATE.has(engine) || minimum == null || maximum == null) return memberChoices[engine]
+  return Array.from({ length: maximum - minimum + 1 }, (_, i) => minimum + i)
+}
+
 /** The Percona Backup for MongoDB agent the operator's 1.23 chart ships. */
 const PBM_IMAGE = "percona/percona-backup-mongodb:2.15.0"
 
-export type SizePreset = "small" | "medium" | "large"
-export const sizePresets: SizePreset[] = ["small", "medium", "large"]
-
-interface Resources {
-  requests: { cpu: string; memory: string }
-  limits: { cpu?: string; memory: string }
+export interface Resources {
+  requests: { cpu?: string; memory?: string }
+  limits: { cpu?: string; memory?: string }
 }
 
-/** Per member. MongoDB's cache takes half of memory less 1 GiB, at least 256 MiB, so it starts
- * higher. https://www.mongodb.com/docs/manual/core/wiredtiger/#memory-use */
-export const presetResources: Record<Engine, Record<SizePreset, Resources>> = {
-  postgresql: {
-    small: { requests: { cpu: "100m", memory: "256Mi" }, limits: { memory: "512Mi" } },
-    medium: { requests: { cpu: "500m", memory: "1Gi" }, limits: { memory: "1Gi" } },
-    large: { requests: { cpu: "1", memory: "2Gi" }, limits: { memory: "2Gi" } },
-  },
-  mongodb: {
-    small: { requests: { cpu: "100m", memory: "512Mi" }, limits: { memory: "1Gi" } },
-    medium: { requests: { cpu: "500m", memory: "1Gi" }, limits: { memory: "2Gi" } },
-    large: { requests: { cpu: "1", memory: "2Gi" }, limits: { memory: "4Gi" } },
-  },
-  mysql: {
-    small: { requests: { cpu: "100m", memory: "512Mi" }, limits: { memory: "1Gi" } },
-    medium: { requests: { cpu: "500m", memory: "1Gi" }, limits: { memory: "2Gi" } },
-    large: { requests: { cpu: "1", memory: "2Gi" }, limits: { memory: "4Gi" } },
-  },
-  mariadb: {
-    small: { requests: { cpu: "100m", memory: "256Mi" }, limits: { memory: "512Mi" } },
-    medium: { requests: { cpu: "500m", memory: "1Gi" }, limits: { memory: "1Gi" } },
-    large: { requests: { cpu: "1", memory: "2Gi" }, limits: { memory: "2Gi" } },
-  },
-  dragonfly: {
-    small: { requests: { cpu: "100m", memory: "128Mi" }, limits: { cpu: "1", memory: "384Mi" } },
-    medium: { requests: { cpu: "500m", memory: "256Mi" }, limits: { cpu: "2", memory: "768Mi" } },
-    large: { requests: { cpu: "1", memory: "512Mi" }, limits: { cpu: "4", memory: "1280Mi" } },
-  },
+/** The default of the template input `name`, as text. */
+function inputDefault(template: AppTemplate | undefined, name: string): string | undefined {
+  const value = templateInput(template, name)?.schema.default
+  return value == null ? undefined : String(value)
+}
+
+/** What a new database of `engine` asks for per member: its template's defaults. A template sets
+ * one `memory` for both, or `memoryRequest` and `memoryLimit`. */
+export function startingResources(engine: Engine, templates: readonly AppTemplate[]): Resources {
+  const template = templateOf(engine, templates)
+  const at = (name: string) => inputDefault(template, name)
+  const amounts = (entries: Record<string, string | undefined>) =>
+    Object.fromEntries(Object.entries(entries).filter(([, v]) => v !== undefined))
+  return {
+    requests: amounts({ cpu: at("cpuRequest"), memory: at("memory") ?? at("memoryRequest") }),
+    limits: amounts({ cpu: at("cpuLimit"), memory: at("memory") ?? at("memoryLimit") }),
+  }
 }
 
 const MIB = 1024 * 1024
-const UNITS: Record<string, number> = { Ki: 1024, Mi: MIB, Gi: 1024 * MIB, K: 1e3, M: 1e6, G: 1e9 }
 
-const bytes = (quantity: string): number => {
-  const m = /^(\d+(?:\.\d+)?)(Ki|Mi|Gi|K|M|G)?$/.exec(quantity)
-  return m ? Number(m[1]) * (UNITS[m[2] ?? ""] ?? 1) : 0
-}
+const bytes = (quantity: string): number => parseQuantity(quantity) ?? 0
 
-const cores = (quantity: string): number =>
-  quantity.endsWith("m") ? Number(quantity.slice(0, -1)) / 1000 : Number(quantity)
+const cores = (quantity: string): number => (parseQuantity(quantity, -3) ?? 0) / 1000
 
 /** Dragonfly runs a thread per CPU of its limit, else per CPU of the node, and each thread needs
- * 256 MiB of `maxmemory`. So the threads and `maxmemory` follow the limits instead of the node:
- * the CPU limit sets the threads (the flag is ignored then), else the memory limit holds 80% of
- * 256 MiB each. https://github.com/dragonflydb/dragonfly/blob/main/src/server/dfly_main.cc */
+ * 256 MiB of `maxmemory`. The threads and `maxmemory` follow the limits, not the node. The CPU
+ * limit sets the threads (the flag is ignored then). Otherwise the memory limit holds 80% of
+ * 256 MiB for each thread. https://github.com/dragonflydb/dragonfly/blob/main/src/server/dfly_main.cc */
 export function dragonflyArgs(limits: Resources["limits"]): string[] {
   const cpu = limits.cpu ? cores(limits.cpu) : 0
   const threads =
-    cpu > 0 ? Math.ceil(cpu) : Math.max(1, Math.floor((0.8 * bytes(limits.memory)) / (256 * MIB)))
+    cpu > 0
+      ? Math.ceil(cpu)
+      : Math.max(1, Math.floor((0.8 * bytes(limits.memory ?? "")) / (256 * MIB)))
   return [
     `--proactor_threads=${threads}`,
     `--maxmemory=${threads * 256}mb`,
@@ -144,31 +189,12 @@ export function dragonflyArgs(limits: Resources["limits"]): string[] {
   ]
 }
 
-const DRAGONFLY_OWN = ["--proactor_threads=", "--maxmemory=", "--version_check="]
-
-/** `args` with the flags Zeabur sets from the size replaced and the others kept. */
-function withDragonflyArgs(args: unknown, limits: Resources["limits"]): string[] {
-  return [
-    ...((args as string[] | undefined) ?? []).filter(
-      (arg) => !DRAGONFLY_OWN.some((own) => arg.startsWith(own)),
-    ),
-    ...dragonflyArgs(limits),
-  ]
+/** The least memory limit that holds Dragonfly's `maxmemory`: 320 MiB for each thread, which is
+ * one per core of the CPU limit, and at least one. */
+export function dragonflyLeastMemory(limits: Resources["limits"]): string {
+  const cpu = limits.cpu ? cores(limits.cpu) : 0
+  return `${Math.max(1, Math.ceil(cpu)) * 320}Mi`
 }
-
-/** The preset whose numbers the database asks for, if any. */
-export function presetOf(engine: Engine, resources: unknown): SizePreset | undefined {
-  const asked = sorted(resources ?? null)
-  return sizePresets.find((p) => sorted(presetResources[engine][p]) === asked)
-}
-
-/** JSON with object keys in order: the API may return them in another. */
-const sorted = (value: unknown): string =>
-  JSON.stringify(value, (_, v: unknown) =>
-    v && typeof v === "object" && !Array.isArray(v)
-      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b)))
-      : v,
-  )
 
 export interface NewDatabase {
   engine: Engine
@@ -179,7 +205,6 @@ export interface NewDatabase {
   storage: string
   /** The StorageClass its volumes ask for; none for the cluster's default. */
   storageClass?: string
-  size: SizePreset
 }
 
 /** MongoDB 8 or later, from a version label (`8.0`), a version (`8.0.32-14`) or an image. */
@@ -222,45 +247,35 @@ export function perThreadCaches(spec: Manifest, version?: string | null) {
 
 /** The note a MongoDB 8 gets: the setting is there, or missing. */
 export function rseqNote(database: Database): "set" | "missing" | undefined {
-  if (database.engine !== "mongodb" || !mongo8OrLater(database.version ?? database.image)) return
+  if (database.engine !== "mongodb" || database.unmanaged) return
+  if (!mongo8OrLater(database.version ?? database.image)) return
   const spec = (database.object as Manifest & { spec?: Manifest }).spec ?? {}
   const replsets = (spec.replsets as Manifest[] | undefined) ?? []
   return replsets.every(hasPerThreadCaches) ? "set" : "missing"
 }
 
-/** The edit that gives an existing MongoDB 8 per-thread caches. */
-export function addPerThreadCaches(database: Database): Change[] {
-  const object = structuredClone(database.object) as Manifest & { spec?: Manifest }
-  perThreadCaches((object.spec ??= {}), database.version ?? database.image)
-  const { group, version, resource } = databaseAddress(database)
-  return [
-    {
-      op: "edit",
-      resource: { group, version, resource },
-      name: database.name,
-      yaml: JSON.stringify(object),
-    },
-  ]
+/** Defaults for the form: one member on a single node, else three. The disk is the template's. */
+const defaults: Record<Engine, { name: string; quorum: boolean }> = {
+  postgresql: { name: "postgres", quorum: false },
+  mongodb: { name: "mongodb", quorum: true },
+  mysql: { name: "mysql", quorum: true },
+  mariadb: { name: "mariadb", quorum: false },
+  dragonfly: { name: "dragonfly", quorum: false },
 }
 
-/** Defaults for the form: one member on a single node, else three. */
-const defaults: Record<Engine, { name: string; storage: string; quorum: boolean }> = {
-  postgresql: { name: "postgres", storage: "5Gi", quorum: false },
-  mongodb: { name: "mongodb", storage: "10Gi", quorum: true },
-  mysql: { name: "mysql", storage: "10Gi", quorum: true },
-  mariadb: { name: "mariadb", storage: "10Gi", quorum: false },
-  dragonfly: { name: "dragonfly", storage: "2Gi", quorum: false },
-}
-
-export function newDatabase(engine: Engine, nodes: number): NewDatabase {
+export function newDatabase(
+  engine: Engine,
+  nodes: number,
+  templates: readonly AppTemplate[] = [],
+): NewDatabase {
   const d = defaults[engine]
+  const version = templateInput(templateOf(engine, templates), "version")?.schema.default
   return {
     engine,
     name: d.name,
-    version: versions[engine][0]?.label ?? "",
+    version: version != null ? String(version) : (versionChoices(engine, templates)[0] ?? ""),
     members: d.quorum && nodes > 1 ? 3 : 1,
-    storage: d.storage,
-    size: "small",
+    storage: inputDefault(templateOf(engine, templates), "storage") ?? "",
   }
 }
 
@@ -274,24 +289,23 @@ export const memberChoices: Record<Engine, number[]> = {
   dragonfly: [1, 2, 3],
 }
 
-const DNS_LABEL = /^[a-z]([-a-z0-9]*[a-z0-9])?$/
-/** Short enough for every name the operators derive from it (`<name>-rs0-0`, `<name>-backups`,
- * `moco-backup-<name>`). */
-const NAME_MAX = 30
+/** The server refuses objects labelled with a longer name: the operators derive names from it
+ * (`<name>-rs0-0`, `<name>-backups`, `moco-backup-<name>`). */
+const NAME = rules.DatabaseName
 
 export type NameProblem = "empty" | "invalid" | "long" | "taken"
 
 export function nameProblem(name: string, taken: string[]): NameProblem | undefined {
   if (name === "") return "empty"
-  if (name.length > NAME_MAX) return "long"
-  if (!DNS_LABEL.test(name)) return "invalid"
+  const problem = textProblem(name, NAME)
+  if (problem) return problem
   if (taken.includes(name)) return "taken"
   return undefined
 }
 
 const create = (object: Manifest): Change => ({
   op: "create",
-  object: object as Record<string, never>,
+  object: { ...object },
 })
 
 /** Every object Zeabur makes for a database carries this label with the database's name, so
@@ -301,16 +315,23 @@ export const DATABASE_LABEL = "zeabur.com/database"
 /** `changes`, with each object they create labelled as made for `database`. */
 export function madeFor(database: string, changes: Change[]): Change[] {
   return changes.map((change) => {
-    if (change.op !== "create" && change.op !== "copyS3Keys") return change
-    const object = change.object as Manifest & { metadata?: Manifest }
-    const metadata = object.metadata ?? {}
-    const labels = { ...(metadata.labels as Manifest | undefined), [DATABASE_LABEL]: database }
-    return { ...change, object: { ...object, metadata: { ...metadata, labels } } as never }
+    if (change.op === "create" && change.object)
+      return { ...change, object: labelled(database, change.object) }
+    if (change.op === "copyS3Keys") return { ...change, object: labelled(database, change.object) }
+    return change
   })
 }
 
-const imageOf = (engine: Engine, label: string) =>
-  versions[engine].find((v) => v.label === label)?.image ?? versions[engine][0]?.image ?? ""
+const labelled = (database: string, object: Manifest): Manifest => {
+  const metadata = (object.metadata as Manifest | undefined) ?? {}
+  const labels = { ...(metadata.labels as Manifest | undefined), [DATABASE_LABEL]: database }
+  return { ...object, metadata: { ...metadata, labels } }
+}
+
+const imageOf = (engine: Engine, label: string) => {
+  const offered = versions[engine] ?? []
+  return offered.find((v) => v.label === label)?.image ?? offered[0]?.image ?? ""
+}
 
 const restricted = {
   allowPrivilegeEscalation: false,
@@ -333,19 +354,13 @@ const claimSpec = (storage: string, storageClass?: string) => ({
   resources: { requests: { storage } },
 })
 
-const ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-
-/** 24 letters and digits, safe in a URL without escaping. */
-export function newPassword(): string {
-  let out = ""
-  while (out.length < 24)
-    for (const byte of crypto.getRandomValues(new Uint8Array(32)))
-      if (byte < 248 && out.length < 24) out += ALPHABET[byte % ALPHABET.length]
-  return out
-}
-
-const secret = (name: string, data: Record<string, string>) =>
-  create({ apiVersion: "v1", kind: "Secret", metadata: { name }, type: "Opaque", stringData: data })
+/** A new Secret `name` whose key `password` Zeabur makes at apply: 24 base64url characters, safe
+ * in a URL without escaping. */
+export const passwordSecret = (name: string): Change => ({
+  op: "create",
+  object: { apiVersion: "v1", kind: "Secret", metadata: { name }, type: "Opaque" },
+  generate: { password: { bytes: 18, encoding: "base64url" } },
+})
 
 /** MOCO's containers besides `mysqld`, which run as the pod's user. */
 const MOCO_CONTAINERS = ["agent", "moco-init", "slow-log"]
@@ -353,23 +368,7 @@ const MOCO_CONTAINERS = ["agent", "moco-init", "slow-log"]
 type Build = (form: NewDatabase, image: string, resources: Resources) => Manifest
 
 /** The object the form creates, by engine. */
-const BUILD: Record<Engine, Build> = {
-  postgresql: (form, image, resources) => {
-    return {
-      apiVersion: "postgresql.cnpg.io/v1",
-      kind: "Cluster",
-      metadata: { name: form.name },
-      spec: {
-        instances: form.members,
-        imageName: image,
-        storage: {
-          size: form.storage,
-          ...(form.storageClass ? { storageClass: form.storageClass } : {}),
-        },
-        resources,
-      },
-    }
-  },
+const BUILD: Record<Exclude<Engine, "postgresql">, Build> = {
   mongodb: (form, image, resources) => {
     const object = {
       apiVersion: "psmdb.percona.com/v1",
@@ -396,6 +395,8 @@ const BUILD: Record<Engine, Build> = {
           },
         ],
         sharding: { enabled: false },
+        // Without a name the operator uses one shared by every cluster of the namespace.
+        secrets: { users: `${form.name}-secrets` },
         // The user services connect as; the operator keeps its password in
         // `<name>-custom-user-secret`, key `app`.
         users: [{ name: "app", db: "app", roles: [{ name: "readWrite", db: "app" }] }],
@@ -482,22 +483,41 @@ const BUILD: Record<Engine, Build> = {
   },
 }
 
-const databaseObject = (form: NewDatabase): Manifest =>
+const databaseObject = (
+  form: NewDatabase & { engine: Exclude<Engine, "postgresql"> },
+  templates: readonly AppTemplate[],
+): Manifest =>
   BUILD[form.engine](
     form,
     imageOf(form.engine, form.version),
-    presetResources[form.engine][form.size],
+    startingResources(form.engine, templates),
   )
 
+/** The template change that creates the database, with the form's values as its inputs. The
+ * template's own defaults give its CPU and memory. */
+function fromTemplate(form: NewDatabase, template: AppTemplate): Change {
+  const values: Record<string, string | undefined> = {
+    name: form.name,
+    version: form.version,
+    members: String(form.members),
+    storage: form.storage,
+    storageClass: form.storageClass,
+  }
+  const inputs = Object.fromEntries(
+    template.inputs.flatMap((i) => {
+      const value = values[i.name]
+      return value ? [[i.name, value]] : []
+    }),
+  )
+  return { op: "template", template: template.id, revision: template.revision, inputs }
+}
+
 /** The Secrets Zeabur makes for a database: the app passwords, MariaDB's root, Dragonfly's. */
-function passwordSecrets(form: NewDatabase, password: () => string): Change[] {
-  if (form.engine === "mysql") return [secret(`${form.name}-app`, { password: password() })]
+function passwordSecrets(form: NewDatabase): Change[] {
+  if (form.engine === "mysql") return [passwordSecret(`${form.name}-app`)]
   if (form.engine === "mariadb")
-    return [
-      secret(`${form.name}-root`, { password: password() }),
-      secret(`${form.name}-app`, { password: password() }),
-    ]
-  if (form.engine === "dragonfly") return [secret(`${form.name}-auth`, { password: password() })]
+    return [passwordSecret(`${form.name}-root`), passwordSecret(`${form.name}-app`)]
+  if (form.engine === "dragonfly") return [passwordSecret(`${form.name}-auth`)]
   return []
 }
 
@@ -550,20 +570,30 @@ function appSetup(form: NewDatabase, image: string): Manifest {
   }
 }
 
-export const createDatabase = (form: NewDatabase, password = newPassword): Change[] =>
-  madeFor(form.name, [
-    ...passwordSecrets(form, password),
-    create(databaseObject(form)),
+/** The changes that create the database; an engine made from a template needs it in
+ * `templates`. */
+export function createDatabase(form: NewDatabase, templates: readonly AppTemplate[]): Change[] {
+  if (form.engine === "postgresql") {
+    const template = templateOf(form.engine, templates)
+    if (!template) throw new Error(`Zeabur offers no ${TEMPLATES[form.engine]} template`)
+    return [fromTemplate(form, template)]
+  }
+  return madeFor(form.name, [
+    ...passwordSecrets(form),
+    create(databaseObject({ ...form, engine: form.engine }, templates)),
     ...(form.engine === "mysql" ? [create(appSetup(form, imageOf("mysql", form.version)))] : []),
   ])
-
-export type Frequency = "daily" | "weekly"
+}
 
 export interface BackupTarget extends S3Target {
-  frequency: Frequency
+  time: BackupTime
   /** How many days of backups to keep. */
   keepDays: number
 }
+
+/** The days of backups a database keeps, as the cluster's backups. */
+const KEEP_DAYS = rules["BackupsPlanRequest.schedule.keepDays"]
+const MAX_KEEP_DAYS = KEEP_DAYS.maximum
 
 export const newBackupTarget = (): BackupTarget => ({
   endpoint: "",
@@ -572,18 +602,24 @@ export const newBackupTarget = (): BackupTarget => ({
   region: "",
   accessKey: "",
   secretKey: "",
-  frequency: "daily",
-  keepDays: 7,
+  time: DEFAULT_TIME,
+  keepDays: KEEP_DAYS.default,
 })
 
 export type TargetProblem = "endpoint" | "bucket" | "keys" | "keep"
 
-export function targetProblems(target: BackupTarget): TargetProblem[] {
+/** What is wrong with the form; with `keysExist`, keys left empty keep the Secret's. */
+export function targetProblems(target: BackupTarget, keysExist = false): TargetProblem[] {
   const problems: TargetProblem[] = []
   if (!/^https?:\/\/[^\s/]+/.test(target.endpoint.trim())) problems.push("endpoint")
-  if (!/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(target.bucket.trim())) problems.push("bucket")
-  if (needsKeys(target)) problems.push("keys")
-  if (!Number.isInteger(target.keepDays) || target.keepDays < 1 || target.keepDays > 365)
+  if (!fits(target.bucket.trim(), rules["BackupsPlanRequest.location.bucket"]))
+    problems.push("bucket")
+  if (needsKeys(target) && !keepsKeys(target, keysExist)) problems.push("keys")
+  if (
+    !Number.isInteger(target.keepDays) ||
+    target.keepDays < KEEP_DAYS.minimum ||
+    target.keepDays > MAX_KEEP_DAYS
+  )
     problems.push("keep")
   return problems
 }
@@ -598,12 +634,6 @@ export const backupNames = (name: string) => ({
 
 const folder = (target: BackupTarget, name: string) =>
   target.path.trim().replace(/^\/+|\/+$/g, "") || name
-
-/** CloudNativePG's cron has a seconds field first; Percona's has five fields. 03:00 UTC. */
-const cron = (frequency: Frequency, seconds: boolean) =>
-  `${seconds ? "0 " : ""}0 3 * * ${frequency === "weekly" ? "0" : "*"}`
-
-const PLUGIN = "barman-cloud.cloudnative-pg.io"
 
 /** The bucket and folder of `s3://bucket/folder`. */
 export function splitDestination(destination: string | null | undefined) {
@@ -624,285 +654,261 @@ export const jobAccount = (name: string): Change =>
  * the Jobs Pending on a small node. */
 export const MOCO_JOB_RESOURCES = { threads: 2, cpu: "500m", memory: "1Gi" } as const
 
-/** MOCO's backup and restore Jobs: the bucket, the keys from `secretName` as AWS variables, and a
- * scratch volume as big as the data. They run as the ServiceAccount `account`.
- * https://cybozu-go.github.io/moco/backup.html */
-function mocoJobConfig(
-  database: Pick<Database, "storage" | "storageClass">,
-  bucket: string,
-  endpoint: string | null | undefined,
-  secretName: string,
-  account: string,
-) {
-  return {
-    serviceAccountName: account,
-    bucketConfig: {
-      bucketName: bucket,
-      ...(endpoint ? { endpointURL: endpoint } : {}),
-      usePathStyle: true,
-    },
-    envFrom: [{ secretRef: { name: secretName } }],
-    ...MOCO_JOB_RESOURCES,
-    workVolume: {
-      ephemeral: {
-        volumeClaimTemplate: {
-          spec: claimSpec(database.storage ?? "10Gi", database.storageClass ?? undefined),
-        },
-      },
-    },
-  }
-}
+/** The engines Zeabur backs up to S3. */
+export type BackupEngine = Exclude<Engine, "dragonfly">
 
-/** mariadb-operator's S3 storage: the endpoint without its scheme, TLS from it. */
-function mariaStorage(
-  bucket: string,
-  prefix: string,
-  endpoint: string,
-  region: string,
-  secretName: string,
-) {
-  return {
-    s3: {
-      bucket,
-      prefix,
-      endpoint: endpoint.replace(/^https?:\/\//, "").replace(/\/+$/, ""),
-      region: region || "us-east-1",
-      accessKeyIdSecretKeyRef: { name: secretName, key: "AWS_ACCESS_KEY_ID" },
-      secretAccessKeySecretKeyRef: { name: secretName, key: "AWS_SECRET_ACCESS_KEY" },
-      tls: { enabled: endpoint.startsWith("https://") },
-    },
-  }
-}
+export const backsUp = (engine: Engine): engine is BackupEngine => engine !== "dragonfly"
 
-const TEMPLATE_LABEL = "templates.zeabur.com/template"
+/** Whether the page asks to set up backups: Zeabur backs up the engine, the database is not one
+ * Zeabur did not create, and no backup store is in use yet. */
+export const asksForBackups = (database: Database) =>
+  backsUp(database.engine) &&
+  !database.unmanaged &&
+  !unreadAsWhole(database.errors) &&
+  !database.backups.store?.inUse
 
-/** The labels of a MariaDB Backup's Pods: `app.kubernetes.io/component: backup`, and the template
- * label of the database's Pods, so that a catalogue template's NetworkPolicies let them reach the
- * database and the backup store. */
-function mariaBackupPods(database: Database) {
-  const spec = (database.object as { spec?: { podMetadata?: { labels?: Record<string, string> } } })
-    .spec
-  const template = spec?.podMetadata?.labels?.[TEMPLATE_LABEL]
-  return {
-    labels: {
-      "app.kubernetes.io/component": "backup",
-      ...(template ? { [TEMPLATE_LABEL]: template } : {}),
-    },
-  }
-}
+/** The operators Zeabur creates databases with: not those whose databases it
+ * does not create. */
+export const creatable = (operators: Schemas.DatabaseOperator[]) =>
+  operators.filter((o) => !o.unmanaged)
 
-const awsKeys = (name: string, target: BackupTarget, region: string) =>
-  keysSecret(name, target, AWS_KEYS, { AWS_REGION: region || "us-east-1" })
+/** The database's engine, for a database that `backsUp`. */
+export const backupEngine = (database: Database) => database.engine as BackupEngine
 
 /** Engines whose backups have no retention: the person sets a lifecycle rule on the bucket. */
-export const keepsEverything = (engine: Engine) => engine === "mysql" || engine === "dragonfly"
+export const keepsEverything = (engine: Engine) => engine === "mysql"
 
 /** MOCO writes to a fixed folder, `moco/<namespace>/<name>`. */
 export const fixedFolder = (engine: Engine) => engine === "mysql"
 
-/**
- * The writes that back a database up: the keys as a Secret, where backups go, the schedule, and
- * the database edited to use them (`object` is the database as written, `Database.object`).
- */
-export function enableBackups(database: Database, target: BackupTarget): Change[] {
+/** The keys of the backups' Secret, and the key of the region where the Secret holds it. */
+const SECRET_KEYS: Record<
+  BackupEngine,
+  { accessKeyId: string; secretAccessKey: string; region?: string }
+> = {
+  postgresql: {
+    accessKeyId: "ACCESS_KEY_ID",
+    secretAccessKey: "ACCESS_SECRET_KEY",
+    region: "REGION",
+  },
+  mongodb: AWS_KEYS,
+  mysql: { ...AWS_KEYS, region: "AWS_REGION" },
+  mariadb: { ...AWS_KEYS, region: "AWS_REGION" },
+}
+
+/** Engines whose region only the keys Secret holds, so the page cannot show it. */
+export const regionInSecret = (engine: Engine) => engine === "postgresql" || engine === "mysql"
+
+/** The name of the object Zeabur keeps the destination in, as `Store.name` says it. */
+const storeName = (database: Database) => {
   const names = backupNames(database.name)
-  const endpoint = target.endpoint.trim()
-  const bucket = target.bucket.trim()
-  const region = target.region.trim()
-  const object = structuredClone(database.object) as Manifest & { spec?: Manifest }
-  const spec = (object.spec ??= {})
-  const { group, version, resource } = databaseAddress(database)
-  const edit = (): Change => ({
-    op: "edit",
-    resource: { group, version, resource },
-    name: database.name,
-    yaml: JSON.stringify(object),
-  })
-  switch (database.engine) {
-    case "postgresql": {
-      const keys = keysSecret(
-        names.secret,
-        target,
-        { accessKeyId: "ACCESS_KEY_ID", secretAccessKey: "ACCESS_SECRET_KEY" },
-        region ? { REGION: region } : {},
-      )
-      const store = create({
-        apiVersion: "barmancloud.cnpg.io/v1",
-        kind: "ObjectStore",
-        metadata: { name: names.store },
-        spec: {
-          retentionPolicy: `${target.keepDays}d`,
-          configuration: {
-            destinationPath: `s3://${bucket}/${folder(target, database.name)}`,
-            endpointURL: endpoint,
-            s3Credentials: {
-              accessKeyId: { name: names.secret, key: "ACCESS_KEY_ID" },
-              secretAccessKey: { name: names.secret, key: "ACCESS_SECRET_KEY" },
-              ...(region ? { region: { name: names.secret, key: "REGION" } } : {}),
-            },
-            wal: { compression: "gzip" },
-            data: { compression: "gzip" },
-          },
-        },
-      })
-      const plugins = ((spec.plugins as Manifest[] | undefined) ?? []).filter(
-        (p) => p.name !== PLUGIN,
-      )
-      spec.plugins = [
-        ...plugins,
-        { name: PLUGIN, isWALArchiver: true, parameters: { barmanObjectName: names.store } },
-      ]
-      const schedule = create({
-        apiVersion: "postgresql.cnpg.io/v1",
-        kind: "ScheduledBackup",
-        metadata: { name: names.schedule },
-        spec: {
-          schedule: cron(target.frequency, true),
-          backupOwnerReference: "self",
-          cluster: { name: database.name },
-          method: "plugin",
-          pluginConfiguration: { name: PLUGIN },
-        },
-      })
-      return madeFor(database.name, [keys, store, edit(), schedule])
-    }
-    case "mongodb": {
-      const keys = keysSecret(names.secret, target, AWS_KEYS)
-      const backup = (spec.backup as Manifest | undefined) ?? {}
-      const runs = target.frequency === "weekly" ? Math.ceil(target.keepDays / 7) : target.keepDays
-      spec.backup = {
-        ...backup,
-        enabled: true,
-        image: (backup.image as string | undefined) ?? PBM_IMAGE,
-        storages: {
-          ...(backup.storages as Manifest | undefined),
-          backups: {
-            type: "s3",
-            s3: {
-              bucket,
-              prefix: folder(target, database.name),
-              endpointUrl: endpoint,
-              region: region || "us-east-1",
-              credentialsSecret: names.secret,
-              forcePathStyle: true,
-            },
-          },
-        },
-        tasks: [
-          ...((backup.tasks as Manifest[] | undefined) ?? []).filter((t) => t.name !== "scheduled"),
-          {
-            name: "scheduled",
-            enabled: true,
-            schedule: cron(target.frequency, false),
-            storageName: "backups",
-            type: "logical",
-            retention: { type: "count", count: runs, deleteFromStorage: true },
-          },
-        ],
-      }
-      return madeFor(database.name, [keys, edit()])
-    }
-    case "mysql": {
-      const keys = awsKeys(names.secret, target, region)
-      const policy = create({
-        apiVersion: "moco.cybozu.com/v1beta2",
-        kind: "BackupPolicy",
-        metadata: { name: names.store },
-        spec: {
-          schedule: cron(target.frequency, false),
-          concurrencyPolicy: "Forbid",
-          jobConfig: mocoJobConfig(database, bucket, endpoint, names.secret, names.account),
-        },
-      })
-      spec.backupPolicyName = names.store
-      return madeFor(database.name, [jobAccount(names.account), keys, policy, edit()])
-    }
-    case "mariadb": {
-      const keys = awsKeys(names.secret, target, region)
-      const backup = create({
-        apiVersion: "k8s.mariadb.com/v1alpha1",
-        kind: "Backup",
-        metadata: { name: names.schedule },
-        spec: {
-          mariaDbRef: { name: database.name },
-          schedule: { cron: cron(target.frequency, false) },
-          maxRetention: `${target.keepDays * 24}h`,
-          compression: "gzip",
-          storage: mariaStorage(
-            bucket,
-            folder(target, database.name),
-            endpoint,
-            region,
-            names.secret,
-          ),
-          podMetadata: mariaBackupPods(database),
-          podSecurityContext: restrictedPod(999),
-          securityContext: restricted,
-        },
-      })
-      return madeFor(database.name, [keys, backup])
-    }
-    case "dragonfly": {
-      const keys = awsKeys(names.secret, target, region)
-      const https = !endpoint.startsWith("http://")
-      const host = endpoint.replace(/^https?:\/\//, "").replace(/\/+$/, "")
-      const own = (arg: string) =>
-        arg.startsWith("--s3_endpoint=") || arg.startsWith("--s3_use_https=")
-      spec.args = [
-        ...((spec.args as string[] | undefined) ?? []).filter((arg) => !own(arg)),
-        `--s3_endpoint=${host}`,
-        `--s3_use_https=${https}`,
-      ]
-      const key = (name: string) => ({
-        name,
-        valueFrom: { secretKeyRef: { name: names.secret, key: name } },
-      })
-      spec.env = [
-        ...((spec.env as Manifest[] | undefined) ?? []).filter(
-          (e) => !String(e.name).startsWith("AWS_"),
-        ),
-        key("AWS_ACCESS_KEY_ID"),
-        key("AWS_SECRET_ACCESS_KEY"),
-        key("AWS_REGION"),
-      ]
-      spec.snapshot = {
-        ...(spec.snapshot as Manifest | undefined),
-        dir: `s3://${bucket}/${folder(target, database.name)}`,
-        cron: cron(target.frequency, false),
-      }
-      return madeFor(database.name, [keys, edit()])
-    }
+  const name: Record<BackupEngine, string> = {
+    postgresql: names.store,
+    mongodb: "backups",
+    mysql: names.store,
+    mariadb: names.schedule,
+  }
+  return name[backupEngine(database)]
+}
+
+/** The schedule Zeabur set up, by its name in `Schedule.name` after the namespace. */
+function ownSchedule(database: Database) {
+  const names = backupNames(database.name)
+  const name: Record<BackupEngine, string> = {
+    postgresql: names.schedule,
+    mongodb: `${database.name}/scheduled`,
+    mysql: names.store,
+    mariadb: names.schedule,
+  }
+  return database.backups.schedules.find((s) => s.name.endsWith(`/${name[backupEngine(database)]}`))
+}
+
+/** The database's backups are the ones Zeabur set up, so its form can change them. */
+export function ownBackups(database: Database) {
+  const store = database.backups.store
+  return (
+    store?.name === storeName(database) && store.secretName === backupNames(database.name).secret
+  )
+}
+
+/** Whole days in a duration such as "7d" or "168h". */
+export function daysOf(duration: string) {
+  const days = /^(\d+)d$/.exec(duration)?.[1]
+  if (days) return Number(days)
+  const hours = Number(/^(\d+)h$/.exec(duration)?.[1] ?? Number.NaN)
+  return hours % 24 === 0 ? hours / 24 : undefined
+}
+
+/** The days MongoDB's `runs` backups cover. The form's most days, weekly, round up to one more
+ * week, which reads back as those days. */
+function mongoDays(runs: number, weekly: boolean) {
+  if (!weekly) return runs
+  const days = runs * 7
+  return days - 7 < MAX_KEEP_DAYS ? Math.min(days, MAX_KEEP_DAYS) : days
+}
+
+/** The form as the database's backups are, with no keys: the keys Secret stays. */
+export function currentTarget(database: Database): BackupTarget {
+  const store = database.backups.store
+  const { bucket, folder } = splitDestination(store?.destination)
+  // MongoDB's schedule and retention are the scheduled task's, which the form writes.
+  const task = database.engine === "mongodb" ? scheduledTask(mongoBackup(database)) : undefined
+  const cron = String(task?.schedule ?? ownSchedule(database)?.cron ?? "")
+  const time = backupTimeOf(cron) ?? DEFAULT_TIME
+  const count = (task?.retention as Manifest | undefined)?.count
+  const days = task ? mongoDays(Number(count), time.weekly) : daysOf(store?.retention ?? "")
+  return {
+    ...newBackupTarget(),
+    endpoint: store?.endpoint ?? "",
+    bucket,
+    path: fixedFolder(database.engine) ? "" : folder,
+    region: store?.region ?? "",
+    time,
+    keepDays: days || 7,
   }
 }
 
-/** Engines whose database restarts once its backups are turned on: a sidecar or new arguments. */
-const restartsForBackups = (engine: Engine) =>
-  engine === "postgresql" || engine === "mongodb" || engine === "dragonfly"
+/** The keys Secret exists and the form names no other keys, so the Secret stays. */
+const keepsKeys = (target: BackupTarget, keysExist: boolean) =>
+  keysExist &&
+  target.destination === undefined &&
+  target.accessKey.trim() === "" &&
+  target.secretKey.trim() === ""
 
-/** What `enableBackups` does, in the form's words. */
-export function backupsSummary(t: Translate, database: Database, target: BackupTarget) {
-  const names = backupNames(database.name)
+/** The keys Secret, by its `keys`, holds the region. */
+const holdsRegion = (database: Database, keys: string[]) => {
+  const key = SECRET_KEYS[backupEngine(database)].region
+  return key !== undefined && keys.includes(key)
+}
+
+/** Whether the keys Secret exists, by its values (`data`) or by the project's Secrets as listed,
+ * and whether it holds the region. A Secret the person may list but not read is taken to hold it,
+ * as Zeabur writes it. */
+export function backupKeys(
+  database: Database,
+  data?: Record<string, string>,
+  listed?: Schemas.ObjectList,
+) {
+  if (data !== undefined)
+    return { keysExist: true, regionSaved: holdsRegion(database, Object.keys(data)) }
+  const secret = backupNames(database.name).secret
+  const keysExist = (listed?.items ?? []).some(
+    (kind) => kind.resource === "secrets" && kind.items.some((o) => o.name === secret),
+  )
+  return { keysExist, regionSaved: keysExist }
+}
+
+/** The task Zeabur schedules MongoDB's backups with. */
+const scheduledTask = (backup: Manifest | undefined) =>
+  ((backup?.tasks as Manifest[] | undefined) ?? []).find((t) => t.name === "scheduled")
+
+const mongoBackup = (database: Database) =>
+  (database.object as { spec?: { backup?: Manifest } }).spec?.backup
+
+/** The keys the form sends: a destination's, typed ones, or none to keep the keys Secret's. */
+function formKeys(target: BackupTarget, keysExist: boolean): Schemas.BackupKeys | undefined {
+  if (target.destination !== undefined) return { type: "destination", name: target.destination }
+  if (keepsKeys(target, keysExist)) return undefined
+  return { type: "typed", accessKey: target.accessKey.trim(), secretKey: target.secretKey.trim() }
+}
+
+/** The form that backs the database up as `target` says. `keysExist` says the keys Secret
+ * exists, so empty keys keep its keys. */
+export const backupsForm = (
+  target: BackupTarget,
+  keysExist = false,
+): Schemas.DatabaseBackupsForm => ({
+  endpoint: target.endpoint.trim(),
+  bucket: target.bucket.trim(),
+  path: target.path.trim(),
+  region: target.region.trim(),
+  keys: formKeys(target, keysExist),
+  time: target.time,
+  keepDays: target.keepDays,
+})
+
+/** Engines whose database restarts once its backups are turned on or off: a sidecar or new
+ * arguments. */
+const restartsForBackups = (engine: Engine) => engine === "postgresql" || engine === "mongodb"
+
+const where = (database: Database, target: BackupTarget) => {
   const namespace = database.origin.namespace ?? ""
   const path = fixedFolder(database.engine)
     ? `moco/${namespace}/${database.name}`
     : folder(target, database.name)
-  const where = `s3://${target.bucket.trim()}/${path} (${target.endpoint.trim()})`
+  return `s3://${target.bucket.trim()}/${path} (${target.endpoint.trim()})`
+}
+
+/** The destination changes: another bucket, folder, endpoint or region. */
+function moves(database: Database, target: BackupTarget, current: BackupTarget) {
+  const region = target.region.trim()
+  return (
+    target.bucket.trim() !== current.bucket ||
+    target.endpoint.trim() !== current.endpoint ||
+    (!fixedFolder(database.engine) &&
+      folder(target, database.name) !== folder(current, database.name)) ||
+    (region !== current.region && (region !== "" || !regionInSecret(database.engine)))
+  )
+}
+
+function keysLine(t: Translate, database: Database, target: BackupTarget, keysExist: boolean) {
+  const secret = backupNames(database.name).secret
+  if (target.destination !== undefined)
+    return [
+      t(keysExist ? "db.backup.saidCopyKeys" : "confirm.copyS3Keys", secret, target.destination),
+    ]
+  if (!keysExist) return [t("db.backup.saidKeys", secret)]
+  return keepsKeys(target, keysExist) ? [] : [t("db.backup.saidNewKeys", secret)]
+}
+
+/** What `backupsForm` does, in the form's words. */
+export function backupsSummary(
+  t: Translate,
+  database: Database,
+  target: BackupTarget,
+  keysExist = false,
+) {
+  const on = backupsOn(database)
+  const restarts = !on && restartsForBackups(database.engine)
   return {
     lines: [
-      t("db.backup.said", database.name, target.frequency === "weekly", where),
+      t("db.backup.said", database.name, timeWords(t, target.time), where(database, target)),
       keepsEverything(database.engine)
         ? t("db.backup.keepsEverything")
         : t("db.backup.saidKeep", target.keepDays),
-      target.destination === undefined
-        ? t("db.backup.saidKeys", names.secret)
-        : t("confirm.copyS3Keys", names.secret, target.destination),
-      ...(restartsForBackups(database.engine) ? [t("db.backup.saidRestart", database.name)] : []),
+      ...keysLine(t, database, target, keysExist),
+      ...(restarts ? [t("db.backup.saidRestart", database.name)] : []),
     ],
-    action: t("db.backup.setUp"),
+    action: t(on ? "db.backup.change" : "db.backup.setUp"),
   }
 }
 
-/** What `backUpNow` does, in the form's words. */
+/** What `backupsForm` costs that its lines do not say. */
+export function backupsNotes(t: Translate, database: Database, target: BackupTarget) {
+  const current = ownBackups(database) ? currentTarget(database) : undefined
+  if (!current || !moves(database, target, current)) return []
+  return [
+    t("db.backup.moved", where(database, current)),
+    ...(database.engine === "postgresql" ? [t("db.backup.movedPitr")] : []),
+  ]
+}
+
+/** What turning backups off does, in the form's words. */
+export function turnOffSummary(t: Translate, database: Database) {
+  const current = currentTarget(database)
+  return {
+    lines: [
+      t("db.backup.saidOff", database.name, where(database, current)),
+      t("db.backup.saidOffKept", backupNames(database.name).secret),
+      ...(restartsForBackups(database.engine)
+        ? [t("db.backup.saidOffRestart", database.name)]
+        : []),
+    ],
+    action: t("db.backup.turnOff"),
+  }
+}
+
+/** What a backup now does, in the form's words. */
 export function backUpNowSummary(t: Translate, database: Database) {
   const destination = database.backups.store?.destination
   return {
@@ -915,90 +921,54 @@ export function backUpNowSummary(t: Translate, database: Database) {
   }
 }
 
-/** A name for an on-demand backup: the database's, and the time to the second. */
-export function backupName(database: string, now: Date) {
-  const stamp = now
-    .toISOString()
-    .replace(/[-:]/g, "")
-    .replace(/\.\d+Z$/, "")
-    .replace("T", "-")
-    .toLowerCase()
-  return `${database}-${stamp}`
-}
-
-/** Engines that take a backup on demand: MOCO and Dragonfly only back up on their schedule. */
+/** Engines that take a backup on demand: MOCO only backs up on its schedule. */
 export const canBackUpNow = (engine: Engine) =>
   engine === "postgresql" || engine === "mongodb" || engine === "mariadb"
 
-/** One backup, now, to where the database's backups go. */
-export function backUpNow(database: Database, now: Date): Change[] {
-  const name = backupName(database.name, now)
-  const store = database.backups.store
-  if (database.engine === "postgresql")
-    return madeFor(database.name, [
-      create({
-        apiVersion: "postgresql.cnpg.io/v1",
-        kind: "Backup",
-        metadata: { name },
-        spec: {
-          cluster: { name: database.name },
-          method: "plugin",
-          pluginConfiguration: { name: PLUGIN },
-        },
-      }),
-    ])
-  if (database.engine === "mariadb") {
-    const { bucket, folder: prefix } = splitDestination(store?.destination)
-    return madeFor(database.name, [
-      create({
-        apiVersion: "k8s.mariadb.com/v1alpha1",
-        kind: "Backup",
-        metadata: { name },
-        spec: {
-          mariaDbRef: { name: database.name },
-          compression: "gzip",
-          storage: mariaStorage(
-            bucket,
-            prefix,
-            store?.endpoint ?? "",
-            store?.region ?? "",
-            store?.secret ?? backupNames(database.name).secret,
-          ),
-          podMetadata: mariaBackupPods(database),
-          podSecurityContext: restrictedPod(999),
-          securityContext: restricted,
-        },
-      }),
-    ])
+/** A PostgreSQL backup still running after this long is shown as stalled. */
+const STALLED_AFTER_MS = 60 * 60 * 1000
+
+/** A PostgreSQL backup that has run past `STALLED_AFTER_MS`; CloudNativePG starts no other
+ * backup of the cluster until it ends. */
+export const isStalled = (database: Database, run: Schemas.BackupRun, now: number) =>
+  database.engine === "postgresql" &&
+  run.outcome === "running" &&
+  !!run.startedAt &&
+  now - Date.parse(run.startedAt) > STALLED_AFTER_MS
+
+/** What removing a backup record does, in the form's words. */
+export function removeBackupSummary(t: Translate, run: Schemas.BackupRun) {
+  return {
+    lines: [t("db.backup.saidRemove", run.name)],
+    action: t("db.backup.remove"),
   }
-  return madeFor(database.name, [
-    create({
-      apiVersion: "psmdb.percona.com/v1",
-      kind: "PerconaServerMongoDBBackup",
-      metadata: { name },
-      spec: {
-        clusterName: database.name,
-        storageName: store?.name ?? "backups",
-        type: "logical",
-      },
-    }),
-  ])
 }
 
-export const stateHealth: Record<Schemas.DatabaseState, Health> = {
-  ready: "ok",
-  progressing: "progress",
-  degraded: "warn",
-  failed: "fail",
-  paused: "idle",
-  unknown: "idle",
+/** The key of the database name for the word of `status`; a word a database never gets reads as unknown. */
+export const dbWord = (status: Schemas.ServiceStatus) => {
+  switch (status.word) {
+    case "ready":
+    case "degraded":
+    case "failed":
+    case "paused":
+      return `db.state.${status.word}` as const
+    case "rollingOut":
+      return "db.state.progressing" as const
+    default:
+      return "db.state.unknown" as const
+  }
 }
 
 /** Whether backups can be taken now: a target is set and in use. */
 export const backupsOn = (database: Database) => database.backups.store?.inUse === true
 
-/** The newest run, if any. */
-export const lastRun = (database: Database) => database.backups.runs[0]
+/** The newest run that read, if any. */
+export const lastRun = (database: Database) => database.backups.runs.find((r) => !r.error)
+
+/** Whether a field of the database or its store that says how backups are set up does not read,
+ * so no backup change is made over it. */
+export const backupFieldsUnknown = (database: Database) =>
+  (database.backups.errors?.length ?? 0) > 0
 
 const SCHEMES: Record<Engine, string> = {
   postgresql: "postgresql",
@@ -1008,21 +978,86 @@ const SCHEMES: Record<Engine, string> = {
   dragonfly: "redis",
 }
 
-/** The connection string, with a placeholder where the password goes. */
-export function connectionUri(database: Database, password = "PASSWORD") {
+/** The connection string. While the password is hidden, `<password>` stands where it goes: not a
+ * value anyone could paste as it is. */
+export function connectionUri(database: Database, password?: string) {
   const c = database.connection
   const scheme = SCHEMES[database.engine]
-  if (database.engine === "dragonfly")
-    return `${scheme}://:${encodeURIComponent(password)}@${c.host}:${c.port}`
-  const user = c.username ? encodeURIComponent(c.username) : "USER"
+  const secret = password === undefined ? "<password>" : encodeURIComponent(password)
+  if (database.engine === "dragonfly") return `${scheme}://:${secret}@${c.host}:${c.port}`
+  const user = c.username ? encodeURIComponent(c.username) : "<username>"
   const options = c.options ? `?${c.options}` : ""
-  return `${scheme}://${user}:${encodeURIComponent(password)}@${c.host}:${c.port}/${c.database ?? ""}${options}`
+  return `${scheme}://${user}:${secret}@${c.host}:${c.port}/${c.database ?? ""}${options}`
+}
+
+/** How to reach the database from the person's computer with `kubectl` and their own
+ * kubeconfig: forward a local port to its Service, read the sign-in from its Secret, and connect
+ * to the local port. */
+export type Outside = {
+  /** `kubectl port-forward` to the database's Service. */
+  forward: string
+  /** The local port the forward listens on. */
+  localPort: number
+  /** `kubectl get secret` for each value of the Secret the connection string needs. */
+  reads: { label: "username" | "password"; command: string }[]
+  /** The connection string on `127.0.0.1`, with `<username>` and `<password>` to fill in. */
+  uri: string
+}
+
+/** The local port: the database's port moved up by 10000 (5432 becomes 15432), so it does not
+ * clash with a database running on the computer itself and stays the same each time. */
+const localPortOf = (port: number) => (port + 10000 <= 65535 ? port + 10000 : port)
+
+/** `kubectl get secret` printing one value. A go-template's `base64decode` decodes it in kubectl
+ * itself, so the command works the same in PowerShell, zsh and bash, where `base64 -d` does not
+ * exist on Windows. A key that is not a plain name is read with `index`. */
+const readCommand = (namespace: string, secret: string, key: string) => {
+  const value = /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) ? `.data.${key}` : `index .data "${key}"`
+  return `kubectl -n ${namespace} get secret ${secret} -o go-template='{{${value} | base64decode}}'`
+}
+
+/** The `kubectl` steps to reach `database` of `project` from outside the cluster. The project is
+ * the namespace, and the host's first label is the Service. */
+export function outside(project: string, database: Database): Outside {
+  const c = database.connection
+  const service = c.host.split(".")[0] ?? c.host
+  const localPort = localPortOf(c.port)
+  const reads: Outside["reads"] = []
+  if (c.secretName && !c.username && c.usernameKey)
+    reads.push({ label: "username", command: readCommand(project, c.secretName, c.usernameKey) })
+  if (c.secretName)
+    reads.push({ label: "password", command: readCommand(project, c.secretName, c.passwordKey) })
+  const user = c.username ? encodeURIComponent(c.username) : "<username>"
+  const address = `127.0.0.1:${localPort}`
+  const db = c.database ?? ""
+  const uri = (() => {
+    switch (database.engine) {
+      case "dragonfly":
+        return c.secretName ? `redis://:<password>@${address}` : `redis://${address}`
+      // The forward reaches one member; the driver must not look for the others, whose
+      // addresses work only inside the cluster.
+      case "mongodb":
+        return `mongodb://${user}:<password>@${address}/${db}?directConnection=true`
+      default:
+        return `${SCHEMES[database.engine]}://${user}:<password>@${address}/${db}`
+    }
+  })()
+  return {
+    forward: `kubectl -n ${project} port-forward svc/${service} ${localPort}:${c.port}`,
+    localPort,
+    reads,
+    uri,
+  }
 }
 
 /** Where the database's own object lives in the objects API: a custom resource of its operator. */
 export function databaseAddress(database: Database): ObjectAddress {
-  const [group = "", version = ""] = database.apiVersion.split("/")
-  return { group, version, resource: database.resource, name: database.name }
+  return {
+    group: database.apiGroup,
+    version: database.apiGroupVersion,
+    resource: database.resource,
+    name: database.name,
+  }
 }
 
 /** The tool an export runs in the primary; Dragonfly has none. */
@@ -1035,7 +1070,7 @@ export const exportTool: Partial<Record<Engine, string>> = {
 
 /** Where the dump downloads from: the server runs the tool through the person's `pods/exec`. */
 export const exportUrl = (project: string, database: Pick<Database, "engine" | "name">) =>
-  `/api/v1/projects/${encodeURIComponent(project)}/databases/${database.engine}/${encodeURIComponent(database.name)}/export`
+  getExportDatabaseUrl(project, database.engine, database.name)
 
 /** The container the server runs in, in each member. */
 export const serverContainer: Record<Engine, string> = {
@@ -1052,7 +1087,7 @@ export function shellPod(database: Database): string {
     case "postgresql":
       return database.primary ?? `${database.name}-1`
     case "mongodb":
-      return `${database.name}-rs0-0`
+      return database.provider === MCK ? `${database.name}-0` : `${database.name}-rs0-0`
     case "mysql":
       return database.primary ?? `moco-${database.name}-0`
     case "mariadb":
@@ -1065,6 +1100,21 @@ export function shellPod(database: Database): string {
 const mongoLogin =
   'mongosh -u "$(cat /etc/users-secret/MONGODB_DATABASE_ADMIN_USER)" -p "$(cat /etc/users-secret/MONGODB_DATABASE_ADMIN_PASSWORD)" --authenticationDatabase admin'
 
+/** `mongosh` in an MCK member. MCK mounts no user's password there, so it signs in with
+ * `db.auth()`. With TLS, MCK mounts its CA as the only file in /var/lib/tls/ca/; the member's
+ * certificate does not name localhost. */
+function mckShell(database: Database): string[] {
+  const port = String(database.connection.port)
+  const tls = new URLSearchParams(database.connection.options ?? "").get("tls") === "true"
+  return tls
+    ? [
+        "bash",
+        "-c",
+        `exec mongosh --port ${port} --tls --tlsCAFile /var/lib/tls/ca/*.pem --tlsAllowInvalidHostnames`,
+      ]
+    : ["mongosh", "--port", port]
+}
+
 /** What a terminal runs in the server's container: the engine's own shell, signed in where the
  * container holds a password. MOCO's does not, so `mysql` asks for `moco-writable`'s. */
 export function shellCommand(database: Database): string[] {
@@ -1072,7 +1122,7 @@ export function shellCommand(database: Database): string[] {
     case "postgresql":
       return ["psql", database.connection.database ?? "app"]
     case "mongodb":
-      return ["bash", "-c", mongoLogin]
+      return database.provider === MCK ? mckShell(database) : ["bash", "-c", mongoLogin]
     case "mysql":
       return ["mysql", "-h", "127.0.0.1", "-u", "moco-writable", "-p"]
     case "mariadb":
@@ -1110,25 +1160,53 @@ export function commands(project: string, database: Database) {
 
 export interface DatabaseShape {
   members: number
-  /** Unchanged when absent: what the database asks for is no preset. */
-  size?: SizePreset
+  /** Per member; unchanged when absent. */
+  resources?: Resources
   /** Per member, as `5Gi`. */
   storage: string
 }
 
-const BYTES: Record<string, number> = { Mi: 2 ** 20, Gi: 2 ** 30, Ti: 2 ** 40 }
+/** What each member reserves and may use, as the settings form types it; empty for unset. */
+export interface Amounts {
+  cpuRequest: string
+  cpuLimit: string
+  memoryRequest: string
+  memoryLimit: string
+}
 
-/** Bytes in a size written as `512Mi`, `5Gi` or `1Ti`; `undefined` for anything else. */
-function storageBytes(size: string): number | undefined {
-  const match = /^(\d+(?:\.\d+)?)(Mi|Gi|Ti)$/.exec(size.trim())
-  return match ? Number(match[1]) * (BYTES[match[2] ?? ""] ?? 0) : undefined
+/** The amounts the database's object asks for per member. */
+export function amountsOf(database: Database): Amounts {
+  // The operator's object may hold a quantity as a JSON number, such as `cpu: 1`.
+  const resources = (database.resources ?? {}) as {
+    requests?: Record<string, string | number>
+    limits?: Record<string, string | number>
+  }
+  const text = (value: string | number | undefined) => (value === undefined ? "" : String(value))
+  return {
+    cpuRequest: text(resources.requests?.cpu),
+    cpuLimit: text(resources.limits?.cpu),
+    memoryRequest: text(resources.requests?.memory),
+    memoryLimit: text(resources.limits?.memory),
+  }
+}
+
+/** `amounts` as the object's `resources`, without the unset ones. */
+export function resourcesOf(amounts: Amounts): Resources {
+  const set = (entries: Record<string, string>) =>
+    Object.fromEntries(
+      Object.entries(entries).flatMap(([k, v]) => (v.trim() ? [[k, v.trim()]] : [])),
+    )
+  return {
+    requests: set({ cpu: amounts.cpuRequest, memory: amounts.memoryRequest }),
+    limits: set({ cpu: amounts.cpuLimit, memory: amounts.memoryLimit }),
+  }
 }
 
 /** A volume can grow, not shrink. */
 export function storageProblem(current: string | null | undefined, next: string) {
-  const bytes = storageBytes(next)
+  const bytes = parseQuantity(next)
   if (bytes === undefined || bytes <= 0) return "invalid" as const
-  const now = current ? storageBytes(current) : undefined
+  const now = current ? parseQuantity(current) : undefined
   return now !== undefined && bytes < now ? ("shrink" as const) : undefined
 }
 
@@ -1136,180 +1214,24 @@ export function storageProblem(current: string | null | undefined, next: string)
  * a StatefulSet's claim template, which Kubernetes does not change. */
 export const storageFixed = (engine: Engine) => engine === "dragonfly"
 
-/** Patch `container` in `containers` by name, adding it when absent. */
-function withContainer(containers: Manifest[] | undefined, name: string, patch: Manifest) {
-  const list = containers ?? []
-  return list.some((c) => c.name === name)
-    ? list.map((c) => (c.name === name ? { ...c, ...patch } : c))
-    : [...list, { name, ...patch }]
-}
-
-interface Reshaping {
-  spec: Manifest
-  members: number
-  resources?: Resources
-  storage: string
-  database: Database
-}
-
-const field = (spec: Manifest, key: string) => (spec[key] as Manifest | undefined) ?? {}
-
-function reshapeMongodb({ spec, members, resources, storage, database }: Reshaping) {
-  const [first = {}, ...rest] = (spec.replsets as Manifest[] | undefined) ?? []
-  const volume = field(first, "volumeSpec")
-  const claim = field(volume, "persistentVolumeClaim")
-  spec.replsets = [
-    {
-      ...first,
-      size: members,
-      ...(resources ? { resources } : {}),
-      volumeSpec: { ...volume, persistentVolumeClaim: withStorage(claim, storage) },
-    },
-    ...rest,
-  ]
-  if (storage !== database.storage) spec.enableVolumeExpansion = true
-  const { replsetSize: _, ...flags } = field(spec, "unsafeFlags")
-  const kept = members < 3 ? { ...flags, replsetSize: true } : flags
-  if (Object.keys(kept).length > 0) spec.unsafeFlags = kept
-  else delete spec.unsafeFlags
-}
-
-function reshapeMysql({ spec, members, resources, storage }: Reshaping) {
-  spec.replicas = members
-  const template = field(spec, "podTemplate")
-  const pod = field(template, "spec")
-  if (resources) {
-    const containers = withContainer(pod.containers as Manifest[] | undefined, "mysqld", {
-      resources,
-    })
-    spec.podTemplate = { ...template, spec: { ...pod, containers } }
-  }
-  const templates = (spec.volumeClaimTemplates as Manifest[] | undefined) ?? []
-  spec.volumeClaimTemplates = templates.map((t) =>
-    field(t, "metadata").name === "mysql-data"
-      ? { ...t, spec: withStorage(field(t, "spec"), storage) }
-      : t,
-  )
-}
-
-const RESHAPE: Record<Engine, (shaping: Reshaping) => void> = {
-  postgresql: ({ spec, members, resources, storage }) => {
-    spec.instances = members
-    if (resources) spec.resources = resources
-    spec.storage = { ...field(spec, "storage"), size: storage }
-  },
-  mongodb: reshapeMongodb,
-  mysql: reshapeMysql,
-  mariadb: ({ spec, members, resources, storage }) => {
-    spec.replicas = members
-    if (members > 1) spec.replication = { ...field(spec, "replication"), enabled: true }
-    if (resources) spec.resources = resources
-    spec.storage = { ...field(spec, "storage"), size: storage }
-  },
-  dragonfly: ({ spec, members, resources }) => {
-    spec.replicas = members
-    if (resources) {
-      spec.resources = resources
-      spec.args = withDragonflyArgs(spec.args, resources.limits)
-    }
-  },
-}
-
-/** The edit that gives the database `shape`: instances, the size of each, and its storage. A
- * MongoDB volume grows only with `enableVolumeExpansion`, and fewer than three members needs
- * `unsafeFlags.replsetSize`; a MariaDB of more than one member replicates.
- * https://docs.percona.com/percona-operator-for-mongodb/scaling.html */
-export function reshapeDatabase(database: Database, shape: DatabaseShape): Change[] {
-  const object = structuredClone(database.object) as Manifest & { spec?: Manifest }
-  RESHAPE[database.engine]({
-    spec: (object.spec ??= {}),
-    members: shape.members,
-    resources: shape.size
-      ? structuredClone(presetResources[database.engine][shape.size])
-      : undefined,
-    storage: shape.storage.trim(),
-    database,
-  })
-  const { group, version, resource } = databaseAddress(database)
-  return [
-    {
-      op: "edit",
-      resource: { group, version, resource },
-      name: database.name,
-      yaml: JSON.stringify(object),
-    },
-  ]
-}
-
-/** A claim spec asking for `storage`. */
-function withStorage(claim: Manifest, storage: string): Manifest {
-  const asked = (claim.resources as Manifest | undefined) ?? {}
-  return {
-    ...claim,
-    resources: { ...asked, requests: { ...(asked.requests as Manifest | undefined), storage } },
-  }
-}
-
-/** The kinds of what Zeabur makes for a database besides its object: passwords and keys, MOCO's
- * setup Job, where backups go, their schedules, runs and restores. */
-export const MADE_KINDS = [
-  "core/secrets",
-  "batch/jobs",
-  "barmancloud.cnpg.io/objectstores",
-  "postgresql.cnpg.io/scheduledbackups",
-  "postgresql.cnpg.io/backups",
-  "moco.cybozu.com/backuppolicies",
-  "k8s.mariadb.com/backups",
-  "k8s.mariadb.com/restores",
-  "psmdb.percona.com/perconaservermongodbbackups",
-  "psmdb.percona.com/perconaservermongodbrestores",
-]
-
-type ObjectKind = Schemas.ObjectKind
-type Made = { resource: { group: string; version: string; resource: string }; name: string }
-
-/** Whether `value` holds the string `name` anywhere. */
-function mentions(value: unknown, name: string): boolean {
-  if (value === name) return true
-  if (Array.isArray(value)) return value.some((v) => mentions(v, name))
-  if (value && typeof value === "object") return Object.values(value).some((v) => mentions(v, name))
-  return false
-}
-
-/** What deleting `database` also removes: the objects labelled as made for it (`made`), except
- * those a controller owns, which go with their owner, and a Secret another database still names
- * (a restored copy reading the original's backup keys), which stays. */
-export function madeObjects(database: Database, made: ObjectKind[], others: Database[]) {
-  const address = databaseAddress(database)
-  const own = (kind: ObjectKind) =>
-    !(kind.group === address.group && kind.resource === address.resource)
-  const readerOf = (kind: ObjectKind, name: string) =>
-    kind.resource === "secrets"
-      ? others.find((d) => d.name !== database.name && mentions(d.object, name))
-      : undefined
-  const gone: Made[] = []
-  const kept: { name: string; by: string }[] = []
-  for (const kind of made.filter(own))
-    for (const item of kind.items.filter((i) => !i.ownerKind)) {
-      const by = readerOf(kind, item.name)
-      if (by) kept.push({ name: item.name, by: by.name })
-      else gone.push({ resource: addressOf(kind), name: item.name })
-    }
-  return { gone, kept }
-}
-
-const addressOf = (kind: ObjectKind) => ({
-  group: kind.group,
-  version: kind.version,
-  resource: kind.resource,
+/** The form that gives the database `shape`: instances, the size of each, and its storage. */
+export const shapeForm = (shape: DatabaseShape): Schemas.DatabaseShapeForm => ({
+  members: shape.members,
+  resources: shape.resources,
+  storage: shape.storage.trim(),
 })
 
-/** Deleting the database: its object, which the operator deletes its members and volumes with,
- * then what Zeabur made for it (`madeObjects`). Backups already in object storage stay. */
-export function deleteDatabase(database: Database, gone: Made[] = []): Change[] {
+/** Deleting the database: its object, with what it owns and what Zeabur made for it, which the
+ * plan lists. Backups already in object storage stay. */
+export function deleteDatabase(database: Database): Change[] {
   const { group, version, resource } = databaseAddress(database)
   return [
-    { op: "delete", resource: { group, version, resource }, name: database.name },
-    ...gone.map((m): Change => ({ op: "delete", resource: m.resource, name: m.name })),
+    { op: "delete", resource: { group, version, resource }, name: database.name, owned: true },
   ]
+}
+
+/** Restarting the database: the operator replaces its instances. */
+export function restartDatabase(database: Database): Change[] {
+  const { group, version, resource } = databaseAddress(database)
+  return [{ op: "restartRoot", resource: { group, version, resource }, name: database.name }]
 }

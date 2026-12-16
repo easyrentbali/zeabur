@@ -1,7 +1,7 @@
 //! Deleting a project through the API, against an in-memory cluster: the plan says what goes and
 //! what stays; the apply deletes the database objects before the Namespace, as the person; Zeabur's
 //! own namespaces are refused; a missing right is told; a project being deleted says what holds
-//! it.
+//! it, and a force deletion removes those finalizers as the person, without writing the Namespace.
 
 #[cfg(test)]
 mod tests {
@@ -10,11 +10,11 @@ mod tests {
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use zeabur_kube::k8s_openapi::api::apps::v1::Deployment;
-    use zeabur_kube::k8s_openapi::api::core::v1::Namespace;
+    use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, Service};
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{DynamicObject, NamespaceObjects, ServedResource};
 
-    use crate::common::{app, plan_and_apply, send};
+    use crate::common::{app, apply_body, plan_and_apply, send};
 
     fn namespace(name: &str, extra: &Value) -> Namespace {
         let mut object = json!({"apiVersion": "v1", "kind": "Namespace",
@@ -83,7 +83,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|w| w["code"] == "deletesProject")
+            .find(|w| w["type"] == "deletesProject")
             .unwrap_or_else(|| panic!("no deletesProject in {plan}"))
     }
 
@@ -139,6 +139,39 @@ mod tests {
         );
     }
 
+    /// Given a deletion plan, when a database is made in the project before the apply, then the
+    /// apply is refused with `409` and nothing is deleted: the review did not show its loss.
+    #[tokio::test]
+    async fn a_database_made_after_the_plan_refuses_the_deletion() {
+        let cluster = cluster(namespace("shop", &json!({})));
+        let app = app(&cluster);
+        let changes = json!([{"op": "deleteProject"}]);
+        let (status, plan) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&json!({"changes": changes})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        cluster.update(|s| {
+            let mut late = database(&[]);
+            late.metadata.name = Some("late".to_owned());
+            late.metadata.uid = Some("late-uid".to_owned());
+            s.dynamic.push(late);
+        });
+        let (status, problem) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/apply",
+            Some(&apply_body(&changes, &plan)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem["type"], "/problems/changed", "{problem}");
+        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
+    }
+
     #[tokio::test]
     async fn zeabur_and_component_namespaces_are_refused() {
         let cluster = cluster(namespace("shop", &json!({})));
@@ -183,7 +216,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|w| w["code"] == "rightsMissing")
+            .find(|w| w["type"] == "rightsMissing")
             .unwrap_or_else(|| panic!("{plan}"));
         assert!(
             rights["rights"]
@@ -197,6 +230,132 @@ mod tests {
             plan_and_apply(&app, "shop", json!([{"op": "deleteProject"}])).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
         assert!(cluster.inspect(|s| s.writes.is_empty()).unwrap());
+    }
+
+    fn k8up_snapshots() -> ServedResource {
+        ServedResource::readable("k8up.io", "v1", "snapshots", "Snapshot", true)
+    }
+
+    #[tokio::test]
+    async fn a_refused_backup_read_leaves_the_backups_out_and_names_the_right() {
+        let cluster = cluster(namespace("shop", &json!({})));
+        cluster.update(|s| {
+            s.served.push(k8up_snapshots());
+            s.forbidden_in_namespaces = BTreeSet::from(["snapshots.k8up.io".to_owned()]);
+        });
+        let app = app(&cluster);
+        let (status, plan) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&json!({"changes": [{"op": "deleteProject"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(deletes_project(&plan)["backups"], json!([]));
+        let rights = plan["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["type"] == "rightsMissing")
+            .unwrap_or_else(|| panic!("{plan}"));
+        assert!(
+            rights["rights"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["verb"] == "list"
+                    && r["group"] == "k8up.io"
+                    && r["resource"] == "snapshots"
+                    && r["namespace"] == "shop"),
+            "{rights}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_volume_backup_whose_schedule_was_stopped_is_told_from_its_snapshots() {
+        let cluster = cluster(namespace("shop", &json!({})));
+        let s3: Service = serde_json::from_value(json!({
+            "metadata": {"name": "files-s3", "namespace": "shop"},
+            "spec": {"ports": [{"port": 9000}]}}))
+        .unwrap();
+        let snapshot = |id: &str, repository: &str| -> DynamicObject {
+            serde_json::from_value(json!({
+                "apiVersion": "k8up.io/v1", "kind": "Snapshot",
+                "metadata": {"name": id, "namespace": "shop"},
+                "spec": {"id": id, "date": "2026-09-01T03:00:00Z", "repository": repository,
+                         "paths": ["/data/uploads"]}}))
+            .unwrap()
+        };
+        cluster.update(|s| {
+            s.served.push(k8up_snapshots());
+            s.dynamic
+                .push(snapshot("aaaaaaaa", "s3:http://files-s3:9000/backups"));
+            s.dynamic
+                .push(snapshot("bbbbbbbb", "s3:https://s3.example.com/shop"));
+            if let Some(shop) = s.objects.get_mut("shop") {
+                shop.services.push(s3);
+            }
+        });
+        let app = app(&cluster);
+        let (status, plan) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&json!({"changes": [{"op": "deleteProject"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(
+            deletes_project(&plan)["backups"],
+            json!([
+                {"kind": "volume", "name": "uploads", "fate": "goes", "keptIn": "files-s3"},
+                {"kind": "volume", "name": "uploads", "fate": "stays"},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_that_does_not_read_leaves_its_backup_unknown_not_absent() {
+        let cluster = cluster(namespace("shop", &json!({})));
+        let snapshot = |name: &str, spec: Value| -> DynamicObject {
+            serde_json::from_value(json!({
+                "apiVersion": "k8up.io/v1", "kind": "Snapshot",
+                "metadata": {"name": name, "namespace": "shop"},
+                "spec": spec}))
+            .unwrap()
+        };
+        cluster.update(|s| {
+            s.served.push(k8up_snapshots());
+            s.dynamic.push(snapshot(
+                "aaaaaaaa",
+                json!({"id": "aaaaaaaa", "date": "2026-09-01T03:00:00Z",
+                       "repository": "s3:https://s3.example.com/shop", "paths": ["/data/uploads"]}),
+            ));
+            s.dynamic.push(snapshot(
+                "bbbbbbbb",
+                json!({"id": "bbbbbbbb", "repository": "s3:https://s3.example.com/shop",
+                       "paths": ["/data/cache"]}),
+            ));
+        });
+        let app = app(&cluster);
+        let (status, plan) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&json!({"changes": [{"op": "deleteProject"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let backups = deletes_project(&plan)["backups"].as_array().unwrap();
+        assert!(
+            backups.contains(&json!({"kind": "volume", "name": "uploads", "fate": "stays"})),
+            "{backups:?}"
+        );
+        assert!(
+            backups.contains(&json!({"kind": "volume", "name": "bbbbbbbb", "fate": "unknown"})),
+            "{backups:?}"
+        );
     }
 
     #[tokio::test]
@@ -235,5 +394,157 @@ mod tests {
         let (status, problem) =
             plan_and_apply(&app, "shop", json!([{"op": "deleteProject"}])).await;
         assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    }
+
+    /// A project whose Namespace the database's finalizers hold.
+    fn held() -> MemoryCluster {
+        let terminating = namespace(
+            "shop",
+            &json!({
+                "metadata": {"deletionTimestamp": "2026-10-26T00:00:00Z"},
+                "status": {"phase": "Terminating", "conditions": [
+                    {"type": "NamespaceContentRemaining", "status": "True",
+                     "message": "Some resources are remaining: clusters.postgresql.cnpg.io has 1 resource instances"},
+                    {"type": "NamespaceFinalizersRemaining", "status": "True",
+                     "message": "Some content in the namespace has finalizers remaining: cnpg.io/cleanup in 1 resource instances"}
+                ]}
+            }),
+        );
+        let cluster = cluster(terminating);
+        cluster.update(|s| {
+            for object in &mut s.dynamic {
+                object.metadata.deletion_timestamp =
+                    Some(serde_json::from_value(json!("2026-10-26T00:00:00Z")).unwrap());
+            }
+        });
+        cluster
+    }
+
+    #[tokio::test]
+    async fn a_force_deletion_patches_only_the_held_objects_and_not_the_namespace() {
+        let cluster = held();
+        let app = app(&cluster);
+        let (status, plan) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&json!({"changes": [{"op": "forceDeleteProject"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert!(
+            plan["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w["type"] == "removesFinalizers"
+                    && w["objects"]
+                        == json!([{"kind": "Cluster", "name": "db",
+                        "finalizers": ["cnpg.io/cleanup"], "kubernetes": false,
+                        "thirdParty": true}])),
+            "{plan}"
+        );
+
+        let (status, applied) =
+            plan_and_apply(&app, "shop", json!([{"op": "forceDeleteProject"}])).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        let written: Vec<(String, String, bool)> = cluster
+            .inspect(|s| {
+                s.writes
+                    .iter()
+                    .map(|w| {
+                        let empties = matches!(&w.body, zeabur_kube::WriteBody::JsonPatch(ops)
+                            if ops.as_array().unwrap().contains(
+                                &json!({"op": "replace", "path": "/metadata/finalizers", "value": []})));
+                        (w.target.kind.clone(), w.target.name.clone(), empties)
+                    })
+                    .collect()
+            })
+            .unwrap();
+        assert_eq!(written, [("Cluster".to_owned(), "db".to_owned(), true)]);
+    }
+
+    #[tokio::test]
+    async fn a_force_deletion_without_the_right_to_patch_a_held_object_names_that_right() {
+        let cluster = held();
+        cluster.update(|s| {
+            s.refused_rights.insert("patch clusters".to_owned());
+        });
+        let app = app(&cluster);
+        let (status, plan) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&json!({"changes": [{"op": "forceDeleteProject"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let rights = plan["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["type"] == "rightsMissing")
+            .unwrap_or_else(|| panic!("{plan}"));
+        assert!(
+            rights["rights"].as_array().unwrap().iter().any(|r| {
+                r["verb"] == "patch"
+                    && r["resource"] == "clusters"
+                    && r["name"] == "db"
+                    && r["namespace"] == "shop"
+            }),
+            "{rights}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_force_deletion_is_refused_when_a_finalizer_went_after_the_plan() {
+        let cluster = held();
+        cluster.update(|s| {
+            for object in &mut s.dynamic {
+                object.metadata.generation = Some(2);
+                object.metadata.finalizers = Some(vec![
+                    "cnpg.io/cleanup".to_owned(),
+                    "cnpg.io/backup".to_owned(),
+                ]);
+            }
+        });
+        let app = app(&cluster);
+        let (status, planned) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&json!({"changes": [{"op": "forceDeleteProject"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        cluster.update(|s| {
+            for object in &mut s.dynamic {
+                object.metadata.finalizers = Some(vec!["cnpg.io/cleanup".to_owned()]);
+                object.metadata.resource_version = Some("10".to_owned());
+            }
+        });
+
+        let (status, problem) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/apply",
+            Some(&apply_body(
+                &json!([{"op": "forceDeleteProject"}]),
+                &planned,
+            )),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert!(cluster.inspect(|s| s.writes.is_empty()).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_project_not_being_deleted_is_not_force_deleted() {
+        let cluster = cluster(namespace("shop", &json!({})));
+        let app = app(&cluster);
+        let (status, problem) =
+            plan_and_apply(&app, "shop", json!([{"op": "forceDeleteProject"}])).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert!(cluster.inspect(|s| s.writes.is_empty()).unwrap());
     }
 }

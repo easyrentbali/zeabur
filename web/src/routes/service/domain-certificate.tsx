@@ -25,7 +25,7 @@ const startIssuer = (now: CertificateNow, fallback?: string | null) =>
 function useChoice(route: Schemas.Route, host: string) {
   const now = certificateNow(route, host)
   const issuers = useQuery(clusterIssuersQuery).data
-  const listed = issuers?.state === "installed" ? issuers.issuers : []
+  const listed = issuers && !issuers.error ? issuers.issuers : []
   const [source, setSource] = useState<Source>(now.as === "secret" ? "own" : "issuer")
   const [picked, setIssuer] = useState<string>()
   const [certificate, setCertificate] = useState("")
@@ -72,15 +72,15 @@ function sourceOf(
 ): Schemas.CertificateSource | undefined {
   if (c.source === "own") {
     const ok = !blocked && pemProblems(c.certificate, c.key).length === 0
-    return ok ? { from: "own", certificate: c.certificate, key: c.key } : undefined
+    return ok ? { type: "own", certificate: c.certificate, key: c.key } : undefined
   }
   const name = c.issuer.trim()
   const fits = c.chosen === undefined || canIssue(c.chosen, host)
-  return name && fits && !unchanged(c) ? { from: "issuer", name } : undefined
+  return name && fits && !unchanged(c) ? { type: "issuer", name } : undefined
 }
 
 /** Where one domain of an Ingress gets its certificate: an issuer, or the person's own. */
-export default function DomainCertificateDrawer(props: DomainDrawerProps) {
+export default function DomainCertificateDrawer(props: DomainDrawerProps & { host: string }) {
   const { project, service, route, host, plan, onClose } = props
   const t = useT()
   const choice = useChoice(route, host)

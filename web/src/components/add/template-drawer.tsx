@@ -1,37 +1,47 @@
 import { useQuery } from "@tanstack/react-query"
-import { useId, useState } from "react"
+import { useId, useState, type ReactNode } from "react"
 import ArrowLeftIcon from "~icons/ph/arrow-left"
 import ArrowSquareOutIcon from "~icons/ph/arrow-square-out"
 import CaretRightIcon from "~icons/ph/caret-right"
 
-import { clusterQuery, nodesQuery, templatesQuery } from "@/api/queries"
-import { FormField } from "@/components/form-field"
-import { InstallAlert } from "@/components/lazy-installer-sheet"
+import {
+  clusterQuery,
+  deployedTemplatesQuery,
+  templateReadmeQuery,
+  templatesQuery,
+} from "@/api/queries"
+import { Readme } from "@/components/add/template-readme"
+import { FormField, TrimmedInput } from "@/components/form-field"
+import { InstallAlert } from "@/components/install-alert"
 import { PlanDrawer } from "@/components/plan/plan-drawer"
 import { usePlanStep, type PlanStepState } from "@/components/plan/planner"
 import { useI18n, useT, type Translate } from "@/i18n"
 import { useQuantityFormat } from "@/lib/quantity"
 import {
   deployProblems,
+  deployedValues,
   filterTemplates,
-  generateAll,
-  generatedSecrets,
   listed,
   missing,
-  shownInputs,
+  groupWords,
+  inputBlocks,
   startValues,
   inputWords,
   riskWords,
   summaryWords,
   taglineWords,
   templateChanges,
+  upgradeChanges,
   type AppTemplate,
+  type TemplateGroup,
   type TemplateInput,
+  licenseNames,
 } from "@/model/app-templates"
 import { suggestedHost } from "@/model/image-service"
-import { templateRoom } from "@/model/template-room"
+import type { DeployedTemplate, TemplateReadme } from "@/api/zeabur"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 import { Button } from "@zeabur-oss/design-system/components/button"
+import { Select } from "@zeabur-oss/design-system/components/select"
 import { Card } from "@zeabur-oss/design-system/components/card"
 import {
   Collapsible,
@@ -39,6 +49,7 @@ import {
   CollapsibleTrigger,
 } from "@zeabur-oss/design-system/components/collapsible"
 import { Input } from "@zeabur-oss/design-system/components/input"
+import { memoryOf, millicoresOf } from "@/lib/amount"
 
 /** "App template": the catalogue's templates, then the form of the one picked, in one plan. */
 export function TemplateDrawer({ project, onClose }: { project: string; onClose: () => void }) {
@@ -46,13 +57,118 @@ export function TemplateDrawer({ project, onClose }: { project: string; onClose:
   const { locale } = useI18n()
   const list = useQuery(templatesQuery).data
   const [pickedId, setPickedId] = useState<string>()
+  const [instance, setInstance] = useState<string>()
   const picked = list?.items.find((item) => item.id === pickedId)
+  const { deployed, copies, installed } = useInstalls(project, pickedId, instance)
+  const pick = (id?: string) => {
+    setPickedId(id)
+    setInstance(undefined)
+  }
   const formId = useId()
   const planner = usePlanStep(project, onClose)
   const footer = (
+    <DrawerFooter
+      formId={picked ? formId : undefined}
+      onBack={() => pick(undefined)}
+      onClose={onClose}
+    />
+  )
+  return (
+    <PlanDrawer
+      step={planner}
+      onClose={onClose}
+      {...heading(t, locale, project, picked, installed)}
+      footer={footer}
+    >
+      {picked ? <CopyPicker copies={copies} value={installed} onChange={setInstance} /> : null}
+      {picked && deployed ? (
+        <DeployForm
+          key={`${picked.id}/${installed?.instance ?? ""}`}
+          id={formId}
+          project={project}
+          template={picked}
+          installed={installed}
+          planner={planner}
+        />
+      ) : null}
+      {!picked && list ? (
+        <TemplateList
+          items={listed(list.items)}
+          deployed={new Set(deployed?.map((d) => d.template))}
+          onPick={pick}
+        />
+      ) : null}
+    </PlanDrawer>
+  )
+}
+
+/** The drawer's title and description: the list's, or the picked template's. */
+const heading = (
+  t: Translate,
+  locale: string,
+  project: string,
+  picked?: AppTemplate,
+  installed?: DeployedTemplate,
+) =>
+  picked
+    ? { title: formTitle(t, picked, installed), description: taglineWords(picked, locale) }
+    : { title: t("add.templatesTitle"), description: t("add.templatesBody", project) }
+
+/**
+ * The installs of the template `id` in `project`, and the one the form upgrades: `instance`, or
+ * the first. The form starts from the install's values, so it waits for the list of installs;
+ * when the list fails to load, it deploys.
+ */
+function useInstalls(project: string, id: string | undefined, instance: string | undefined) {
+  const installs = useQuery(deployedTemplatesQuery(project))
+  const deployed = installs.isError ? [] : installs.data?.items
+  const copies = deployed?.filter((d) => d.template === id) ?? []
+  const installed = copies.find((d) => d.instance === instance) ?? copies[0]
+  return { deployed, copies, installed }
+}
+
+/** Which of a template's installs the form upgrades, by the name of each, when it has several. */
+function CopyPicker({
+  copies,
+  value,
+  onChange,
+}: {
+  copies: DeployedTemplate[]
+  value?: DeployedTemplate
+  onChange: (instance: string) => void
+}) {
+  const t = useT()
+  if (copies.length < 2 || !value) return null
+  return (
+    <div className="mb-4">
+      <FormField label={t("add.templateCopy")}>
+        <Select
+          size="sm"
+          value={value.instance}
+          translate="no"
+          onValueChange={onChange}
+          items={copies.map((c) => ({ value: c.instance, label: c.instance }))}
+        />
+      </FormField>
+    </div>
+  )
+}
+
+/** Cancel, and Back and Review when the form `formId` is open. */
+function DrawerFooter({
+  formId,
+  onBack,
+  onClose,
+}: {
+  formId?: string
+  onBack: () => void
+  onClose: () => void
+}) {
+  const t = useT()
+  return (
     <div className="flex w-full flex-wrap items-center gap-2">
-      {picked ? (
-        <Button variant="ghost" size="sm" className="-ml-3" onClick={() => setPickedId(undefined)}>
+      {formId ? (
+        <Button variant="ghost" size="sm" className="-ml-3" onClick={onBack}>
           <ArrowLeftIcon aria-hidden="true" data-icon="inline-start" />
           {t("add.templateBack")}
         </Button>
@@ -61,7 +177,7 @@ export function TemplateDrawer({ project, onClose }: { project: string; onClose:
         <Button variant="ghost" size="sm" onClick={onClose}>
           {t("edit.cancel")}
         </Button>
-        {picked ? (
+        {formId ? (
           <Button size="sm" type="submit" form={formId}>
             {t("edit.review")}
           </Button>
@@ -69,36 +185,17 @@ export function TemplateDrawer({ project, onClose }: { project: string; onClose:
       </div>
     </div>
   )
-  return (
-    <PlanDrawer
-      step={planner}
-      onClose={onClose}
-      title={picked ? t("add.templateDeploy", picked.name) : t("add.templatesTitle")}
-      description={picked ? taglineWords(picked, locale) : t("add.templatesBody", project)}
-      footer={footer}
-    >
-      {picked ? (
-        <DeployForm
-          key={picked.id}
-          id={formId}
-          project={project}
-          template={picked}
-          planner={planner}
-        />
-      ) : list ? (
-        <TemplateList items={listed(list.items)} onPick={setPickedId} />
-      ) : null}
-    </PlanDrawer>
-  )
 }
 
-/** What the template needs against what the nodes have free; nothing when either is unknown. */
-function useRoom(template: AppTemplate) {
-  const nodes = useQuery(nodesQuery).data
-  return templateRoom(template.idle ?? template.requests, nodes)
-}
-
-function TemplateList({ items, onPick }: { items: AppTemplate[]; onPick: (id: string) => void }) {
+function TemplateList({
+  items,
+  deployed,
+  onPick,
+}: {
+  items: AppTemplate[]
+  deployed: Set<string>
+  onPick: (id: string) => void
+}) {
   const t = useT()
   const { locale } = useI18n()
   const [query, setQuery] = useState("")
@@ -120,7 +217,12 @@ function TemplateList({ items, onPick }: { items: AppTemplate[]; onPick: (id: st
       ) : (
         <Card variant="list">
           {shown.map((template) => (
-            <TemplateRow key={template.id} template={template} onPick={onPick} />
+            <TemplateRow
+              key={template.id}
+              template={template}
+              deployed={deployed.has(template.id)}
+              onPick={onPick}
+            />
           ))}
         </Card>
       )}
@@ -130,20 +232,17 @@ function TemplateList({ items, onPick }: { items: AppTemplate[]; onPick: (id: st
 
 function TemplateRow({
   template,
+  deployed,
   onPick,
 }: {
   template: AppTemplate
+  deployed: boolean
   onPick: (id: string) => void
 }) {
   const t = useT()
   const { locale } = useI18n()
   const q = useQuantityFormat()
-  const room = useRoom(template)
   const absent = missing(template)
-  const tight =
-    room?.verdict === "tight"
-      ? t(room.resource === "cpu" ? "add.templateTightCpu" : "add.templateTightMemory")
-      : undefined
   return (
     <button
       type="button"
@@ -156,11 +255,14 @@ function TemplateRow({
           {template.name}
         </span>
         <span className="type-body text-secondary">{taglineWords(template, locale)}</span>
+        {deployed ? (
+          <span className="type-meta text-muted-foreground">{t("add.templateDeployed")}</span>
+        ) : null}
         <span className="type-meta text-muted-foreground">
           {t(
             "add.templateNeeds",
-            q.cpu(template.requests.cpuMillicores),
-            q.memory(template.requests.memoryBytes),
+            q.cpu(millicoresOf(template.requests) ?? 0),
+            q.memory(memoryOf(template.requests) ?? 0),
           )}
         </span>
         {absent.length > 0 ? (
@@ -173,8 +275,6 @@ function TemplateRow({
               ),
             )}
           </span>
-        ) : tight ? (
-          <span className="type-meta text-warn-strong">{tight}</span>
         ) : null}
       </span>
       <CaretRightIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -186,18 +286,22 @@ function DeployForm({
   id,
   project,
   template,
+  installed,
   planner,
 }: {
   id: string
   project: string
   template: AppTemplate
+  /** The install of the template in the project: the form upgrades it. */
+  installed?: DeployedTemplate
   planner: PlanStepState
 }) {
   const t = useT()
+  const { locale } = useI18n()
   const domains = useQuery(clusterQuery).data?.domains ?? {}
-  const [values, setValues] = useState(() => startValues(template))
-  const [generated] = useState(() => generateAll(template))
-  const [typedHost, setTypedHost] = useState<string>()
+  const readme = useQuery(templateReadmeQuery(template.id, locale))
+  const [values, setValues] = useState(() => firstValues(template, installed))
+  const [typedHost, setTypedHost] = useState(() => installed?.domain ?? undefined)
   const [tried, setTried] = useState(false)
   const host = typedHost ?? suggestedHost(template.id, project, domains.suffixes?.[0])
   const problems = deployProblems(template, values, host, domains.clusterIssuer)
@@ -207,9 +311,8 @@ function DeployForm({
     setTried(true)
     if (problems.blocked) return
     planner.plan({
-      title: t("add.templateDeploy", template.name),
-      changes: templateChanges(template, values, generated, host.trim()),
-      notes: generatedNote(t, template),
+      title: formTitle(t, template, installed),
+      changes: (installed ? upgradeChanges : templateChanges)(template, values, host.trim()),
     })
   }
 
@@ -222,10 +325,11 @@ function DeployForm({
         review()
       }}
     >
-      <About template={template} />
+      <About template={template} guideLink={readme.isError} />
+      <UpgradeBody installed={installed} />
       <Requirements template={template} issuer={domains.clusterIssuer} />
-      <RoomNote template={template} />
       <Risks template={template} />
+      {readme.data ? <Guide readme={readme.data} /> : null}
       {template.needsDomain ? (
         <DomainField
           host={host}
@@ -234,28 +338,40 @@ function DeployForm({
           onChange={setTypedHost}
         />
       ) : null}
-      {shownInputs(template).map((input) => (
-        <InputField
-          key={input.name}
-          input={input}
-          value={values[input.name] ?? ""}
-          problem={shown?.inputs[input.name]}
-          onChange={(value) => setValues((v) => ({ ...v, [input.name]: value }))}
-        />
-      ))}
-      {generatedNote(t, template).map((note) => (
-        <p key={note} className="type-meta text-muted-foreground">
-          {note}
-        </p>
-      ))}
+      {inputBlocks(template).map((block, _, blocks) => {
+        const fields = block.inputs.map((input) => (
+          <InputField
+            key={input.name}
+            input={input}
+            value={values[input.name] ?? ""}
+            problem={shown?.inputs[input.name]}
+            onChange={(value) => setValues((v) => ({ ...v, [input.name]: value }))}
+          />
+        ))
+        return block.group && blocks.length > 1 ? (
+          <InputGroup key={block.group.name} group={block.group}>
+            {fields}
+          </InputGroup>
+        ) : (
+          fields
+        )
+      })}
     </form>
   )
 }
 
-/** Where the generated values go, when the template has any. */
-function generatedNote(t: Translate, template: AppTemplate) {
-  const secrets = generatedSecrets(template)
-  return secrets.length > 0 ? [t("add.templateGenerated", t("common.list", secrets))] : []
+const formTitle = (t: Translate, template: AppTemplate, installed?: DeployedTemplate) =>
+  t(installed ? "add.templateUpgrade" : "add.templateDeploy", template.name)
+
+/** The form starts with what the install was given, or empty for a deploy. */
+const firstValues = (template: AppTemplate, installed?: DeployedTemplate) =>
+  installed ? deployedValues(template, installed) : startValues(template)
+
+function UpgradeBody({ installed }: { installed?: DeployedTemplate }) {
+  const t = useT()
+  return installed ? (
+    <p className="type-body text-secondary">{t("add.templateUpgradeBody")}</p>
+  ) : null
 }
 
 /** The components the cluster lacks, a missing issuer, and the components Zeabur cannot see. */
@@ -311,46 +427,79 @@ function DomainField({
       }
       errors={problem ? [t(`add.problem.host.${problem}`)] : []}
     >
-      <Input
+      <TrimmedInput
         size="sm"
         mono
+        inputMode="url"
         value={host}
         placeholder={suffixed ? undefined : "app.example.com"}
         autoComplete="off"
         spellCheck={false}
-        onChange={(event) => onChange(event.target.value.trim())}
+        onValue={onChange}
       />
     </FormField>
   )
 }
 
-function About({ template }: { template: AppTemplate }) {
+/** The template's README, folded. */
+function Guide({ readme }: { readme: TemplateReadme }) {
   const t = useT()
+  const { locale } = useI18n()
+  const english = readme.language !== locale
+  return (
+    <Collapsible>
+      <CollapsibleTrigger variant="disclosure" data-testid="template-guide">
+        <CaretRightIcon aria-hidden="true" />
+        {t("add.templateGuide")}
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div className="pt-2" lang={english ? "en" : undefined}>
+          <Readme blocks={readme.blocks} />
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+/** The licences and links; the setup guide's link only when the README cannot be shown. */
+function About({ template, guideLink }: { template: AppTemplate; guideLink: boolean }) {
+  const t = useT()
+  const { names, joined, text } = licenseNames(template.license)
+  const licenses =
+    joined === "mixed" ? text : joined === "or" ? names.join(" / ") : t("common.list", names)
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
       <span className="type-meta text-muted-foreground" translate="no">
-        {template.license}
+        {licenses}
       </span>
-      <a
-        href={template.homepage}
-        target="_blank"
-        rel="noreferrer noopener"
-        className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
-      >
-        {t("settings.homepage")}
-        <ArrowSquareOutIcon className="size-3" aria-hidden="true" />
-        <span className="sr-only">{t("settings.opensInNewTab")}</span>
-      </a>
+      {guideLink && template.documentation ? (
+        <OutLink href={template.documentation}>{t("add.templateGuide")}</OutLink>
+      ) : null}
+      <OutLink href={template.homepage}>{t("settings.homepage")}</OutLink>
     </div>
+  )
+}
+
+function OutLink({ href, children }: { href: string; children: string }) {
+  const t = useT()
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noreferrer noopener"
+      className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+    >
+      {children}
+      <ArrowSquareOutIcon className="size-3" aria-hidden="true" />
+      <span className="sr-only">{t("settings.opensInNewTab")}</span>
+    </a>
   )
 }
 
 function Missing({ template }: { template: AppTemplate }) {
   const t = useT()
-  const absent = missing(template).map((r) => ({
-    id: r.component ? `${r.capability}/${r.component}` : r.capability,
-    name: r.name,
-  }))
+  const absent = missing(template)
+  const components = absent.flatMap((r) => (r.component ? [{ id: r.component, name: r.name }] : []))
   return (
     <InstallAlert
       variant="warn"
@@ -362,7 +511,7 @@ function Missing({ template }: { template: AppTemplate }) {
         ),
       )}
       text={t("add.templateMissingBody", absent.length > 1)}
-      components={absent}
+      components={components}
     />
   )
 }
@@ -409,23 +558,19 @@ function Risks({ template }: { template: AppTemplate }) {
   )
 }
 
-function RoomNote({ template }: { template: AppTemplate }) {
-  const t = useT()
-  const q = useQuantityFormat()
-  const room = useRoom(template)
-  if (!room) return null
-  const [use, free] =
-    room.resource === "cpu"
-      ? [q.cpu(room.use), q.cpu(room.free)]
-      : [q.memory(room.use), q.memory(room.free)]
-  if (room.verdict === "room")
-    return <p className="type-meta text-muted-foreground">{t("add.templateRoom", use, free)}</p>
+/** A group of the template's inputs, under its label and description. */
+function InputGroup({ group, children }: { group: TemplateGroup; children: ReactNode }) {
+  const { locale } = useI18n()
+  const words = groupWords(group, locale)
+  const id = useId()
   return (
-    <Alert variant="warn">
-      <AlertDescription>
-        {t(room.resource === "cpu" ? "add.templateLowCpu" : "add.templateLowMemory", use, free)}
-      </AlertDescription>
-    </Alert>
+    <fieldset aria-describedby={id} className="flex min-w-0 flex-col gap-4 pt-2">
+      <legend className="float-left w-full type-heading text-main">{words.label}</legend>
+      <p id={id} className="-mt-3 type-meta text-muted-foreground">
+        {words.description}
+      </p>
+      {children}
+    </fieldset>
   )
 }
 
@@ -443,39 +588,74 @@ function InputField({
   const t = useT()
   const { locale } = useI18n()
   const words = inputWords(input, locale)
-  const label = (
-    <span className="flex items-center gap-2">
-      <span>{words.label}</span>
-      {input.required ? null : (
-        <span className="font-normal text-muted-foreground">{t("add.templateOptional")}</span>
-      )}
-    </span>
-  )
+  const fallback = input.schema.default == null ? undefined : String(input.schema.default)
+  const choices = inputChoices(input, fallback, t)
   return (
     <FormField
-      label={label}
+      label={
+        <span className="flex items-center gap-2">
+          <span>{words.label}</span>
+          {input.required ? null : (
+            <span className="font-normal text-muted-foreground">{t("add.templateOptional")}</span>
+          )}
+        </span>
+      }
       hint={
-        input.default
-          ? `${words.description} ${t("add.templateInputDefault", input.default)}`
-          : words.description
+        fallback === undefined
+          ? words.description
+          : `${words.description} ${t("add.templateInputDefault", fallback)}`
       }
-      errors={
-        problem === "empty"
-          ? [t("add.templateInputEmpty")]
-          : problem === "invalid"
-            ? [t("add.templateInputInvalid", input.pattern)]
-            : []
-      }
+      errors={inputErrors(input, value, problem, t)}
     >
-      <Input
-        size="sm"
-        mono
-        value={value}
-        placeholder={input.default ?? undefined}
-        autoComplete="off"
-        spellCheck={false}
-        onChange={(event) => onChange(event.target.value.trim())}
-      />
+      {choices ? (
+        <Select
+          size="sm"
+          value={value || (fallback ?? "")}
+          onValueChange={onChange}
+          items={choices}
+        />
+      ) : (
+        <TrimmedInput
+          size="sm"
+          mono
+          value={value}
+          placeholder={fallback}
+          autoComplete="off"
+          spellCheck={false}
+          onValue={onChange}
+        />
+      )}
     </FormField>
   )
+}
+
+/** The select's items for an input with choices; an optional one without a default can be unset. */
+function inputChoices(input: TemplateInput, fallback: string | undefined, t: Translate) {
+  const choices = input.schema.enum ?? (input.schema.type === "boolean" ? [true, false] : undefined)
+  if (!choices) return undefined
+  const items = choices.map((choice) => ({ value: String(choice), label: String(choice) }))
+  if (input.required || fallback !== undefined) return items
+  return [{ value: "", label: t("add.templateInputUnset") }, ...items]
+}
+
+function inputErrors(
+  input: TemplateInput,
+  value: string,
+  problem: "empty" | "invalid" | undefined,
+  t: Translate,
+) {
+  if (problem === "empty") return [t("add.templateInputEmpty")]
+  if (problem === "invalid") return [expected(input, value, t)]
+  return []
+}
+
+/** What a value must look like, for a value its schema refuses. */
+function expected(input: TemplateInput, value: string, t: Translate) {
+  const schema = input.schema
+  if (schema.enum || schema.type === "boolean") return t("add.templateInputChoice")
+  if (schema.type === "integer")
+    return t("add.templateInputNumber", schema.minimum ?? undefined, schema.maximum ?? undefined)
+  if (schema.maxLength != null && [...value].length > schema.maxLength)
+    return t("add.templateInputLength", schema.maxLength)
+  return t("add.templateInputInvalid", schema.pattern ?? "")
 }

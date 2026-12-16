@@ -1,6 +1,5 @@
 // Objects written as YAML, read here only to point at lines: the documents, what each names, the
-// line of each field and of a syntax error, and the order the server creates them in
-// (crates/zeabur-plan/src/create.rs). The server reads the YAML itself; what it refuses comes
+// line of each field and of a syntax error. The server reads the YAML itself; what it refuses comes
 // back as a document index and a field or line.
 import { yamlLanguage } from "@codemirror/lang-yaml"
 
@@ -62,32 +61,32 @@ function read(text: string, start: number, index: number): YamlDocument {
       : node.name === "Literal"
         ? text.slice(node.from, node.to).trim()
         : undefined
+  const pairOf = (pair: Node, path: string) => {
+    const key = pair.getChild("Key")?.firstChild
+    const name = key ? scalar(key) : undefined
+    if (name === undefined) return
+    const at = path ? `${path}.${name}` : name
+    lines.set(at, lineAt(pair.from))
+    const value = pair.lastChild
+    if (!value || value.name === "Key" || value.name === ":") return
+    const plain = scalar(value)
+    if (plain !== undefined) values.set(at, plain)
+    walk(value, at)
+  }
+  const itemOf = (item: Node, i: number, path: string) => {
+    const at = `${path}[${i}]`
+    lines.set(at, lineAt(item.from))
+    walk(item.firstChild, at)
+  }
   const walk = (node: Node | null, path: string) => {
     if (!node) return
     if (node.name === "BlockMapping" || node.name === "FlowMapping") {
-      for (const pair of node.getChildren("Pair")) {
-        const key = pair.getChild("Key")?.firstChild
-        const name = key ? scalar(key) : undefined
-        if (name === undefined) continue
-        const at = path ? `${path}.${name}` : name
-        lines.set(at, lineAt(pair.from))
-        const value = pair.lastChild
-        if (!value || value.name === "Key" || value.name === ":") continue
-        const plain = scalar(value)
-        if (plain !== undefined) values.set(at, plain)
-        walk(value, at)
-      }
-      return
+      node.getChildren("Pair").forEach((pair) => pairOf(pair, path))
+    } else if (node.name === "BlockSequence" || node.name === "FlowSequence") {
+      node.getChildren("Item").forEach((item, i) => itemOf(item, i, path))
+    } else {
+      for (let child = node.firstChild; child; child = child.nextSibling) walk(child, path)
     }
-    if (node.name === "BlockSequence" || node.name === "FlowSequence") {
-      node.getChildren("Item").forEach((item, i) => {
-        const at = `${path}[${i}]`
-        lines.set(at, lineAt(item.from))
-        walk(item.firstChild, at)
-      })
-      return
-    }
-    for (let child = node.firstChild; child; child = child.nextSibling) walk(child, path)
   }
   walk(tree.topNode, "")
   return {
@@ -119,53 +118,16 @@ export function lineOf(document: YamlDocument, field: string | undefined): numbe
 
 const groupOf = (apiVersion = "") => (apiVersion.includes("/") ? apiVersion.split("/")[0] : "")
 
-/** Where a kind comes in the order of creation, as the server orders it. */
-function rank(document: YamlDocument): number {
-  const group = groupOf(document.apiVersion)
-  const kind = document.kind ?? ""
-  if (
-    group === "" &&
-    ["ConfigMap", "Secret", "PersistentVolumeClaim", "ServiceAccount"].includes(kind)
-  )
-    return 0
-  if (group === "" && kind === "Service") return 1
-  if (
-    (group === "apps" && ["Deployment", "StatefulSet", "DaemonSet", "ReplicaSet"].includes(kind)) ||
-    (group === "batch" && ["Job", "CronJob"].includes(kind)) ||
-    (group === "" && ["Pod", "ReplicationController"].includes(kind))
-  )
-    return 2
-  return 3
-}
-
-/** The documents in the order they are created. */
-export function inCreateOrder(documents: readonly YamlDocument[]): YamlDocument[] {
-  return documents.toSorted((a, b) => rank(a) - rank(b) || a.index - b.index)
-}
-
-/** A problem found before planning, at a line of the whole text. */
-export type Found =
-  | { code: "invalidYaml"; line: number; document: number }
-  | { code: "missingField"; line: number; document: number; field: string }
-  | { code: "clusterScoped"; line: number; document: number; kind: string }
-  | { code: "notServed"; line: number; document: number; kind: string; apiVersion: string }
-  | { code: "rights"; line: number; document: number; kind: string }
-  | { code: "otherNamespace"; line: number; document: number; namespace: string }
-  | { code: "duplicate"; line: number; document: number; kind: string; name: string }
-  | { code: "exists"; line: number; document: number; kind: string; name: string; id: string }
-
-/** Problems that keep a plan from being made; the others are only hints. */
-export const blocking = (found: Found) => found.code !== "rights"
-
-export interface Known {
-  /** What `GET /creatable` answered; `undefined` while it loads. */
-  creatable?: Schemas.CreatableList
-  /** `<group>/<resource>/<name>` of objects that exist, `core` for the core group. */
-  existing?: ReadonlySet<string>
+/** A kind the person may not create, at its line: a hint, for the plan says what the server
+ * refuses. */
+export interface Found {
+  line: number
+  document: number
+  kind: string
 }
 
 /** The kind a document names, as discovery serves it. */
-export function servedKind(
+function servedKind(
   creatable: Schemas.CreatableList | undefined,
   document: YamlDocument,
 ): Schemas.CreatableKind | undefined {
@@ -173,58 +135,14 @@ export function servedKind(
   return creatable?.items.find((k) => k.group === group && k.kind === document.kind)
 }
 
-/** What the server would refuse, found before asking it, each at its line. */
-export function check(documents: readonly YamlDocument[], project: string, known: Known): Found[] {
-  const found: Found[] = []
-  const seen = new Set<string>()
-  for (const d of documents) {
-    const document = d.index
-    if (d.error !== undefined) {
-      found.push({ code: "invalidYaml", line: d.error, document })
-      continue
-    }
-    const missing = (["apiVersion", "kind", "metadata.name"] as const).find(
-      (f) => !(f === "apiVersion" ? d.apiVersion : f === "kind" ? d.kind : d.name),
-    )
-    if (missing) {
-      found.push({ code: "missingField", line: lineOf(d, missing), document, field: missing })
-      continue
-    }
-    const kind = d.kind ?? ""
-    const group = groupOf(d.apiVersion)
-    const kindLine = lineOf(d, "kind")
-    const served = servedKind(known.creatable, d)
-    if (known.creatable?.clusterScoped.some((k) => k.group === group && k.kind === kind))
-      found.push({ code: "clusterScoped", line: kindLine, document, kind })
-    else if (known.creatable && !served)
-      found.push({
-        code: "notServed",
-        line: kindLine,
-        document,
-        kind,
-        apiVersion: d.apiVersion ?? "",
-      })
-    else if (served?.access === "denied")
-      found.push({ code: "rights", line: kindLine, document, kind })
-    if (d.namespace && d.namespace !== project)
-      found.push({
-        code: "otherNamespace",
-        line: lineOf(d, "metadata.namespace"),
-        document,
-        namespace: d.namespace,
-      })
-    const name = d.name ?? ""
-    const key = `${group}/${kind}/${name}`
-    if (seen.has(key))
-      found.push({ code: "duplicate", line: lineOf(d, "metadata.name"), document, kind, name })
-    seen.add(key)
-    if (served) {
-      const id = [served.group || "core", served.version, served.resource, name].join("/")
-      if (known.existing?.has([served.group || "core", served.resource, name].join("/")))
-        found.push({ code: "exists", line: lineOf(d, "metadata.name"), document, kind, name, id })
-    }
-  }
-  return found
+/** The documents whose kind `GET /creatable` says the person may not create. */
+export function check(
+  documents: readonly YamlDocument[],
+  creatable: Schemas.CreatableList | undefined,
+): Found[] {
+  return documents
+    .filter((d) => d.error === undefined && servedKind(creatable, d)?.access.denied)
+    .map((d) => ({ line: lineOf(d, "kind"), document: d.index, kind: d.kind ?? "" }))
 }
 
 /** The changes that create the documents, one per document, in written order. */

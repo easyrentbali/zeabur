@@ -38,6 +38,17 @@ pub fn random<const N: usize>() -> Result<[u8; N], RandomError> {
     Ok(bytes)
 }
 
+/// `len` bytes from the system CSPRNG.
+///
+/// # Errors
+///
+/// When the random number generator fails.
+pub fn random_bytes(len: usize) -> Result<Vec<u8>, RandomError> {
+    let mut bytes = vec![0_u8; len];
+    aws_lc_rs::rand::fill(&mut bytes).map_err(|_unspecified| RandomError)?;
+    Ok(bytes)
+}
+
 /// A random token of `N` bytes, as lower-case hex (`2 * N` characters).
 ///
 /// # Errors
@@ -49,10 +60,9 @@ pub fn random_token<const N: usize>() -> Result<String, RandomError> {
 
 /// Encrypts and authenticates `plaintext` with AES-256-GCM [sp800-38d] under `key`.
 ///
-/// `aad` is bound as associated data [rfc5116]. The result is `nonce ‖ ciphertext ‖ tag`: a
-/// fresh random 96-bit nonce (the length SP 800-38D §8.2.2 allows for random nonces), the
-/// ciphertext, and the 16-byte tag. Only a holder of `key` can read it or make one that [`open`]
-/// accepts.
+/// `aad` is bound as associated data [rfc5116]. The result is `nonce ‖ ciphertext ‖ tag`: a fresh
+/// random 96-bit nonce (the length SP 800-38D §8.2.2 allows for random nonces), the ciphertext, and
+/// the 16-byte tag.
 ///
 /// [rfc5116]: https://www.rfc-editor.org/rfc/rfc5116
 /// [sp800-38d]: https://doi.org/10.6028/NIST.SP.800-38D

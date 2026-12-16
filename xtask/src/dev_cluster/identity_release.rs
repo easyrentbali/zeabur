@@ -1,7 +1,6 @@
-//! A published Zeabur Identity release: its image and `zeabur-identityctl`, checked as
-//! `scripts/release.ts` checks the pins of a Zeabur release. cosign checks the signature of the
-//! release's `SHA256SUMS`, which then gives the sums of `digests.txt` and of the identityctl
-//! archive; `digests.txt` gives the image by its digest.
+//! A published Zeabur Identity release: its image and `zeabur-identityctl`. cosign checks the
+//! signature of the release's `SHA256SUMS`, which then gives the sums of `digests.txt` and of the
+//! identityctl archive; `digests.txt` gives the image by its digest.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,9 +11,10 @@ use super::DevCluster;
 
 const REPOSITORY: &str = "zeabur-oss/identity";
 const IMAGE: &str = "ghcr.io/zeabur-oss/identity@sha256:";
-/// The signer of every zeabur-oss release from v0.1.1 on: zeabur-oss/.github's shared release
-/// workflow.
-const SIGNER: &str = r"^https://github\.com/zeabur-oss/\.github/\.github/workflows/release\.yml@";
+/// The signer: Zeabur Identity's own release workflow, or zeabur-oss/.github's shared one for the
+/// releases before it.
+const SIGNER: &str =
+    r"^https://github\.com/zeabur-oss/(\.github|identity)/\.github/workflows/release\.yml@";
 
 /// The image and identityctl of one release.
 #[derive(Debug)]

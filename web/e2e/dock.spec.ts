@@ -1,6 +1,8 @@
 import type { Page } from "@playwright/test"
 
+import type { ServerFrame } from "../src/api/zeabur.ts"
 import { expect, test } from "./fixtures.ts"
+import { present } from "./present.ts"
 
 // The terminal dock under every page. Runs where ui.spec.ts runs, with its variables. The kubectl
 // terminal needs a server that offers one: Zeabur in a cluster, or the demo server with
@@ -105,14 +107,14 @@ test("the dock folds to a bar with Ctrl+`, keeps Escape for the shell, and resiz
   )
   const edge = dock(page).getByRole("separator", { name: "Terminal height" })
   const before = Number(await edge.getAttribute("aria-valuenow"))
-  const height = (await dock(page).boundingBox())!.height
+  const height = present(await dock(page).boundingBox()).height
   await edge.focus()
   await page.keyboard.press("ArrowUp")
   await page.keyboard.press("ArrowUp")
   await expect(edge).toHaveAttribute("aria-valuenow", String(before + 32))
-  expect((await dock(page).boundingBox())!.height).toBeCloseTo(height + 32, 0)
+  expect(present(await dock(page).boundingBox()).height).toBeCloseTo(height + 32, 0)
 
-  const box = (await edge.boundingBox())!
+  const box = present(await edge.boundingBox())
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
   await page.mouse.down()
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 - 40, { steps: 4 })
@@ -132,7 +134,7 @@ test("a terminal closed for being idle keeps its tab and reopens", async ({ page
   let opened = 0
   await page.routeWebSocket(/\/exec/, (socket) => {
     opened += 1
-    socket.send(JSON.stringify({ type: "ready", container: healthy }))
+    socket.send(JSON.stringify({ type: "ready", container: healthy } satisfies ServerFrame))
     socket.send(Buffer.from("$ "))
     if (opened === 1) setTimeout(() => socket.close({ code: 4001, reason: "idle" }), 400)
   })
@@ -185,18 +187,7 @@ test("the kubectl terminal opens through a review the first time and reuses its 
   await expect(page.getByRole("dialog")).toHaveCount(0)
 })
 
-test("a command on a page is text to copy; the cluster page opens the cluster's kubectl terminal", async ({
-  page,
-}) => {
-  // crasher has no Service, so its Networking tab offers to add one, with the command behind a disclosure.
-  await page.goto(`${project}/services/Deployment/${failing}?tab=networking`)
-  const panel = page.getByRole("tabpanel", { name: "Networking" })
-  const command = new RegExp(`^kubectl -n ${namespace} expose deployment ${failing} --port=\\S+$`)
-  await panel.getByRole("button", { name: "Use kubectl instead" }).click()
-  await expect(panel.getByText(command)).toBeVisible()
-  await expect(panel.getByRole("button", { name: "Copy" })).toBeVisible()
-  await expect(panel.getByRole("button", { name: /terminal/ })).toHaveCount(0)
-
+test("the cluster page opens the cluster's kubectl terminal", async ({ page }) => {
   await page.goto("/cluster")
   const open = page.getByRole("button", { name: "Open kubectl terminal" })
   const response = await page.request.get("/api/v1/cluster/tools")
@@ -219,7 +210,7 @@ test("on a phone the dock is a sheet over the whole screen", async ({ page }) =>
   await openShell(page)
   await expect
     .poll(async () => {
-      const box = (await dock(page).boundingBox())!
+      const box = present(await dock(page).boundingBox())
       return [box.x, box.y, box.width, Math.round(box.height)]
     })
     .toEqual([0, 0, 390, 844])

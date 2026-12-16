@@ -1,7 +1,6 @@
 ---
 title: 依排程執行服務指令
 description: 從現有服務建立排程工作，指定時區與重疊策略，並查看每次執行的結果。
-source: "b10632ab6fc6"
 ---
 
 開啟服務的**設定** → **排程工作**，按**新增排程工作**，填入指令、cron 排程與時區，再**檢查變更**。每次執行會啟動新的容器，原服務繼續運作。
@@ -167,7 +166,7 @@ spec:
                   drop: [ALL]
 ```
 
-- 標籤 `zeabur.com/task-of` 是來源服務的名稱，介面靠它把工作列在來源服務的**排程工作**裡。來源服務有 `zeabur.com/group` 標籤時，也會一起複製。
+- 標籤 `zeabur.com/task-of` 是來源服務的名稱，介面靠這個標籤把工作列在來源服務的**排程工作**裡。來源服務在某個分組裡時，工作也會帶上這個分組的 `zeabur.com/group` 標籤。
 - 容器的 `image`、`env`、`envFrom`、`workingDir`、`imagePullPolicy`、`resources`、`securityContext`、`volumeMounts` 從來源容器複製，Pod 的 `serviceAccountName`、`securityContext`、`imagePullSecrets`、`nodeSelector`、`affinity`、`tolerations` 從來源 Pod 複製。有掛載磁碟區時，也複製用到的 `volumes`。
 - 指令一律寫成 `["/bin/sh", "-c", "<指令>"]`。
 - `concurrencyPolicy` 的 `Forbid`、`Allow`、`Replace` 依序是**略過這次**、**兩次同時執行**、**停止上一次，改跑這次**。
@@ -181,7 +180,7 @@ spec:
 | **恢復** | `kubectl -n shop patch cronjob nightly-report -p '{"spec":{"suspend":false}}'` |
 | 刪除 | `kubectl -n shop delete cronjob nightly-report` |
 
-Zeabur 的**立即執行**和 `kubectl create job --from` 一樣，Job 帶 annotation `cronjob.kubernetes.io/instantiate: manual`，擁有者是 CronJob。
+Zeabur 開源版的**立即執行**和 `kubectl create job --from` 一樣，Job 帶 annotation `cronjob.kubernetes.io/instantiate: manual`，擁有者是 CronJob。
 
 ## 常見失敗
 

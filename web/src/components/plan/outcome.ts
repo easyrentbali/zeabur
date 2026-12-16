@@ -1,17 +1,18 @@
 // Carrying out a confirmed plan, after its dialog has closed: one toast follows it from "Applying…"
 // to the outcome. Success names what changed and offers View (where to see it) or Undo (where the
-// change can be taken back, model/risk.ts). When the project moved on since the review and nothing
+// change can be taken back, model/undo.ts). When the project moved on since the review and nothing
 // was written, the change is planned again and shown with what is new (replan.ts). Other failures
-// give the reason in plain words and, when the plan ran out, "Review again"; when Helm would undo
-// it, the kubectl terminal with `helm list` typed in.
+// give the reason in plain words; when Helm would undo it, the kubectl terminal with `helm list`
+// typed in.
 import { toast } from "sonner"
 
+import { applyPlan } from "@/api/apply"
 import { toProblem, type Schemas } from "@/api/client"
 import * as zeabur from "@/api/zeabur"
-import { queryClient } from "@/api/queries"
+import { refreshProject, refreshProjects } from "@/api/queries"
 import { failureOf } from "@/components/plan/describe"
 import { markCreated } from "@/lib/created"
-import type { PlanAsk } from "@/components/plan/planner"
+import type { PlanAsk, PlanHooks } from "@/components/plan/planner"
 import { replansOn, type Reviewed } from "@/components/plan/replan"
 import type { Locale, Translate } from "@/i18n"
 import { namespaceOps } from "@/model/project"
@@ -19,18 +20,15 @@ import { namespaceOps } from "@/model/project"
 /** Toasts with an action stay long enough to reach it. */
 const WITH_ACTION_MS = 10_000
 
-async function apply(project: string, token: string) {
-  return await zeabur.applyProject(project, { token })
-}
-
 async function planAndApply(project: string, changes: Schemas.Change[]) {
   const plan = await zeabur.planProject(project, { changes })
-  return apply(project, plan.token)
+  return applyPlan(project, changes, plan)
 }
 
 export interface Confirmed {
   project: string
-  token: string
+  /** The plan the person confirmed. */
+  plan: Schemas.PlanResponse
   ask: PlanAsk
   t: Translate
   locale: Locale
@@ -46,22 +44,20 @@ export interface Confirmed {
   /** The plan the person confirmed. */
   reviewed?: Reviewed
   onApplied?: () => void
-  /** The apply was refused after it created some of the objects. */
-  onPartial?: (problem: Schemas.Problem) => void
+  hooks?: PlanHooks
 }
 
 /** Applies a confirmed plan and reports the outcome in a toast. */
 export async function carryOut(confirmed: Confirmed): Promise<void> {
-  const { project, token, ask, t, locale, view, navigate } = confirmed
+  const { project, plan, ask, t, locale, view, navigate } = confirmed
   const id = toast.loading(t("plan.applying"), { description: ask.title })
   try {
-    const { applied } = await apply(project, token)
+    const { applied } = await applyPlan(project, ask.changes, plan, ask.via)
     const undo = confirmed.undo?.(applied)
     markCreated(ask.changes)
-    void queryClient.invalidateQueries({ queryKey: ["project", project] })
+    void refreshProject(project)
     // Adopting, letting go and the details change how the project list names it.
-    if (ask.changes.some((c) => namespaceOps.has(c.op)))
-      void queryClient.invalidateQueries({ queryKey: ["projects"] })
+    if (ask.changes.some((c) => namespaceOps.has(c.op))) void refreshProjects()
     confirmed.onApplied?.()
     if (ask.quiet) {
       toast.dismiss(id)
@@ -81,16 +77,18 @@ export async function carryOut(confirmed: Confirmed): Promise<void> {
           : undefined,
     })
   } catch (error) {
+    confirmed.hooks?.onFailed?.()
     const problem = toProblem(error)
-    if (problem.applied?.length && confirmed.onPartial) {
+    const onPartial = confirmed.hooks?.onPartial
+    if (problem.applied?.length && onPartial) {
       toast.dismiss(id)
-      void queryClient.invalidateQueries({ queryKey: ["project", project] })
-      confirmed.onPartial(problem)
+      void refreshProject(project)
+      onPartial(problem)
       return
     }
     if (replansOn(problem)) {
       toast.dismiss(id)
-      void queryClient.invalidateQueries({ queryKey: ["project", project] })
+      void refreshProject(project)
       confirmed.reopen(ask, confirmed.reviewed ?? { objects: [] })
       return
     }
@@ -108,7 +106,7 @@ async function takeBack(
   const id = toast.loading(t("plan.applying"), { description: title })
   try {
     await planAndApply(project, undo)
-    void queryClient.invalidateQueries({ queryKey: ["project", project] })
+    void refreshProject(project)
     toast.success(t("toast.undone"), { id, description: title })
   } catch (error) {
     fail(id, t, locale, error)

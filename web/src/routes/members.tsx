@@ -19,6 +19,7 @@ import {
   useAccessLines,
   useProjectTitle,
 } from "@/components/members/access"
+import { ApiTokenList } from "@/components/members/api-tokens"
 import { LinkedList, PasskeyList } from "@/components/members/credentials"
 import { MemberPlan } from "@/components/members/member-plan"
 import {
@@ -28,19 +29,19 @@ import {
   SetupLinkDialog,
 } from "@/components/members/dialogs"
 import { Problem } from "@/components/problem"
-import { GatedMenuItem, GateTip, useHintGate } from "@/components/gate"
-import { RefusedSome } from "@/components/refused"
+import { GatedMenuItem, GateTip, gateOf } from "@/components/gate"
+import { RefusedSome, Unusable } from "@/components/refused"
 import { useI18n, useT } from "@/i18n"
 import { formatAgo, formatTime } from "@/lib/format"
 import {
-  canChangeAccess,
-  canRemoveMember,
   filterMembers,
   linkState,
   memberName,
   membersLayout,
   needsBackup,
   pendingInvitations,
+  signInMethods,
+  signInWarning,
   sortMembers,
   type Invitation,
   type Member,
@@ -66,12 +67,13 @@ import { PageColumn } from "@zeabur-oss/design-system/components/page-column"
 import { PageHeader } from "@zeabur-oss/design-system/components/page-header"
 import { Skeleton } from "@zeabur-oss/design-system/components/skeleton"
 import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
-import type { Gate } from "@/model/rights"
+import type { Schemas } from "@/api/client"
+import type { Gate } from "@/components/gate"
 
 const open: Gate = { open: true }
 
 function useManageGate(): Gate {
-  return useHintGate("changeMembers", useQuery(membersQuery).data?.canManage)
+  return gateOf("changeMembers", useQuery(membersQuery).data?.canManage, "cluster")
 }
 
 type Open =
@@ -89,7 +91,7 @@ export function MembersPage() {
   const data = members.data
   const ready = data ? linkState(data.setupLinks) === "ready" : false
   const projectRoles = data?.projectRoles ?? false
-  const manage = useHintGate("changeMembers", data?.canManage)
+  const manage = gateOf("changeMembers", data?.canManage, "cluster")
   const invite = (
     <Button size="sm" disabled={!ready} onClick={() => setOpen({ kind: "invite" })}>
       <UserPlusIcon aria-hidden="true" data-icon="inline-start" />
@@ -110,34 +112,13 @@ export function MembersPage() {
         <Skeleton variant="card" className="h-50" />
       ) : members.isError ? (
         <Problem error={members.error} what={t("refused.see", t("members.everyone"))} />
-      ) : !members.data.installed ? (
-        <Empty variant="outline">
-          <EmptyHeader>
-            <EmptyMedia>
-              <Illustration kind="empty" />
-            </EmptyMedia>
-            <EmptyTitle>{t("members.notInstalled")}</EmptyTitle>
-            <EmptyDescription>{t("members.notInstalledBody")}</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
       ) : (
-        <>
-          <LinksUnavailable links={members.data.setupLinks} />
-          <ManageDenied hint={members.data.canManage} denied={t("members.denied")} />
-          <MemberList items={members.data.items} projectRoles={projectRoles} onOpen={setOpen} />
-          <RefusedSome unreadable={members.data.unreadable} />
-          <Pending invitations={members.data.invitations} />
-        </>
+        <MembersBody data={members.data} onOpen={setOpen} />
       )}
       {open?.kind === "invite" ? (
         <InviteDialog members={data?.items ?? []} projectRoles={projectRoles} onClose={close} />
       ) : open?.kind === "details" ? (
-        <MemberPanel
-          member={current(open.member)}
-          projectRoles={projectRoles}
-          onOpen={setOpen}
-          onClose={close}
-        />
+        <MemberPanel member={current(open.member)} onOpen={setOpen} onClose={close} />
       ) : open?.kind === "access" ? (
         <AccessDialog member={current(open.member)} projectRoles={projectRoles} onClose={close} />
       ) : open?.kind === "link" ? (
@@ -149,16 +130,48 @@ export function MembersPage() {
   )
 }
 
-/** Every member, one line each; a filter above the table once there are many. */
-function MemberList({
-  items,
-  projectRoles,
+function MembersBody({
+  data,
   onOpen,
 }: {
-  items: Member[]
-  projectRoles: boolean
+  data: Schemas.MembersView
   onOpen: (open: Open) => void
 }) {
+  const t = useT()
+  const manageTokens = gateOf("changeApiTokens", data.canManageTokens, "cluster")
+  return (
+    <>
+      {data.installed ? (
+        <>
+          <LinksUnavailable links={data.setupLinks} />
+          <ManageDenied hint={data.canManage} denied={t("members.denied")} />
+          <MemberList items={data.items} onOpen={onOpen} />
+        </>
+      ) : (
+        <Empty variant="outline">
+          <EmptyHeader>
+            <EmptyMedia>
+              <Illustration kind="empty" />
+            </EmptyMedia>
+            <EmptyTitle>{t("members.notInstalled")}</EmptyTitle>
+            <EmptyDescription>{t("members.notInstalledBody")}</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
+      )}
+      <RefusedSome errors={data.errors} />
+      <Unusable errors={data.errors} />
+      <Pending invitations={data.invitations} />
+      <ApiTokenList
+        tokens={data.apiTokens}
+        projectRoles={data.projectRoles}
+        manage={manageTokens}
+      />
+    </>
+  )
+}
+
+/** Every member, one line each; a filter above the table once there are many. */
+function MemberList({ items, onOpen }: { items: Member[]; onOpen: (open: Open) => void }) {
   const t = useT()
   const [query, setQuery] = useState("")
   const layout = membersLayout(items.length)
@@ -187,7 +200,7 @@ function MemberList({
         >
           <span>{t("members.column.name")}</span>
           <span>{t("members.column.role")}</span>
-          <span>{t("members.column.passkeys")}</span>
+          <span>{t("members.column.signIn")}</span>
           <span>{t("members.column.lastSignIn")}</span>
           <span />
         </div>
@@ -196,12 +209,7 @@ function MemberList({
         ) : (
           <ul className="divide-y divide-main">
             {shown.map((member) => (
-              <MemberRow
-                key={member.username}
-                member={member}
-                projectRoles={projectRoles}
-                onOpen={onOpen}
-              />
+              <MemberRow key={member.username} member={member} onOpen={onOpen} />
             ))}
           </ul>
         )}
@@ -210,30 +218,55 @@ function MemberList({
   )
 }
 
-function PasskeyCount({ member }: { member: Member }) {
+function SignInMethods({ member }: { member: Member }) {
   const t = useT()
-  const count = member.passkeys.length
-  const words = count === 0 ? t("members.noPasskey") : t("members.passkeys", count)
-  if (count > 1) return <span className="text-muted-foreground">{words}</span>
+  const warning = signInWarning(member)
+  if (warning === "cannot")
+    return (
+      <Tooltip content={t("members.noSignInHint")}>
+        <span className="inline-flex items-center gap-1 text-warn-strong">
+          <ShieldWarningIcon aria-hidden="true" className="size-3.5" />
+          {t("members.noSignIn")}
+        </span>
+      </Tooltip>
+    )
+  const methods = [
+    ...(member.passkeys.length > 0 ? [t("members.passkeys", member.passkeys.length)] : []),
+    ...member.linked.map((l) => l.provider),
+    ...(member.password
+      ? [t(member.password.secondFactor ? "members.passwordWithCode" : "members.password")]
+      : []),
+  ]
+  const listed = t("common.list", methods)
   return (
-    <Tooltip content={count === 0 ? t("members.noPasskeyHint") : t("members.onePasskeyHint")}>
-      <span className="inline-flex items-center gap-1 text-warn-strong">
-        <ShieldWarningIcon aria-hidden="true" className="size-3.5" />
-        {words}
-      </span>
+    <Tooltip
+      content={
+        warning === "single" ? (
+          <>
+            {listed}
+            <br />
+            {t("members.oneSignInHint")}
+          </>
+        ) : (
+          listed
+        )
+      }
+    >
+      {warning === "single" ? (
+        <span className="inline-flex items-center gap-1 text-warn-strong">
+          <ShieldWarningIcon aria-hidden="true" className="size-3.5" />
+          {t("members.signInMethods", 1)}
+        </span>
+      ) : (
+        <span className="text-muted-foreground">
+          {t("members.signInMethods", signInMethods(member))}
+        </span>
+      )}
     </Tooltip>
   )
 }
 
-function MemberRow({
-  member,
-  projectRoles,
-  onOpen,
-}: {
-  member: Member
-  projectRoles: boolean
-  onOpen: (open: Open) => void
-}) {
+function MemberRow({ member, onOpen }: { member: Member; onOpen: (open: Open) => void }) {
   const t = useT()
   const accessLines = useAccessLines()
   const name = memberName(member)
@@ -243,7 +276,7 @@ function MemberRow({
       <button
         type="button"
         onClick={() => onOpen({ kind: "details", member })}
-        className="flex min-w-0 items-center gap-3 text-left outline-none"
+        className="flex min-w-0 items-center gap-3 text-left"
       >
         <Avatar size="sm" shape="circle" name={name} />
         <span className="flex min-w-0 flex-col">
@@ -277,27 +310,19 @@ function MemberRow({
         ))}
       </span>
       <span className="whitespace-nowrap">
-        <PasskeyCount member={member} />
+        <SignInMethods member={member} />
       </span>
       <span className="max-md:hidden">
         {member.lastSignInAt ? <Ago iso={member.lastSignInAt} /> : <span>—</span>}
       </span>
       <span className="flex justify-end">
-        <MemberMenu member={member} projectRoles={projectRoles} onOpen={onOpen} />
+        <MemberMenu member={member} onOpen={onOpen} />
       </span>
     </li>
   )
 }
 
-function MemberMenu({
-  member,
-  projectRoles,
-  onOpen,
-}: {
-  member: Member
-  projectRoles: boolean
-  onOpen: (open: Open) => void
-}) {
+function MemberMenu({ member, onOpen }: { member: Member; onOpen: (open: Open) => void }) {
   const t = useT()
   const name = memberName(member)
   const manage = useManageGate()
@@ -309,7 +334,7 @@ function MemberMenu({
         <DotsThreeIcon aria-hidden="true" />
       </MenuTrigger>
       <MenuContent align="end">
-        {canChangeAccess(member, projectRoles) ? (
+        {member.canChangeAccess ? (
           <GatedMenuItem gate={manage} onClick={() => onOpen({ kind: "access", member })}>
             <UserGearIcon aria-hidden="true" />
             {t("roles.change")}
@@ -331,7 +356,7 @@ function MemberMenu({
             {t("members.reset")}
           </GatedMenuItem>
         )}
-        {canRemoveMember(member) ? (
+        {member.canRemove ? (
           <GatedMenuItem gate={manage} onClick={() => onOpen({ kind: "remove", member })}>
             <TrashIcon aria-hidden="true" />
             {t("members.remove")}
@@ -345,12 +370,10 @@ function MemberMenu({
 /** One member: their passkeys and linked accounts, and what can be done about them. */
 function MemberPanel({
   member,
-  projectRoles,
   onOpen,
   onClose,
 }: {
   member: Member
-  projectRoles: boolean
   onOpen: (open: Open) => void
   onClose: () => void
 }) {
@@ -430,7 +453,7 @@ function MemberPanel({
           </section>
         </div>
         <div className="flex flex-wrap items-center gap-2 border-t px-6 py-3">
-          {canChangeAccess(member, projectRoles) ? (
+          {member.canChangeAccess ? (
             <GateTip gate={manage}>
               <Button
                 size="sm"
@@ -463,7 +486,7 @@ function MemberPanel({
               </Button>
             </GateTip>
           )}
-          {canRemoveMember(member) ? (
+          {member.canRemove ? (
             <span className="ml-auto">
               <GateTip gate={manage}>
                 <Button

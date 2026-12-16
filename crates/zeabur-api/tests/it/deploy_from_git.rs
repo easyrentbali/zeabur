@@ -1,8 +1,8 @@
-//! Deploying from Git, against an in-memory cluster: a deploy key's private half reaches only
-//! the Secret the apply creates, never an answer; a key works only for the person and project it
-//! was made for; a service waiting for its first built image is building, or failed with the
-//! build, rather than failing to pull an image that does not exist yet; and a running service
-//! whose next build cannot happen says so.
+//! Deploying from Git, against an in-memory cluster: the deploy key of a Git service is made at
+//! apply and its private half reaches only the Secret the apply creates, never a plan or an answer;
+//! a host whose key Zeabur does not pin needs its `known_hosts` lines; a service waiting for its
+//! first built image is building, or failed with the build, rather than failing to pull an image
+//! that does not exist yet; and a running service whose next build cannot happen says so.
 
 #[cfg(test)]
 mod tests {
@@ -17,7 +17,7 @@ mod tests {
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{Identity, NamespaceObjects, ServedResource, WriteBody};
 
-    use crate::common::{app, send};
+    use crate::common::{app, apply_body, send};
     use crate::support::TestApi;
 
     const IMAGE: &str = "zot.zot.svc:5000/shop/site:pending";
@@ -37,6 +37,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: Vec::new(),
+                ..Identity::default()
             },
             namespaces: vec![namespace("shop"), namespace("blog")],
             objects: BTreeMap::from([
@@ -59,50 +60,98 @@ mod tests {
         cluster
     }
 
-    async fn deploy_key(app: &Router, project: &str) -> Value {
-        let (status, key) = send(
-            app,
-            "POST",
-            &format!("/api/v1/projects/{project}/deploy-keys"),
-            Some(&json!({"host": "github.com"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{key}");
-        key
-    }
-
     fn build() -> Value {
         json!({"apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
                "metadata": {"name": "site"},
                "spec": {"builderRef": "dockerfile",
-                        "source": {"git": {"url": "git@github.com:acme/site.git", "ref": "main"},
-                                   "credentialsRef": {"name": "site-git"}},
+                        "source": {"type": "git", "git": {"url": "git@github.com:acme/site.git", "ref": "main",
+                                                          "credentialsRef": {"name": "site-git"}}},
                         "output": {"image": "zot.zot.svc:5000/shop/site"}}})
     }
 
-    /// The public key is one `ssh-ed25519` line; the sealed key does not show the private key; the
-    /// plan lists the Secret with its values hidden and the token does not carry them either; the
-    /// apply creates an `ssh-auth` Secret Zeabur Builder reads, with GitHub's host key.
-    #[tokio::test]
-    async fn a_deploy_key_reaches_only_its_secret() {
-        let cluster = cluster();
-        let app = app(&cluster);
-        let key = deploy_key(&app, "shop").await;
-        assert!(
-            key["publicKey"]
-                .as_str()
-                .unwrap()
-                .starts_with("ssh-ed25519 AAAA"),
-            "{key}"
-        );
-        assert!(!key.to_string().contains("PRIVATE KEY"), "{key}");
-        let request = json!({"changes": [
-            {"op": "deployKey", "name": "site-git", "key": key["key"]},
-            {"op": "create", "object": build()},
-        ]});
+    /// The API with a build registry, which a Git service needs.
+    fn git_app(cluster: &MemoryCluster) -> Router {
+        let settings = Settings {
+            builds: BuildSettings {
+                registry: Some("zot.zot.svc:5000".to_owned()),
+            },
+            ..Settings::default()
+        };
+        TestApi::new(cluster).with_settings(settings).router()
+    }
+
+    /// A Git service `site` read with a deploy key.
+    fn git_service(url: &str, known_hosts: Option<&str>) -> Value {
+        let mut access = json!({"type": "deployKey"});
+        if let Some(lines) = known_hosts {
+            access["knownHosts"] = json!(lines);
+        }
+        json!({"op": "createBuiltService", "name": "site", "port": 8080,
+               "build": {"source": {"type": "git", "url": url, "branch": "main", "access": access},
+                         "method": "dockerfile"}})
+    }
+
+    async fn plan_and_apply(app: &Router, changes: Value) -> (Value, Value) {
+        let request = json!({ "changes": changes });
         let (status, planned) =
-            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
+            send(app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
+        let (status, applied) = send(
+            app,
+            "POST",
+            "/api/v1/projects/shop/apply",
+            Some(&apply_body(&request["changes"], &planned)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        (planned, applied)
+    }
+
+    fn created_secret(cluster: &MemoryCluster) -> Value {
+        cluster
+            .inspect(|s| s.writes.clone())
+            .unwrap()
+            .iter()
+            .filter(|w| w.target.kind == "Secret")
+            .find_map(|w| {
+                if let WriteBody::Create(body) = &w.body {
+                    Some(body.clone())
+                } else {
+                    None
+                }
+            })
+            .expect("the Secret is created")
+    }
+
+    /// Objects of the same name left from an earlier service, as kubectl leaves a Secret, are
+    /// named as existing when the plan is made, not as a change after it.
+    #[tokio::test]
+    async fn a_service_over_left_over_objects_is_refused_naming_them() {
+        let cluster = cluster();
+        let app = git_app(&cluster);
+        let changes = json!([git_service("git@github.com:acme/site.git", None)]);
+        plan_and_apply(&app, changes.clone()).await;
+        let request = json!({ "changes": changes });
+        let (status, problem) =
+            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem["summary"]["key"], "problem.summary.already-exists");
+        assert_eq!(problem["summary"]["params"]["namespace"], "shop");
+        assert!(
+            !problem["detail"].as_str().unwrap().contains("changed"),
+            "{problem}"
+        );
+    }
+
+    /// The plan lists the Secret with its values hidden and makes no key; the apply makes the key
+    /// and creates an `ssh-auth` Secret Zeabur Builder reads, with GitHub's host key; the person
+    /// then reads its public half through the `Build`.
+    #[tokio::test]
+    async fn a_deploy_key_is_made_at_apply_and_reaches_only_its_secret() {
+        let cluster = cluster();
+        let app = git_app(&cluster);
+        let changes = json!([git_service("git@github.com:acme/site.git", None)]);
+        let (planned, applied) = plan_and_apply(&app, changes).await;
         assert!(!planned.to_string().contains("PRIVATE KEY"), "{planned}");
         let kinds: Vec<&str> = planned["objects"]
             .as_array()
@@ -114,84 +163,63 @@ mod tests {
             kinds.contains(&"Secret") && kinds.contains(&"Build"),
             "{kinds:?}"
         );
-        let (status, applied) = send(
-            &app,
-            "POST",
-            "/api/v1/projects/shop/apply",
-            Some(&json!({"token": planned["token"]})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{applied}");
         assert!(!applied.to_string().contains("PRIVATE KEY"), "{applied}");
-        let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
-        let secret = writes
-            .iter()
-            .filter(|w| w.target.kind == "Secret")
-            .find_map(|w| {
-                if let WriteBody::Create(body) = &w.body {
-                    Some(body.clone())
-                } else {
-                    None
-                }
-            })
-            .expect("the Secret is created");
+        let secret = created_secret(&cluster);
         assert_eq!(secret["type"], "kubernetes.io/ssh-auth");
         assert_eq!(
             secret["metadata"]["labels"]["builder.zeabur.com/git-credentials"],
             "true"
         );
-        assert!(
-            secret["stringData"]["ssh-privatekey"]
-                .as_str()
-                .unwrap()
-                .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
-        );
+        let private = secret["stringData"]["ssh-privatekey"].as_str().unwrap();
+        assert!(private.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
         assert!(
             secret["stringData"]["known_hosts"]
                 .as_str()
                 .unwrap()
                 .starts_with("github.com ssh-ed25519 ")
         );
+
+        cluster.update(|s| {
+            s.secret_values.insert(
+                "shop/site-git".to_owned(),
+                BTreeMap::from([("ssh-privatekey".to_owned(), private.as_bytes().to_vec())]),
+            );
+        });
+        let (status, public) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/builds/site/deploy-key",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{public}");
+        assert_eq!(
+            Some(public["publicKey"].as_str().unwrap().to_owned()),
+            zeabur_core::ssh::public_key(private)
+        );
     }
 
-    /// A key made for one project does not open in another's plan, nor does an altered one; a
-    /// host without a pinned host key gets none until the person gives its `known_hosts` lines.
+    /// A host whose key Zeabur does not pin gets no deploy key until the person gives its
+    /// `known_hosts` lines, at plan.
     #[tokio::test]
-    async fn a_deploy_key_works_only_where_it_was_made() {
+    async fn a_deploy_key_for_a_host_zeabur_does_not_pin_needs_its_lines() {
         let cluster = cluster();
-        let app = app(&cluster);
-        let key = deploy_key(&app, "shop").await;
-        let elsewhere =
-            json!({"changes": [{"op": "deployKey", "name": "site-git", "key": key["key"]}]});
+        let app = git_app(&cluster);
+        let request = json!({"changes": [git_service("git@git.example.com:acme/site.git", None)]});
         let (status, refusal) =
-            send(&app, "POST", "/api/v1/projects/blog/plan", Some(&elsewhere)).await;
+            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
-        let mut altered = key["key"].as_str().unwrap().to_owned();
-        altered.push('A');
-        let (status, _) = send(
-            &app,
-            "POST",
-            "/api/v1/projects/shop/plan",
-            Some(&json!({"changes": [{"op": "deployKey", "name": "site-git", "key": altered}]})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        let (status, _) = send(
-            &app,
-            "POST",
-            "/api/v1/projects/shop/deploy-keys",
-            Some(&json!({"host": "git.example.com"})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(refusal["detail"].as_str().unwrap().contains("known_hosts"));
+        assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
     }
 
     /// Another host's key trusts the Ed25519 and ECDSA lines the person gave for that host and
-    /// port, says their fingerprints, and refuses lines for another host or only RSA.
+    /// port, and the host check says their fingerprints; lines for another host or only RSA are
+    /// refused.
     #[tokio::test]
     async fn a_deploy_key_for_another_host_trusts_the_lines_given() {
         let cluster = cluster();
-        let app = app(&cluster);
+        let app = git_app(&cluster);
         let ed25519 = "ssh-ed25519 \
             AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
         let given = format!(
@@ -200,46 +228,26 @@ mod tests {
              [git.example.com]:2222 {ed25519}\n\
              git.example.com {ed25519}\n"
         );
-        let (status, key) = send(
+        let (status, host) = send(
             &app,
             "POST",
-            "/api/v1/projects/shop/deploy-keys",
+            "/api/v1/projects/shop/deploy-keys/host-keys",
             Some(&json!({"host": "git.example.com:2222", "knownHosts": given})),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{key}");
+        assert_eq!(status, StatusCode::OK, "{host}");
         assert_eq!(
-            key["hostKeys"],
+            host["hostKeys"],
             json!([{"algorithm": "ssh-ed25519",
                     "fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"}])
         );
-        let request =
-            json!({"changes": [{"op": "deployKey", "name": "site-git", "key": key["key"]}]});
-        let (status, planned) =
-            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
-        assert_eq!(status, StatusCode::OK, "{planned}");
-        let (status, applied) = send(
-            &app,
-            "POST",
-            "/api/v1/projects/shop/apply",
-            Some(&json!({"token": planned["token"]})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{applied}");
-        let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
-        let secret = writes
-            .iter()
-            .filter(|w| w.target.kind == "Secret")
-            .find_map(|w| {
-                if let WriteBody::Create(body) = &w.body {
-                    Some(body.clone())
-                } else {
-                    None
-                }
-            })
-            .expect("the Secret is created");
+        let changes = json!([git_service(
+            "ssh://git@git.example.com:2222/acme/site.git",
+            Some(&given)
+        )]);
+        plan_and_apply(&app, changes).await;
         assert_eq!(
-            secret["stringData"]["known_hosts"],
+            created_secret(&cluster)["stringData"]["known_hosts"],
             format!("[git.example.com]:2222 {ed25519}\n")
         );
         for refused in [
@@ -252,7 +260,7 @@ mod tests {
             let (status, problem) = send(
                 &app,
                 "POST",
-                "/api/v1/projects/shop/deploy-keys",
+                "/api/v1/projects/shop/deploy-keys/host-keys",
                 Some(&refused),
             )
             .await;
@@ -279,6 +287,35 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert_eq!(answer["builds"]["registry"], "zot.zot.svc:5000");
+    }
+
+    /// The build options form's answer is a draft whose changes plan.
+    #[tokio::test]
+    async fn the_build_options_are_a_draft_that_plans() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            let mut build = build();
+            build["metadata"]["namespace"] = json!("shop");
+            build["metadata"]["resourceVersion"] = json!("4");
+            s.dynamic.push(serde_json::from_value(build).unwrap());
+        });
+        let app = git_app(&cluster);
+        let form = json!({"directory": "web", "dockerfile": "",
+                          "set": [{"name": "NPM_TOKEN", "value": "t0ken"}]});
+        let (status, draft) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/shop/builds/site/options",
+            Some(&form),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{draft}");
+        assert_eq!(draft["notes"], json!([]));
+        assert!(!draft["changes"].as_array().unwrap().is_empty(), "{draft}");
+        let request = json!({"changes": draft["changes"]});
+        let (status, planned) =
+            send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
     }
 
     fn waiting_service(cluster: &MemoryCluster, run_phase: Option<&str>) {
@@ -315,7 +352,7 @@ mod tests {
             build["metadata"]["namespace"] = json!("shop");
             if run_phase == Some("Failed") {
                 build["status"] = json!({"conditions": [{"type": "Ready", "status": "False",
-                    "reason": "BuildFailed"}]});
+                    "reason": "BuildFailed", "lastTransitionTime": "2026-10-23T08:00:00Z"}]});
             }
             if let Some(status) = build_status {
                 build["status"] = status.clone();
@@ -327,7 +364,8 @@ mod tests {
                         "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "BuildRun",
                         "metadata": {"name": "site-x1", "namespace": "shop",
                             "creationTimestamp": "2026-10-23T08:00:00Z"},
-                        "spec": {"buildRef": "site"},
+                        "spec": {"buildRef": "site",
+                            "revision": "1ce75d01b6978863647da42557a707a479da3a51"},
                         "status": {"phase": phase}
                     }))
                     .unwrap(),
@@ -376,13 +414,15 @@ mod tests {
                 &json!({"uploadToken": {"request": "u1", "secretName": "site-upload",
                     "expiresAt": "2026-10-23T08:15:00Z"},
                 "conditions": [
-                    {"type": "SourceReady", "status": "False", "reason": "WaitingForUpload"},
-                    {"type": "Ready", "status": "False", "reason": "SourceNotReady"}]}),
+                    {"type": "SourceReady", "status": "False", "reason": "WaitingForUpload",
+                        "lastTransitionTime": "2026-10-23T08:00:00Z"},
+                    {"type": "Ready", "status": "False", "reason": "NotBuilt",
+                        "lastTransitionTime": "2026-10-23T08:00:00Z"}]}),
             ),
         );
         cluster.update(|s| {
             let build = s.dynamic.last_mut().unwrap();
-            build.data["spec"]["source"] = json!({"archive": {}});
+            build.data["spec"]["source"] = json!({"type": "archive", "archive": {}});
         });
         let service = site(&cluster).await;
         assert_eq!(service["status"]["word"], "waitingUpload", "{service}");
@@ -397,10 +437,12 @@ mod tests {
 
     fn source_not_ready(reason: &str, since: &str) -> Value {
         json!({"conditions": [
-            {"type": "BuilderReady", "status": "True", "reason": "Found"},
+            {"type": "BuilderReady", "status": "True", "reason": "Found",
+                "lastTransitionTime": "2026-10-23T08:00:00Z"},
             {"type": "SourceReady", "status": "False", "reason": reason,
                 "message": "no branch or tag `main`", "lastTransitionTime": since},
-            {"type": "Ready", "status": "Unknown", "reason": "NotBuilt"}]})
+            {"type": "Ready", "status": "Unknown", "reason": "NotBuilt",
+                "lastTransitionTime": "2026-10-23T08:00:00Z"}]})
     }
 
     /// A ref that cannot be resolved never builds: the service fails with the build at once, and
@@ -450,7 +492,8 @@ mod tests {
                          "template": {"metadata": {"labels": {"app": "site"}},
                                       "spec": {"containers": [{"name": "site", "image": BUILT}]}}},
                 "status": {"replicas": 1, "readyReplicas": 1, "availableReplicas": 1,
-                           "updatedReplicas": 1}
+                           "updatedReplicas": 1,
+                           "conditions": [{"type": "Available", "status": "True"}]}
             }))
             .unwrap();
             let pod: Pod = serde_json::from_value(json!({
@@ -462,8 +505,10 @@ mod tests {
                         "state": {"running": {"startedAt": "2026-10-23T08:00:00Z"}}}]}
             }))
             .unwrap();
-            let mut conditions =
-                vec![json!({"type": "Ready", "status": "True", "reason": "Built"})];
+            let mut conditions = vec![
+                json!({"type": "Ready", "status": "True", "reason": "Succeeded",
+                    "lastTransitionTime": "2026-10-23T08:00:00Z"}),
+            ];
             if let Some((reason, since)) = problem {
                 conditions.push(
                     json!({"type": "SourceReady", "status": "False", "reason": reason,
@@ -496,8 +541,8 @@ mod tests {
         assert_eq!(slow["status"]["health"], "ok", "{slow}");
     }
 
-    /// When the host refuses a key, the person can see its public half again, read from the
-    /// Secret as them; a Secret without an SSH key says so.
+    /// When the host refuses a key, the person can see its public half again, read through the
+    /// `Build` from its Secret as them; a `Build` read with a token says so.
     #[tokio::test]
     async fn a_deploy_key_shows_its_public_half_again() {
         let cluster = cluster();
@@ -511,31 +556,72 @@ mod tests {
                 )]),
             );
             s.secret_values.insert(
-                "shop/site-token".to_owned(),
+                "shop/blog-git".to_owned(),
                 BTreeMap::from([("password".to_owned(), b"t".to_vec())]),
             );
+            for (name, credentials) in [("site", "site-git"), ("blog", "blog-git"), ("docs", "")] {
+                let mut build = json!({"apiVersion": "builder.zeabur.com/v1alpha1",
+                    "kind": "Build",
+                    "metadata": {"name": name, "namespace": "shop"},
+                    "spec": {"builderRef": "dockerfile",
+                             "source": {"type": "git", "git": {"url": "https://github.com/acme/site.git",
+                                                "ref": "main"}},
+                             "output": {"image": "zot.zot.svc:5000/shop/site"}}});
+                if !credentials.is_empty() {
+                    build["spec"]["source"]["git"]["credentialsRef"] = json!({"name": credentials});
+                }
+                s.dynamic.push(serde_json::from_value(build).unwrap());
+            }
         });
         let app = app(&cluster);
-        let (status, answer) = send(
-            &app,
-            "POST",
-            "/api/v1/projects/shop/deploy-keys/site-git/public",
-            None,
-        )
-        .await;
+        let reveal = |build: &str| format!("/api/v1/projects/shop/builds/{build}/deploy-key");
+        let (status, answer) = send(&app, "POST", &reveal("site"), None).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert!(
             key.public
                 .starts_with(answer["publicKey"].as_str().unwrap())
         );
         assert!(!answer.to_string().contains("PRIVATE"));
-        let (status, _) = send(
-            &app,
+        for build in ["blog", "docs"] {
+            let (status, _) = send(&app, "POST", &reveal(build), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{build}");
+        }
+    }
+
+    /// Stopping a service's build is one change: the plan reads the project's Builds, deletes the
+    /// service's and turns Keel off, since no other Build makes its images.
+    #[tokio::test]
+    async fn stopping_a_build_reads_every_build_and_turns_keel_off() {
+        let cluster = cluster();
+        waiting_service(&cluster, None);
+        cluster.update(|s| {
+            for object in &mut s.dynamic {
+                object.metadata.resource_version = Some("7".to_owned());
+            }
+        });
+        let request = json!({"changes": [
+            {"op": "removeBuild", "workload": {"kind": "Deployment", "name": "site"}}
+        ]});
+        let (status, planned) = send(
+            &git_app(&cluster),
             "POST",
-            "/api/v1/projects/shop/deploy-keys/site-token/public",
-            None,
+            "/api/v1/projects/shop/plan",
+            Some(&request),
         )
         .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        let writes: Vec<(&str, &str)> = planned["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| {
+                (
+                    o["target"]["kind"].as_str().unwrap(),
+                    o["write"]["type"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert!(writes.contains(&("Build", "delete")), "{writes:?}");
+        assert!(writes.contains(&("Deployment", "patch")), "{writes:?}");
     }
 }

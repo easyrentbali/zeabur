@@ -1,19 +1,19 @@
 //! Gap rules: what a project is missing, each finding citing the guidance it rests on.
 //!
 //! A rule is a [`Rule`]: an id, its citations, and a check over an [`Input`]. The built-in rules
-//! are [`BUILTIN`]; a module adds its own by passing them to [`evaluate`] next to these, so the
-//! list stays explicit and the core never depends on a module (a module's rule keeps the facts
-//! it needs in its own value).
+//! are [`BUILTIN`]. A module finds its gaps from its own reads and passes them to [`evaluate`],
+//! so the core never depends on a module.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
 use zeabur_graph::{Snapshot, ingress_backends};
-use zeabur_model::kernel::isolation::{PROJECT_POLICY, project_policy};
+use zeabur_model::http_route::{ConditionStatus, HttpRoute};
+use zeabur_model::kernel::isolation::{PROJECT_POLICY, StoreFence, project_policy};
 use zeabur_model::kernel::names::GatewayRef;
 use zeabur_model::{
-    Citation, Fix, FixKind, Gap, HttpRoute, Message, Origin, Project, Service, Severity,
-    WorkloadKind,
+    Citation, Container, Fix, FixKind, FixValues, Gap, HttpRouteExt, Message, ObjectReference,
+    ParentKey, PodSecurityLevel, Project, Service, Severity, WorkloadKind, WorkloadRef, accepted,
+    starting,
 };
 
 /// What a rule may look at.
@@ -63,10 +63,15 @@ pub static BUILTIN: [&dyn Rule; 5] = [
     &DanglingRoute,
 ];
 
-/// Every finding of `rules` in `input`: warnings first, then by rule, subject and service.
+/// Every finding of `rules` in `input`, and the gaps the modules `found` from their own reads:
+/// warnings first, then by rule, subject and service.
 #[must_use]
-pub fn evaluate(rules: &[&dyn Rule], input: &Input<'_>) -> Vec<Gap> {
-    let mut gaps: Vec<Gap> = rules.iter().flat_map(|rule| rule.check(input)).collect();
+pub fn evaluate(rules: &[&dyn Rule], input: &Input<'_>, found: Vec<Gap>) -> Vec<Gap> {
+    let mut gaps: Vec<Gap> = rules
+        .iter()
+        .flat_map(|rule| rule.check(input))
+        .chain(found)
+        .collect();
     gaps.sort_by(|a, b| {
         (a.severity, &a.rule, &a.subject, &a.service)
             .cmp(&(b.severity, &b.rule, &b.subject, &b.service))
@@ -82,14 +87,73 @@ fn cite(title: &str, url: &str) -> Citation {
 }
 
 fn plan(template: &str, params: &[(&str, &str)]) -> Fix {
+    params
+        .iter()
+        .fold(Fix::new(FixKind::Plan, template), |fix, (k, v)| {
+            fix.with(k, *v)
+        })
+}
+
+/// The plan template `template` for a container of `service`, with the values it sets.
+pub(crate) fn container_plan(template: &str, service: &Service, values: Option<FixValues>) -> Fix {
     Fix {
-        kind: FixKind::Plan,
-        id: template.to_owned(),
-        params: params
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect(),
+        workload: Some(WorkloadRef {
+            kind: service.workload.kind,
+            name: service.workload.name.clone(),
+        }),
+        values,
+        ..Fix::new(FixKind::Plan, template)
     }
+}
+
+/// The container's requests and limits, with [`starting`] values where it sets none. The CPU
+/// limit stays unset when the container sets none. The person sees them in the plan before
+/// anything is written.
+fn starting_resources(container: &Container) -> FixValues {
+    let set = container.resources.clone().unwrap_or_default();
+    let or = |value: Option<&str>, start: &str| Some(value.unwrap_or(start).to_owned());
+    let amounts = |entries: [(&str, Option<String>); 2]| -> BTreeMap<String, String> {
+        entries
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+            .collect()
+    };
+    FixValues::Resources {
+        container: container.name.clone(),
+        requests: amounts([
+            ("cpu", or(set.requests.get("cpu"), starting::CPU)),
+            ("memory", or(set.requests.get("memory"), starting::MEMORY)),
+        ]),
+        limits: amounts([
+            ("cpu", set.limits.get("cpu").map(str::to_owned)),
+            (
+                "memory",
+                or(set.limits.get("memory"), starting::MEMORY_LIMIT),
+            ),
+        ]),
+    }
+}
+
+/// Seconds between the checks of a readiness probe Zeabur proposes.
+const READINESS_PERIOD_SECONDS: i32 = 10;
+
+/// A TCP readiness check on the first numeric port the service's Kubernetes Services send
+/// traffic to. It holds traffic back until the process listens, without guessing an HTTP path.
+/// `None` when no port is a number: a person must choose.
+fn tcp_readiness(project: &Project, service: &Service, container: &Container) -> Option<FixValues> {
+    let port = project
+        .endpoints_of(service)
+        .flat_map(|endpoint| &endpoint.ports)
+        .find_map(|port| {
+            port.target_port
+                .as_deref()
+                .map_or(Some(port.port), |target| target.parse().ok())
+        })?;
+    Some(FixValues::TcpReadiness {
+        container: container.name.clone(),
+        port,
+        period_seconds: READINESS_PERIOD_SECONDS,
+    })
 }
 
 /// Long-running workloads: what a Service routes traffic to and the kubelet keeps restarting.
@@ -138,9 +202,12 @@ impl Rule for ResourceLimits {
             for container in service.containers.iter().filter(|c| !c.init) {
                 let resources = container.resources.clone().unwrap_or_default();
                 let missing: Vec<&str> = [
-                    ("requests.cpu", resources.requests.cpu.is_none()),
-                    ("requests.memory", resources.requests.memory.is_none()),
-                    ("limits.memory", resources.limits.memory.is_none()),
+                    ("requests.cpu", resources.requests.get("cpu").is_none()),
+                    (
+                        "requests.memory",
+                        resources.requests.get("memory").is_none(),
+                    ),
+                    ("limits.memory", resources.limits.get("memory").is_none()),
                 ]
                 .into_iter()
                 .filter_map(|(field, absent)| absent.then_some(field))
@@ -165,9 +232,10 @@ impl Rule for ResourceLimits {
                     })
                     .with("container", &container.name)
                     .with("missing", missing.join(",")),
-                    fix: plan(
+                    fix: container_plan(
                         "compute.resources",
-                        &[("service", &service.id), ("container", &container.name)],
+                        service,
+                        Some(starting_resources(container)),
                     ),
                     citations: self.citations(),
                 });
@@ -232,9 +300,10 @@ impl Rule for HealthChecks {
                         "gap.healthChecks.none"
                     })
                     .with("container", &container.name),
-                    fix: plan(
+                    fix: container_plan(
                         "probes.readiness",
-                        &[("service", &service.id), ("container", &container.name)],
+                        service,
+                        tcp_readiness(input.project, service, container),
                     ),
                     citations: self.citations(),
                 });
@@ -299,7 +368,7 @@ impl Rule for IngressToHttpRoute {
                 gaps.push(Gap {
                     rule: self.id().to_owned(),
                     severity: Severity::Warning,
-                    subject: Origin::object("Ingress", &route.name),
+                    subject: ObjectReference::object("Ingress", &route.name),
                     service: None,
                     message: Message::new("gap.ingressToHttpRoute.retired")
                         .with("ingress", &route.name)
@@ -315,67 +384,36 @@ impl Rule for IngressToHttpRoute {
 
 // ── Routes that lead nowhere ────────────────────────────────────────────────────────────────────
 
-/// An Ingress or `HTTPRoute` whose traffic cannot arrive anywhere. A project-level finding: such
-/// a route reaches no workload, so it belongs to no service.
+/// An Ingress or `HTTPRoute` whose traffic cannot arrive anywhere. A project-level finding: such a
+/// route reaches no workload, so it belongs to no service.
 ///
 /// - **No Service.** An Ingress sends to the Services of its default backend and its rules' paths
 ///   [k8s-ingress]; an `HTTPRoute` to its `backendRefs`, of kind `Service` in the core group and
 ///   the route's namespace unless they say otherwise [gateway-backendref]. A backend no Service of
-///   the namespace has, a mistyped name most often, leads nowhere. A backend of weight 0 is left
-///   out: "no traffic should be forwarded for this entry" [gateway-httpbackendref], so a missing
-///   Service there loses no request. One finding per route names every such Service. A service page
-///   may say the same from the workload's side (`noService` when a workload has that name); the
-///   project's list says it from the route's, so it is reported either way. When the Services could
-///   not be listed ([`Input::services_readable`]), whether one exists is unknown and this case is
-///   not checked; the refused read is named in the answer's `unreadable` list.
+///   the namespace has is a finding, one per route naming every such Service. A backend of weight 0
+///   is left out: "no traffic should be forwarded for this entry" [gateway-httpbackendref]. Not
+///   checked when the Services could not be listed ([`Input::services_readable`]).
 /// - **No Gateway.** A `parentRef` names a Gateway (group `gateway.networking.k8s.io` and kind
 ///   `Gateway` when absent) in the route's namespace unless it names another
 ///   [gateway-parentreference]. One no namespace has is a finding, said only when the Gateways
 ///   could be listed ([`ClusterTraits::gateways`]); a parent of another kind, such as a mesh's
 ///   Service, is not checked.
 /// - **Not accepted.** A controller adds an entry to `status.parents` for each parent it manages,
-///   and an empty list means the route is attached to no Gateway; a parent that rejects the route
-///   sets `Accepted` to `False` [gateway-routeparentstatus]. With no entry, or every entry refused,
-///   nothing serves the route. A parent with no `Accepted` condition, or one that is `Unknown`, is
-///   not taken as a refusal. When a named Gateway is missing, that finding is the cause and this
-///   one is not added: a controller does not list a parent it cannot resolve. A route just created
-///   has no entry until its controller sees it, so it can show for a moment.
-///
-///   Only the route's Gateway parents are read. A parent may also be a Service, under the Mesh
-///   conformance profile: "There are two kinds of parent resources with 'Core' support: Gateway
-///   (Gateway conformance profile) Service (Mesh conformance profile, ClusterIP Services only)"
-///   [gateway-parentreference]. A mesh route carries no domain, and its parent's acceptance is
-///   the mesh's to report, so a route whose parents are all of another kind has no finding
-///   here, and a Service parent's entry neither raises nor silences one. A route with no
-///   `parentRefs` at all attaches to nothing and receives no traffic, a common omission: it is a
-///   finding of its own (`gap.danglingRoute.noParent`) about `spec.parentRefs`, unless it asks
-///   for default Gateways with `useDefaultGateways: All` (experimental): "if set, it will be
-///   attached to any default Gateway supporting the named scope" [gateway-commonroutespec].
-///   Such a route's Gateways are the ones that claimed it, so every Gateway entry of its
-///   `status.parents` is read: all of them refused is the not-accepted finding, and no entry is
-///   none, since whether a default Gateway exists at all is not known here. `None`, an unset
-///   field or an unknown value attaches to no default Gateway.
-///
-///   Only entries for a Gateway `spec.parentRefs` names now count
-///   ([`HttpRoute::gateway_parent_statuses`]): when a route moves to another Gateway, or from one
-///   listener (`sectionName`) to the whole Gateway, the old entry's `Accepted=True` can stay in
-///   the list until its controller cleans it up, and it says nothing about the new parent. Until
-///   the new parent's controller adds its entry, the route reads as not accepted, as a new route
-///   does.
-///
-///   A condition's `observedGeneration` older than the route's `metadata.generation` means "the
-///   condition is out of date with respect to the current state of the instance"
-///   [k8s-condition]. Such a condition is still read as it stands: it is the controller's last
-///   word about that parent, and a route that was accepted mostly stays accepted after an edit,
-///   so treating it as unknown would warn on every edit until the controller catches up. A stale
-///   refusal is read as a refusal for the same reason.
+///   and a parent that rejects the route sets `Accepted` to `False` [gateway-routeparentstatus].
+///   With no entry, or every entry refused, nothing serves the route; a missing or `Unknown`
+///   `Accepted` is not a refusal, and a missing Gateway is the cause that is reported instead. Only
+///   entries for a Gateway `spec.parentRefs` names now count
+///   ([`HttpRouteExt::gateway_parent_statuses`]). A condition whose `observedGeneration` is older
+///   than `metadata.generation` is "out of date with respect to the current state of the instance"
+///   [k8s-condition], and is read as it stands.
+/// - **No parent.** A route with no `parentRefs` attaches to nothing
+///   (`gap.danglingRoute.noParent`).
 ///
 /// [k8s-ingress]: https://kubernetes.io/docs/concepts/services-networking/ingress/
 /// [k8s-condition]: https://github.com/kubernetes/apimachinery/blob/v0.34.0/pkg/apis/meta/v1/types.go
 /// [gateway-backendref]: https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#backendref
 /// [gateway-httpbackendref]: https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#httpbackendref
 /// [gateway-parentreference]: https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#parentreference
-/// [gateway-commonroutespec]: https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#commonroutespec
 /// [gateway-routeparentstatus]: https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#routeparentstatus
 #[derive(Debug, Clone, Copy)]
 pub struct DanglingRoute;
@@ -413,16 +451,20 @@ impl Rule for DanglingRoute {
                 .collect()
         });
         let services = services.as_ref();
-        let mut gaps = Vec::new();
-        for ingress in &input.snapshot.ingresses {
-            let name = ingress.metadata.name.as_deref().unwrap_or_default();
-            let backends = ingress_backends(ingress)
-                .into_iter()
-                .map(|(service, path)| (path, service));
-            gaps.extend(self.no_service("Ingress", name, backends, services));
-        }
+        let mut gaps: Vec<Gap> = input
+            .snapshot
+            .ingresses
+            .iter()
+            .filter_map(|ingress| {
+                let name = ingress.metadata.name.as_deref().unwrap_or_default();
+                let backends = ingress_backends(ingress)
+                    .into_iter()
+                    .map(|(service, path)| (path, service));
+                self.no_service("Ingress", name, backends, services)
+            })
+            .collect();
         for route in input.http_routes {
-            let name = route.name();
+            let name = route.route_name();
             gaps.extend(self.no_service("HTTPRoute", name, route.local_service_refs(), services));
             let namespace = route
                 .metadata
@@ -439,7 +481,7 @@ impl Rule for DanglingRoute {
 }
 
 impl DanglingRoute {
-    fn gap(self, subject: Origin, message: Message, fix: Fix) -> Gap {
+    fn gap(self, subject: ObjectReference, message: Message, fix: Fix) -> Gap {
         Gap {
             rule: self.id().to_owned(),
             severity: Severity::Warning,
@@ -478,7 +520,7 @@ impl DanglingRoute {
         }
         Some(
             self.gap(
-                Origin::field(kind, name, path),
+                ObjectReference::field(kind, name, path),
                 Message::new("gap.danglingRoute.noService")
                     .with("kind", kind)
                     .with("route", name)
@@ -499,8 +541,8 @@ impl DanglingRoute {
         let gateways = gateways?;
         let mut first = None;
         let mut missing: Vec<String> = Vec::new();
-        for (index, parent) in route.spec.parent_refs.iter().enumerate() {
-            let Some((ns, name)) = parent.gateway(namespace) else {
+        for (index, parent) in route.spec.parent_refs.iter().flatten().enumerate() {
+            let Some((ns, name)) = ParentKey::from(parent).gateway(namespace) else {
                 continue;
             };
             if gateways.iter().any(|g| g.namespace == ns && g.name == name) {
@@ -520,15 +562,15 @@ impl DanglingRoute {
         let index = first?;
         Some(
             self.gap(
-                Origin::field(
+                ObjectReference::field(
                     "HTTPRoute",
-                    route.name(),
+                    route.route_name(),
                     format!("spec.parentRefs[{index}]"),
                 ),
                 Message::new("gap.danglingRoute.noGateway")
-                    .with("route", route.name())
+                    .with("route", route.route_name())
                     .with("gateways", missing.join(",")),
-                plan("domains.parent", &[("route", route.name())]),
+                plan("domains.parent", &[("route", route.route_name())]),
             ),
         )
     }
@@ -536,41 +578,80 @@ impl DanglingRoute {
     /// The finding when the route names no parent at all, or names a Gateway parent and none
     /// lists it, or every one that does refused it.
     fn not_accepted(self, route: &HttpRoute) -> Option<Gap> {
-        let parents: Vec<_> = if !route.spec.parent_refs.is_empty() {
+        let parents: Vec<_> = if route
+            .spec
+            .parent_refs
+            .as_ref()
+            .is_some_and(|p| !p.is_empty())
+        {
             route.gateway_parents().next()?;
             route.gateway_parent_statuses().collect()
-        } else if route.uses_default_gateways() {
-            // The default Gateways that claimed it; none may exist, so no entry is no finding.
-            let claimed: Vec<_> = route.default_gateway_statuses().collect();
-            if claimed.is_empty() {
-                return None;
-            }
-            claimed
         } else {
             return Some(self.gap(
-                Origin::field("HTTPRoute", route.name(), "spec.parentRefs".to_owned()),
-                Message::new("gap.danglingRoute.noParent").with("route", route.name()),
-                plan("domains.parent", &[("route", route.name())]),
+                ObjectReference::field(
+                    "HTTPRoute",
+                    route.route_name(),
+                    "spec.parentRefs".to_owned(),
+                ),
+                Message::new("gap.danglingRoute.noParent").with("route", route.route_name()),
+                plan("domains.parent", &[("route", route.route_name())]),
             ));
         };
         let refused: Vec<&str> = parents
             .iter()
-            .filter_map(|p| p.accepted().filter(|c| c.status == "False"))
-            .map(|c| c.reason.as_str())
+            .filter_map(|p| accepted(p).filter(|c| c.status == ConditionStatus::False))
+            .map(|c| c.reason.as_deref().unwrap_or_default())
             .collect();
         if !parents.is_empty() && refused.len() < parents.len() {
             return None;
         }
-        let mut message = Message::new("gap.danglingRoute.notAccepted").with("route", route.name());
+        let mut message =
+            Message::new("gap.danglingRoute.notAccepted").with("route", route.route_name());
         if let Some(reason) = refused.first().filter(|r| !r.is_empty()) {
             message = message.with("reason", *reason);
         }
         Some(self.gap(
-            Origin::field("HTTPRoute", route.name(), "status.parents".to_owned()),
+            ObjectReference::field("HTTPRoute", route.route_name(), "status.parents".to_owned()),
             message,
-            plan("domains.parent", &[("route", route.name())]),
+            plan("domains.parent", &[("route", route.route_name())]),
         ))
     }
+}
+
+// ── Pod Security warnings ───────────────────────────────────────────────────────────────────────
+
+/// The rule `pod-security-warn`: a project namespace without the Pod Security `warn` label.
+///
+/// With `warn: restricted`, kube-apiserver answers a write of a workload that breaks the
+/// `restricted` level with a warning that names the fields [k8s-psa-labels], and a plan's dry run
+/// shows it. A new project has the label; a namespace made before Zeabur wrote it, or adopted,
+/// may not. Any value means someone chose a level, so only a missing label is a finding. Its fix
+/// plans the label.
+///
+/// [k8s-psa-labels]: https://kubernetes.io/docs/concepts/security/pod-security-admission/#pod-security-admission-labels-for-namespaces
+#[must_use]
+pub fn pod_security_warn(namespace: &str, labels: &BTreeMap<String, String>) -> Option<Gap> {
+    if labels.contains_key(PodSecurityLevel::WARN) {
+        return None;
+    }
+    Some(Gap {
+        rule: "pod-security-warn".to_owned(),
+        severity: Severity::Advice,
+        subject: ObjectReference::object("Namespace", namespace),
+        service: None,
+        message: Message::new("gap.podSecurityWarn").with("namespace", namespace),
+        fix: Fix::new(FixKind::Plan, "podSecurity.warnRestricted"),
+        citations: vec![
+            cite(
+                "Pod Security Admission: labels for namespaces",
+                "https://kubernetes.io/docs/concepts/security/pod-security-admission/#pod-security-admission-labels-for-namespaces",
+            ),
+            cite(
+                "Pod Security Standards",
+                "https://kubernetes.io/docs/concepts/security/pod-security-standards/",
+            ),
+        ],
+    })
 }
 
 // ── Cluster ─────────────────────────────────────────────────────────────────────────────────────
@@ -630,6 +711,22 @@ fn project_policy_citations() -> Vec<Citation> {
     ]
 }
 
+/// A store from Zeabur Catalog that is installed and whose policy is not, so every pod can
+/// query it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenStore {
+    /// The store and the policy that would fence it.
+    pub fence: StoreFence,
+}
+
+/// The guidance behind the rule `store-open`.
+fn store_citations() -> Vec<Citation> {
+    vec![Citation {
+        title: "Kubernetes: Network Policies".to_owned(),
+        url: "https://kubernetes.io/docs/concepts/services-networking/network-policies/".to_owned(),
+    }]
+}
+
 /// What the cluster itself is missing, apart from any project:
 ///
 /// - An IngressClass served by a retired controller. Its fix is to install a maintained controller
@@ -638,8 +735,14 @@ fn project_policy_citations() -> Vec<Citation> {
 ///   [`PLATFORM_LABEL`](zeabur_model::kernel::isolation::PLATFORM_LABEL). Without that label
 ///   nothing tells which namespaces the platform runs in, and the policy would lock them out, so no
 ///   gap is reported. Its fix plans the policy.
+/// - An [`OpenStore`]. Its fix plans the store's policy (`networkPolicy.fenceStore`, the parameter
+///   `fence` names it).
 #[must_use]
-pub fn cluster_gaps(classes: &[IngressClassFact], namespaces: &[NamespaceFact]) -> Vec<Gap> {
+pub fn cluster_gaps(
+    classes: &[IngressClassFact],
+    namespaces: &[NamespaceFact],
+    open_stores: &[OpenStore],
+) -> Vec<Gap> {
     let rule = IngressToHttpRoute;
     let mut gaps: Vec<Gap> = classes
         .iter()
@@ -647,16 +750,12 @@ pub fn cluster_gaps(classes: &[IngressClassFact], namespaces: &[NamespaceFact]) 
         .map(|class| Gap {
             rule: "retired-ingress-controller".to_owned(),
             severity: Severity::Warning,
-            subject: Origin::object("IngressClass", &class.name),
+            subject: ObjectReference::object("IngressClass", &class.name),
             service: None,
             message: Message::new("gap.retiredIngressController")
                 .with("class", &class.name)
                 .with("controller", &class.controller),
-            fix: Fix {
-                kind: FixKind::Install,
-                id: "ingress/traefik".to_owned(),
-                params: std::collections::BTreeMap::new(),
-            },
+            fix: Fix::new(FixKind::Install, "traefik"),
             citations: rule.citations(),
         })
         .collect();
@@ -668,30 +767,47 @@ pub fn cluster_gaps(classes: &[IngressClassFact], namespaces: &[NamespaceFact]) 
                 .map(|namespace| Gap {
                     rule: "project-without-network-policy".to_owned(),
                     severity: Severity::Warning,
-                    subject: Origin::object("Namespace", &namespace.name),
+                    subject: ObjectReference::object("Namespace", &namespace.name),
                     service: None,
                     message: Message::new("gap.projectWithoutNetworkPolicy")
                         .with("namespace", &namespace.name)
                         .with("policy", PROJECT_POLICY),
-                    fix: Fix {
-                        kind: FixKind::Plan,
-                        id: "networkPolicy.isolateProject".to_owned(),
-                        params: std::collections::BTreeMap::from([(
-                            "objects".to_owned(),
-                            Value::Array(vec![project_policy(&namespace.name)]).to_string(),
-                        )]),
-                    },
+                    // The fix param `objects` is a JSON array of the objects to create.
+                    fix: Fix::new(FixKind::Plan, "networkPolicy.isolateProject").with(
+                        "objects",
+                        serde_json::to_string(&[project_policy(&namespace.name)])
+                            .unwrap_or_default(),
+                    ),
                     citations: project_policy_citations(),
                 }),
         );
     }
+    gaps.extend(open_stores.iter().map(|OpenStore { fence }| {
+        Gap {
+            rule: "store-open".to_owned(),
+            severity: Severity::Warning,
+            subject: ObjectReference::complete(
+                "v1",
+                "Service",
+                Some(fence.namespace),
+                fence.service,
+            ),
+            service: None,
+            message: Message::new("gap.storeOpen")
+                .with("namespace", fence.namespace)
+                .with("service", fence.service),
+            fix: Fix::new(FixKind::Plan, "networkPolicy.fenceStore").with("fence", fence.policy),
+            citations: store_citations(),
+        }
+    }));
     gaps.sort_by(|a, b| a.subject.cmp(&b.subject));
     gaps
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use k8s_openapi::api::networking::v1::NetworkPolicy;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -707,11 +823,14 @@ mod tests {
                 controller: "traefik.io/ingress-controller".to_owned(),
             },
         ];
-        let gaps = cluster_gaps(&classes, &[]);
+        let gaps = cluster_gaps(&classes, &[], &[]);
         assert_eq!(gaps.len(), 1);
-        assert_eq!(gaps[0].subject, Origin::object("IngressClass", "nginx"));
+        assert_eq!(
+            gaps[0].subject,
+            ObjectReference::object("IngressClass", "nginx")
+        );
         assert_eq!(gaps[0].fix.kind, FixKind::Install);
-        assert_eq!(gaps[0].fix.id, "ingress/traefik");
+        assert_eq!(gaps[0].fix.id, "traefik");
         assert_eq!(
             retired_classes(&classes).into_iter().collect::<Vec<_>>(),
             ["nginx"]
@@ -735,14 +854,38 @@ mod tests {
             namespace("scratch", false, false, false),
         ];
         // No namespace names the platform: nothing to let in, so no gap.
-        assert_eq!(cluster_gaps(&[], &namespaces), Vec::<Gap>::new());
+        assert_eq!(cluster_gaps(&[], &namespaces, &[]), Vec::<Gap>::new());
         let mut labelled = namespaces.to_vec();
         labelled.push(namespace("traefik", false, true, false));
-        let gaps = cluster_gaps(&[], &labelled);
-        let subjects: Vec<&Origin> = gaps.iter().map(|g| &g.subject).collect();
-        assert_eq!(subjects, [&Origin::object("Namespace", "shop")]);
-        let objects: Value = serde_json::from_str(&gaps[0].fix.params["objects"]).unwrap();
-        assert_eq!(objects, json!([project_policy("shop")]));
+        let gaps = cluster_gaps(&[], &labelled, &[]);
+        let subjects: Vec<&ObjectReference> = gaps.iter().map(|g| &g.subject).collect();
+        assert_eq!(subjects, [&ObjectReference::object("Namespace", "shop")]);
+        let objects: Vec<NetworkPolicy> =
+            serde_json::from_str(&gaps[0].fix.params["objects"]).unwrap();
+        assert_eq!(objects, [project_policy("shop")]);
+    }
+
+    #[test]
+    fn only_a_project_without_a_warn_label_is_advised_to_add_one() {
+        let labels = |warn: Option<&str>| {
+            warn.map(|level| {
+                (
+                    "pod-security.kubernetes.io/warn".to_owned(),
+                    level.to_owned(),
+                )
+            })
+            .into_iter()
+            .collect::<BTreeMap<_, _>>()
+        };
+        let gap = pod_security_warn("shop", &labels(None)).unwrap();
+        assert_eq!(gap.subject, ObjectReference::object("Namespace", "shop"));
+        assert_eq!(gap.severity, Severity::Advice);
+        assert_eq!(
+            (gap.fix.kind, gap.fix.id.as_str()),
+            (FixKind::Plan, "podSecurity.warnRestricted")
+        );
+        assert_eq!(pod_security_warn("shop", &labels(Some("baseline"))), None);
+        assert_eq!(pod_security_warn("shop", &labels(Some("restricted"))), None);
     }
 
     #[test]
@@ -759,33 +902,18 @@ mod tests {
         }
     }
 
-    /// A module's rule joins the built-in ones through `evaluate`, carrying its own facts.
+    /// A module's gaps reach the list as they are, whatever their rule id.
     #[test]
-    fn a_module_rule_runs_beside_the_builtin_ones() {
-        struct Always(&'static str);
-        impl Rule for Always {
-            fn id(&self) -> &'static str {
-                "module-rule"
-            }
-            fn citations(&self) -> Vec<Citation> {
-                vec![cite("x", "https://example.test")]
-            }
-            fn check(&self, _: &Input<'_>) -> Vec<Gap> {
-                vec![Gap {
-                    rule: self.id().to_owned(),
-                    severity: Severity::Advice,
-                    subject: Origin::object("PersistentVolumeClaim", self.0),
-                    service: None,
-                    message: Message::new("gap.module"),
-                    fix: Fix {
-                        kind: FixKind::Install,
-                        id: "k8up".to_owned(),
-                        params: std::collections::BTreeMap::new(),
-                    },
-                    citations: self.citations(),
-                }]
-            }
-        }
+    fn a_module_gap_is_listed_beside_the_builtin_ones() {
+        let found = Gap {
+            rule: "rule-no-list-names".to_owned(),
+            severity: Severity::Advice,
+            subject: ObjectReference::object("PersistentVolumeClaim", "data"),
+            service: None,
+            message: Message::new("gap.module"),
+            fix: Fix::new(FixKind::Install, "k8up"),
+            citations: vec![cite("x", "https://example.test")],
+        };
         let project = Project {
             namespace: "demo".to_owned(),
             services: Vec::new(),
@@ -794,13 +922,11 @@ mod tests {
             resources: Vec::new(),
             connections: Vec::new(),
             page_server: None,
+            owners: Vec::new(),
         };
         let cluster = ClusterTraits::default();
-        let module = Always("data");
-        let mut rules: Vec<&dyn Rule> = BUILTIN.to_vec();
-        rules.push(&module);
         let gaps = evaluate(
-            &rules,
+            &BUILTIN,
             &Input {
                 project: &project,
                 snapshot: &Snapshot::default(),
@@ -808,8 +934,113 @@ mod tests {
                 services_readable: true,
                 cluster: &cluster,
             },
+            vec![found.clone()],
         );
-        assert_eq!(gaps.len(), 1);
-        assert_eq!(gaps[0].rule, "module-rule");
+        assert_eq!(gaps, [found]);
+    }
+
+    /// The gaps `rule` finds in a Deployment `api` with one container `app` set as `container`,
+    /// behind a Service with `ports`.
+    fn found(rule: &dyn Rule, container: &Value, ports: &Value) -> Vec<Gap> {
+        let mut app = json!({"name": "app", "image": "api:1"});
+        if let (Some(app), Some(set)) = (app.as_object_mut(), container.as_object()) {
+            app.extend(set.clone());
+        }
+        let mut snapshot = Snapshot {
+            namespace: "shop".to_owned(),
+            ..Snapshot::default()
+        };
+        snapshot
+            .insert(json!({"apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": "api"},
+                "spec": {"selector": {"matchLabels": {"app": "api"}},
+                    "template": {"metadata": {"labels": {"app": "api"}},
+                        "spec": {"containers": [app]}}}}))
+            .unwrap();
+        snapshot
+            .insert(
+                json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "api"},
+                "spec": {"selector": {"app": "api"}, "ports": ports}}),
+            )
+            .unwrap();
+        let project = zeabur_graph::project(&snapshot);
+        rule.check(&Input {
+            project: &project,
+            snapshot: &snapshot,
+            http_routes: &[],
+            services_readable: true,
+            cluster: &ClusterTraits::default(),
+        })
+    }
+
+    fn values(gaps: &[Gap]) -> Option<&FixValues> {
+        gaps.first().and_then(|gap| gap.fix.values.as_ref())
+    }
+
+    #[test]
+    fn a_resources_fix_keeps_what_the_container_sets_and_starts_the_rest() {
+        let none = found(&ResourceLimits, &json!({}), &json!([{"port": 80}]));
+        assert_eq!(
+            none[0].fix.workload,
+            Some(WorkloadRef {
+                kind: WorkloadKind::Deployment,
+                name: "api".to_owned(),
+            })
+        );
+        let amounts = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            values(&none),
+            Some(&FixValues::Resources {
+                container: "app".to_owned(),
+                requests: amounts(&[("cpu", "20m"), ("memory", "128Mi")]),
+                limits: amounts(&[("memory", "256Mi")]),
+            })
+        );
+        let own = found(
+            &ResourceLimits,
+            &json!({"resources": {"requests": {"memory": "1Gi"}, "limits": {"cpu": "2"}}}),
+            &json!([{"port": 80}]),
+        );
+        assert_eq!(
+            values(&own),
+            Some(&FixValues::Resources {
+                container: "app".to_owned(),
+                requests: amounts(&[("cpu", "20m"), ("memory", "1Gi")]),
+                limits: amounts(&[("cpu", "2"), ("memory", "256Mi")]),
+            })
+        );
+    }
+
+    #[test]
+    fn a_readiness_fix_checks_the_first_numeric_port_and_sets_nothing_without_one() {
+        let readiness = |port: i32| {
+            Some(FixValues::TcpReadiness {
+                container: "app".to_owned(),
+                port,
+                period_seconds: 10,
+            })
+        };
+        let named = found(
+            &HealthChecks,
+            &json!({}),
+            &json!([{"port": 80, "targetPort": "http"}]),
+        );
+        assert_eq!(named[0].fix.id, "probes.readiness");
+        assert_eq!(values(&named), None);
+        let numeric = found(
+            &HealthChecks,
+            &json!({}),
+            &json!([{"name": "a", "port": 80, "targetPort": "http"},
+                {"name": "b", "port": 443, "targetPort": 8443}]),
+        );
+        assert_eq!(values(&numeric), readiness(8443).as_ref());
+        // Without a targetPort, the Service sends to its own port.
+        let same = found(&HealthChecks, &json!({}), &json!([{"port": 8080}]));
+        assert_eq!(values(&same), readiness(8080).as_ref());
     }
 }

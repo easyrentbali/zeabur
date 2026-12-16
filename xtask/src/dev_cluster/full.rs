@@ -1,19 +1,65 @@
 //! The full profile: the components Zeabur works with, and Zeabur Builder from source.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::json;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use serde::Serialize;
 
+use super::cluster::REGISTRY_HOST;
 use super::{DevCluster, ZOT_CA, ZOT_HOST, ZOT_IP, catalog, cluster, images};
 use crate::process::wait_for;
 
 const BUILDER_IMAGES: [&str; 3] = ["builder", "builder-job", "builder-railpack"];
 
-/// Installs the full profile's components; `builder_src` is a working tree of Zeabur Builder,
-/// or `None` for the pinned commit.
-pub(crate) fn install(dev: &DevCluster, builder_src: Option<&Path>) -> Result<(), String> {
+/// The full profile's components, downloaded and built.
+#[derive(Debug)]
+pub(crate) struct Prepared {
+    operators: Vec<catalog::Script>,
+    zot: catalog::Script,
+    builder: Builder,
+}
+
+/// Zeabur Builder's images, tagged for the cluster's registry, and its chart.
+#[derive(Debug)]
+struct Builder {
+    images: Vec<String>,
+    tag: String,
+    chart: PathBuf,
+}
+
+/// Downloads the full profile's charts and builds Zeabur Builder; `builder_src` is a working tree
+/// of Zeabur Builder, or `None` for the pinned commit.
+pub(crate) fn prepare(dev: &DevCluster, builder_src: Option<&Path>) -> Result<Prepared, String> {
+    let stop_at = catalog::stop_at_from_env();
+    let operators = [
+        ("cloudnative-pg", "cnpg-system"),
+        ("percona-mongodb", "psmdb-operator"),
+        ("keel", "keel"),
+    ]
+    .into_iter()
+    .map(|(component, namespace)| {
+        catalog::prepare(dev, component, namespace, &[], stop_at.as_deref())
+    })
+    .collect::<Result<_, _>>()?;
+    // zot from Zeabur Builder's component, with the fixed ClusterIP the node's mirror points at.
+    let zot = catalog::prepare(
+        dev,
+        "zeabur-builder",
+        "zot",
+        &[&format!("zot:service.clusterIP={ZOT_IP}")],
+        Some("builder"),
+    )?;
+    Ok(Prepared {
+        operators,
+        zot,
+        builder: build_builder(dev, builder_src)?,
+    })
+}
+
+/// Installs the full profile's components.
+pub(crate) fn install(dev: &DevCluster, prepared: &Prepared) -> Result<(), String> {
     // The ClusterIssuer local access names, signing with this cluster's CA.
     let tls = dev.tls();
     dev.apply_created(
@@ -26,24 +72,25 @@ pub(crate) fn install(dev: &DevCluster, builder_src: Option<&Path>) -> Result<()
             &format!("--key={}", tls.join("ca.key").display()),
         ],
     )?;
-    let issuer = json!({
-        "apiVersion": "cert-manager.io/v1",
-        "kind": "ClusterIssuer",
-        "metadata": {"name": "zeabur-local-ca"},
-        "spec": {"ca": {"secretName": "zeabur-local-ca"}},
-    });
-    dev.apply(issuer.to_string())?;
-    let stop_at = catalog::stop_at_from_env();
-    for (component, namespace) in [
-        ("databases/cloudnative-pg", "cnpg-system"),
-        ("databases/percona-mongodb", "psmdb-operator"),
-        ("image-updates/keel", "keel"),
-    ] {
-        catalog::install(dev, component, namespace, &[], stop_at.as_deref())?;
+    dev.apply_object(&ClusterIssuer {
+        api_version: "cert-manager.io/v1",
+        kind: "ClusterIssuer",
+        metadata: ObjectMeta {
+            name: Some("zeabur-local-ca".to_owned()),
+            ..ObjectMeta::default()
+        },
+        spec: IssuerSpec {
+            ca: CaIssuer {
+                secret_name: "zeabur-local-ca",
+            },
+        },
+    })?;
+    for operator in &prepared.operators {
+        catalog::install(dev, operator)?;
     }
     test_s3(dev)?;
-    zot(dev)?;
-    builder(dev, builder_src)
+    zot(dev, &prepared.zot)?;
+    builder(dev, &prepared.builder)
 }
 
 /// The test S3 the database backup test writes to, with its bucket.
@@ -55,11 +102,12 @@ fn test_s3(dev: &DevCluster) -> Result<(), String> {
         .quiet()?;
     dev.rollout("s3-test", "deployment/seaweedfs", Duration::from_secs(180))?;
     wait_for("the test S3's bucket", Duration::from_secs(120), || {
-        // weed shell answers on stderr.
+        // weed shell answers on stderr, and can wait for the master for ever; `timeout` makes
+        // that one failed try.
         let output = dev
             .kubectl()
             .args(["-n", "s3-test", "exec", "deploy/seaweedfs", "--", "sh", "-c"])
-            .arg("echo s3.bucket.create -name backups | weed shell -master=localhost:9333 -filer=localhost:8888")
+            .arg("echo s3.bucket.create -name backups | timeout 20 weed shell -master=localhost:9333 -filer=localhost:8888")
             .output()?;
         let said =
             String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
@@ -72,17 +120,9 @@ fn test_s3(dev: &DevCluster) -> Result<(), String> {
     .inspect_err(|_| dev.diagnose("s3-test"))
 }
 
-/// zot from Zeabur Builder's component, with the fixed ClusterIP the node's mirror points at.
-/// zot's CA goes where the mirror reads it, as zeabur-installer copies it; containerd reads it on
-/// each pull.
-fn zot(dev: &DevCluster) -> Result<(), String> {
-    catalog::install(
-        dev,
-        "builds/zeabur-builder",
-        "zot",
-        &[&format!("clusterIp={ZOT_IP}")],
-        Some("builder"),
-    )?;
+/// zot, whose CA goes where the node's mirror reads it; containerd reads it on each pull.
+fn zot(dev: &DevCluster, script: &catalog::Script) -> Result<(), String> {
+    catalog::install(dev, script)?;
     dev.kubectl()
         .args([
             "-n",
@@ -111,8 +151,8 @@ fn zot(dev: &DevCluster) -> Result<(), String> {
         .quiet()
 }
 
-/// Zeabur Builder, built from source and installed from its chart.
-fn builder(dev: &DevCluster, builder_src: Option<&Path>) -> Result<(), String> {
+/// Zeabur Builder's images, built from source.
+fn build_builder(dev: &DevCluster, builder_src: Option<&Path>) -> Result<Builder, String> {
     let src = if let Some(src) = builder_src {
         src.to_path_buf()
     } else {
@@ -120,7 +160,7 @@ fn builder(dev: &DevCluster, builder_src: Option<&Path>) -> Result<(), String> {
         images::pinned_checkout(
             dev,
             &dir,
-            "ZEABUR_BUILDER_PINNED",
+            "xtask/pins/zeabur-builder",
             "ZEABUR_BUILDER_GIT",
             "https://github.com/zeabur-oss/builder.git",
         )?;
@@ -151,13 +191,25 @@ fn builder(dev: &DevCluster, builder_src: Option<&Path>) -> Result<(), String> {
     let tag = images::joint_tag(&ids);
     let mut tagged = Vec::new();
     for (image, name) in built.iter().zip(BUILDER_IMAGES) {
-        let image_tag = format!("zeabur-builder/{name}:{tag}");
+        let image_tag = format!("{REGISTRY_HOST}/zeabur-builder/{name}:{tag}");
         images::tag(dev, image, &image_tag)?;
         tagged.push(image_tag);
     }
-    images::import(dev, &tagged)?;
+    Ok(Builder {
+        images: tagged,
+        tag,
+        chart: src.join("deploy/chart"),
+    })
+}
 
-    let chart = src.join("deploy/chart");
+/// Zeabur Builder, installed from its chart.
+fn builder(dev: &DevCluster, builder: &Builder) -> Result<(), String> {
+    let Builder {
+        images: built,
+        tag,
+        chart,
+    } = builder;
+    images::push(dev, built)?;
     // Helm installs the CRDs only on the first install.
     if dev
         .cmd("helm")
@@ -170,11 +222,11 @@ fn builder(dev: &DevCluster, builder_src: Option<&Path>) -> Result<(), String> {
             .quiet()?;
     }
     // zot takes pushes only with a token that Builder signs with the key of zot-token-signer.
-    // buildkitd trusts zot's CA, copied from zot-tls at install time.
+    // Builder follows zot-tls and gives its CA to buildkitd.
     let mut helm = dev
         .cmd("helm")
         .args(["upgrade", "--install", "builder"])
-        .arg(&chart)
+        .arg(chart)
         .args(["-n", "builder-system", "--create-namespace"]);
     for (value, image) in [
         ("image", "builder"),
@@ -183,16 +235,18 @@ fn builder(dev: &DevCluster, builder_src: Option<&Path>) -> Result<(), String> {
     ] {
         helm = helm
             .arg("--set")
-            .arg(format!("{value}.repository=zeabur-builder/{image}"))
+            .arg(format!(
+                "{value}.repository={REGISTRY_HOST}/zeabur-builder/{image}"
+            ))
             .arg("--set")
             .arg(format!("{value}.tag={tag}"));
     }
     for value in [
         format!("registry.host={ZOT_HOST}"),
-        "registry.tokenKey.namespace=zot".to_owned(),
-        "registry.tokenKey.secret=zot-token-signer".to_owned(),
-        "registry.caFrom.namespace=zot".to_owned(),
-        "registry.caFrom.secret=zot-tls".to_owned(),
+        "registry.tokenSecretRef.namespace=zot".to_owned(),
+        "registry.tokenSecretRef.name=zot-token-signer".to_owned(),
+        "registry.caSecretRef.namespace=zot".to_owned(),
+        "registry.caSecretRef.name=zot-tls".to_owned(),
         "registry.inCluster.namespace=zot".to_owned(),
         r"registry.inCluster.podLabels.app\.kubernetes\.io/name=zot".to_owned(),
     ] {
@@ -206,4 +260,25 @@ fn builder(dev: &DevCluster, builder_src: Option<&Path>) -> Result<(), String> {
         Duration::from_secs(180),
     )?;
     dev.platform("builder-system")
+}
+
+/// A cert-manager `ClusterIssuer` that signs with a CA.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClusterIssuer {
+    api_version: &'static str,
+    kind: &'static str,
+    metadata: ObjectMeta,
+    spec: IssuerSpec,
+}
+
+#[derive(Serialize)]
+struct IssuerSpec {
+    ca: CaIssuer,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaIssuer {
+    secret_name: &'static str,
 }

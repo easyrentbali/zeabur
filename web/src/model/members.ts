@@ -1,5 +1,7 @@
 import type { Problem, Schemas } from "@/api/client"
+import { rules } from "@/api/rules"
 import { isRefusal } from "@/model/problem"
+import { fits } from "@/model/rules"
 
 export type Member = Schemas.MemberView
 export type Passkey = Schemas.PasskeyView
@@ -45,6 +47,20 @@ export function filterMembers(members: readonly Member[], query: string): Member
   })
 }
 
+/** How many ways a member can sign in: each passkey, each linked account and a password. */
+export function signInMethods(member: Pick<Member, "passkeys" | "linked" | "password">): number {
+  return member.passkeys.length + member.linked.length + (member.password ? 1 : 0)
+}
+
+/** Whether a member cannot sign in yet, or is one lost sign-in method away from that. */
+export function signInWarning(
+  member: Pick<Member, "passkeys" | "linked" | "password">,
+): "cannot" | "single" | undefined {
+  const count = signInMethods(member)
+  if (count === 0) return "cannot"
+  return count === 1 ? "single" : undefined
+}
+
 /** One passkey is one lost device away from being locked out. */
 export function needsBackup(member: Pick<Member, "passkeys">): boolean {
   return member.passkeys.length === 1
@@ -56,11 +72,6 @@ export function passkeyKept(member: Pick<Member, "you" | "passkeys">): "last" | 
   return member.you && member.passkeys.length <= 1 ? "last" : undefined
 }
 
-/** Whether a member can be removed by the person asking: never yourself. */
-export function canRemoveMember(member: Pick<Member, "you">): boolean {
-  return !member.you
-}
-
 /** Whether setup links can be made, and whether they work once made. */
 export function linkState(links: SetupLinks): "ready" | "no-issuer" | "not-redeemed" {
   if (!links.issuer) return "no-issuer"
@@ -68,13 +79,8 @@ export function linkState(links: SetupLinks): "ready" | "no-issuer" | "not-redee
 }
 
 /** A Zeabur Identity user name, as its `User` schema takes it. */
-export function isUsername(name: string): boolean {
-  return (
-    name.length > 0 &&
-    name.length <= 63 &&
-    name.split(".").every((label) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(label))
-  )
-}
+export const isUsername = (name: string): boolean =>
+  fits(name, rules["MemberChange.invite.username"])
 
 /** What typing a user name into the invitation leads to. */
 export function inviteTarget(
@@ -222,40 +228,25 @@ export function accessGains(
   }
 }
 
-export type MemberWrite = Schemas.MemberWrite
-
-/** A planned write's object as the plan names it: the invitation's random name is made at apply. */
-export function writtenName(write: Pick<MemberWrite, "kind" | "name">): string {
-  return write.kind === "Invitation" && write.name.endsWith("-") ? `${write.name}…` : write.name
-}
-
 /** How many writes of each action a plan has. */
-export function writeCounts(writes: readonly Pick<MemberWrite, "action">[]): {
+export function writeCounts(actions: readonly ("create" | "patch" | "delete")[]): {
   create: number
   patch: number
   delete: number
 } {
   const counts = { create: 0, patch: 0, delete: 0 }
-  for (const w of writes) counts[w.action] += 1
+  for (const action of actions) counts[action] += 1
   return counts
-}
-
-/** Whether a member's access can be changed from what is known: not when their roles could not be
- * read, since saving would replace roles nobody saw. */
-export function canChangeAccess(
-  member: Pick<Member, "you" | "role" | "projects">,
-  projectRoles: boolean,
-): boolean {
-  if (member.you) return false
-  return !projectRoles || member.role === "admin" || member.projects != null
 }
 
 /** Whether a refused project is one a Zeabur Identity member has no role in: they are told an
  * admin can give them one. An admin, or someone signed in with a kubeconfig, sees the refusal
  * and its rule instead. */
-export function lacksProjectRole(problem: Problem, whoami: Schemas.WhoAmI | undefined): boolean {
-  if (!whoami?.username.startsWith("zeabur:")) return false
-  if (whoami.groups.includes("zeabur:admins")) return false
+export function lacksProjectRole(
+  problem: Problem,
+  whoami: Pick<Schemas.WhoAmI, "member" | "admin"> | undefined,
+): boolean {
+  if (!whoami?.member || whoami.admin) return false
   return isRefusal(problem)
 }
 

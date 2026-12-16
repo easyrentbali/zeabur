@@ -3,6 +3,7 @@ kind: Node
 metadata:
   creationTimestamp: now-210d
   labels:
+    kubernetes.io/arch: arm64
     kubernetes.io/hostname: vps-1
     node-role.kubernetes.io/control-plane: "true"
     node-role.kubernetes.io/etcd: "true"
@@ -11,6 +12,13 @@ spec:
   taints: []
   unschedulable: false
 status:
+  addresses:
+    - type: InternalIP
+      address: 10.0.0.5
+    - type: ExternalIP
+      address: 198.51.100.5
+    - type: Hostname
+      address: vps-1
   allocatable:
     cpu: "2"
     memory: 1900Mi
@@ -46,6 +54,7 @@ kind: Node
 metadata:
   creationTimestamp: now-96d
   labels:
+    kubernetes.io/arch: arm64
     kubernetes.io/hostname: vps-2
   name: vps-2
 spec:
@@ -54,6 +63,13 @@ spec:
       key: node.kubernetes.io/unschedulable
   unschedulable: true
 status:
+  addresses:
+    - type: InternalIP
+      address: 10.0.0.6
+    - type: ExternalIP
+      address: 198.51.100.6
+    - type: Hostname
+      address: vps-2
   allocatable:
     cpu: "4"
     memory: 7800Mi
@@ -89,12 +105,20 @@ kind: Node
 metadata:
   creationTimestamp: now-31d
   labels:
+    kubernetes.io/arch: amd64
     kubernetes.io/hostname: vps-3
   name: vps-3
 spec:
   taints: []
   unschedulable: false
 status:
+  addresses:
+    - type: InternalIP
+      address: 10.0.0.7
+    - type: ExternalIP
+      address: 198.51.100.7
+    - type: Hostname
+      address: vps-3
   allocatable:
     cpu: "4"
     memory: 7800Mi
@@ -114,7 +138,7 @@ status:
     - status: "False"
       type: PIDPressure
   nodeInfo:
-    architecture: arm64
+    architecture: amd64
     bootID: ""
     containerRuntimeVersion: containerd://2.1.4-k3s1
     kernelVersion: 6.12.48+deb13-arm64

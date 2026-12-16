@@ -8,9 +8,8 @@
 //! # Listing: kinds first
 //!
 //! `GET /projects/{p}/objects` asks discovery which namespaced resources the cluster serves and
-//! answers every listable kind, each with an `access` hint from one `SelfSubjectRulesReview`
-//! (see `zeabur_kube::objects`). Only some kinds are read, metadata only (the form `kubectl get`
-//! uses for a table), a few at a time:
+//! answers every listable kind, with `access` as its list answered. Only some kinds are read,
+//! metadata only (the form `kubectl get` uses for a table), a few at a time:
 //!
 //! - without parameters, the kinds a project usually holds (`CURATED`: workloads, Services,
 //!   Ingresses and HTTPRoutes, ConfigMaps, Secrets, claims, network policies, service accounts,
@@ -22,35 +21,46 @@
 //! `?label=<key>=<value>` keeps only the objects with that label, as `kubectl get -l` does: the
 //! objects a database made carry `zeabur.com/database: <name>`, so deleting it can find them.
 //!
-//! Other kinds come back with `listed: false` and no items, for a client to read on demand. A
-//! kind the hint says the person may not list is not read; one refused when read is named in
-//! `unreadable`. Resources that are not objects a person keeps (`metrics.k8s.io`'s measurements)
-//! and the core group's `events` (the same events as `events.k8s.io`) are left out. Kinds that
-//! controllers create on their own (replica sets, endpoint slices, controller revisions, leases,
-//! events, endpoints) are marked `generated` and read only when named.
+//! Other kinds come back with `listed: false`, `access: unknown` and no items, for a client to
+//! read on demand. A kind refused when read is named in `unreadable`. Resources that are not
+//! objects a person keeps (`metrics.k8s.io`'s measurements) and the core group's `events` (the same
+//! events as `events.k8s.io`) are left out. Kinds that controllers create on their own (replica
+//! sets, endpoint slices, controller revisions, leases, events, endpoints) are marked `generated`
+//! and read only when named.
 //!
 //! # One object
 //!
-//! `GET /projects/{p}/objects/{group}/{version}/{resource}/{name}` (`core` for the empty group)
-//! returns the object as YAML without the server's bookkeeping, a Secret's values hidden (see
+//! `GET /projects/{p}/objects/{group}/{version}/{resource}/{name}` (`core` for the empty group;
+//! `{resource}` is the plural or the kind, so an `ObjectReference` opens without discovery) returns
+//! the object as YAML without the server's bookkeeping, a Secret's values hidden (see
 //! `zeabur_graph::manifest`), with the object's origin and the tool that manages it. The YAML
 //! leaves out `status`, which is not something a person writes; it comes beside it as JSON.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use axum::Json;
-use axum::extract::{Path, RawQuery};
+use axum::extract::RawQuery;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use utoipa::ToSchema;
-use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::{Denied, Kind, Problem, Status};
 use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use zeabur_kube::{Access, AccessRules, ClusterError, ResourceRef, ServedResource};
-use zeabur_model::{Origin, Provenance};
+use zeabur_kube::k8s_openapi::jiff::Timestamp;
+use zeabur_kube::{Cluster, ClusterError, ResourceRef, ServedResource};
+use zeabur_model::readiness::{self, GenericStatus, Readiness};
+use zeabur_model::{AccessReview, ObjectReference, Provenance};
 
-use crate::error::{ApiError, get_read, read_problem};
+use crate::error::{ApiError, Problems, get_read, read_problem};
+use crate::extract::{Json, Path};
 use crate::handlers::Person;
-use crate::views::UnreadableView;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the `status` of an object of any kind"
+)]
+type RawStatus = serde_json::Value;
 
 /// How many kinds are listed at the same time.
 const CONCURRENCY: usize = 8;
@@ -85,29 +95,6 @@ pub(crate) const CURATED: [(&str, &str); 15] = [
     ("autoscaling", "horizontalpodautoscalers"),
     ("policy", "poddisruptionbudgets"),
 ];
-
-/// Whether the person may list a kind, as one `SelfSubjectRulesReview` hints, or as a list
-/// answered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum ObjectAccess {
-    /// A rule allows it.
-    Allowed,
-    /// No rule allows it, or a list was refused.
-    Denied,
-    /// The review cannot tell (another authorizer decides too); reading it tells.
-    Unknown,
-}
-
-impl From<Access> for ObjectAccess {
-    fn from(access: Access) -> Self {
-        match access {
-            Access::Allowed => Self::Allowed,
-            Access::Denied => Self::Denied,
-            Access::Unknown => Self::Unknown,
-        }
-    }
-}
 
 /// The parameters of the objects list (for the description; parsed by hand like
 /// [`crate::query`]).
@@ -148,23 +135,23 @@ impl ListQuery {
 }
 
 /// One object in a listing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectSummary {
     /// `projects/<p>/objects/<group>/<version>/<resource>/<name>`, `core` for the empty group.
     pub id: String,
     /// Its name.
     pub name: String,
-    /// When it was created, RFC 3339.
+    /// When it was created.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub created: Option<String>,
+    pub created_at: Option<Timestamp>,
     /// The kind of its controlling owner, when it has one (`ReplicaSet` for a pod).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_kind: Option<String>,
 }
 
 /// The objects of one kind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectKind {
     /// The API group; empty for the core group.
@@ -179,8 +166,9 @@ pub struct ObjectKind {
     pub generated: bool,
     /// One of the kinds a project usually holds, read without being asked for.
     pub curated: bool,
-    /// Whether the person may list it.
-    pub access: ObjectAccess,
+    /// Whether the person may list it, as the list answered: neither allowed nor denied when it
+    /// was not listed.
+    pub access: AccessReview,
     /// Whether it was read in this answer; when `false`, `items` is empty and says nothing.
     pub listed: bool,
     /// By name; empty when not `listed`.
@@ -188,7 +176,7 @@ pub struct ObjectKind {
 }
 
 /// Every object of a project, by kind.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectList {
     /// `projects/<p>/objects`.
@@ -198,28 +186,43 @@ pub struct ObjectList {
     /// Every kind that controllers do not generate was read (`?all=true`).
     pub scanned: bool,
     /// Kinds the person may not list.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
 }
 
 /// One object as YAML.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectDocument {
     /// `projects/<p>/objects/<group>/<version>/<resource>/<name>`.
     pub id: String,
     /// The plural resource name.
     pub resource: String,
-    /// The object as YAML, without the server's bookkeeping; a Secret's values hidden.
+    /// The object as YAML, without the server's bookkeeping; a Secret with its `data` as the
+    /// cluster stores it (base64).
     pub yaml: String,
     /// The object's `status` as the cluster reports it; absent when it has none, and never for a
     /// Secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
-    pub status: Option<serde_json::Value>,
+    pub status: Option<RawStatus>,
+    /// Its kstatus readiness ([`zeabur_model::readiness::generic`]); absent when `status` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<Readiness>,
+    /// The type of the condition that fails the object, when `readiness` is failed because of one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_condition: Option<String>,
+    /// A Secret's `data`, each key with its value in base64, as in `yaml`; absent for any other
+    /// kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secret_data: Option<BTreeMap<String, String>>,
     /// The object.
-    pub origin: Origin,
+    pub origin: ObjectReference,
     /// The tool that manages it, if any.
     pub provenance: Provenance,
+    /// Whether you may change it: one `SelfSubjectAccessReview` of a `patch` on it.
+    pub can_edit: AccessReview,
+    /// Whether you may delete it: one `SelfSubjectAccessReview` of a `delete` on it.
+    pub can_delete: AccessReview,
 }
 
 const fn segment(group: &str) -> &str {
@@ -227,11 +230,12 @@ const fn segment(group: &str) -> &str {
 }
 
 fn object_id(project: &str, resource: &ResourceRef, name: &str) -> String {
-    format!(
-        "projects/{project}/objects/{}/{}/{}/{name}",
-        segment(&resource.group),
-        resource.version,
-        resource.resource
+    zeabur_model::id::object(
+        project,
+        &resource.group,
+        &resource.version,
+        &resource.resource,
+        name,
     )
 }
 
@@ -249,12 +253,12 @@ fn summary(project: &str, resource: &ResourceRef, metadata: ObjectMeta) -> Objec
     ObjectSummary {
         id: object_id(project, resource, &name),
         owner_kind,
-        created: metadata.creation_timestamp.map(|t| t.0.to_string()),
+        created_at: metadata.creation_timestamp.map(|t| t.0),
         name,
     }
 }
 
-fn unreadable(error: ClusterError, resource: &ResourceRef) -> Result<UnreadableView, ApiError> {
+fn unreadable(error: ClusterError, resource: &ResourceRef) -> Result<Status, ApiError> {
     error
         .into_unreadable(&resource.key())
         .map(Into::into)
@@ -311,12 +315,12 @@ fn parse_query(query: Option<&str>) -> Result<ListQuery, ApiError> {
 
 /// Every listable namespaced kind of a project, kinds first: the usual kinds (or only those named
 /// in `kinds`) and, with `all`, every kind that controllers do not generate are read (names, ages
-/// and owners only); the rest come back unread. Each kind carries an access hint; kinds refused
-/// when read are named in `unreadable`. With `label`, only the objects with that label.
+/// and owners only); the rest come back unread. Kinds refused when read are named in
+/// `unreadable`. With `label`, only the objects with that label.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/objects", tag = "resources", operation_id = "listObjects",
-    params(("project" = String, Path), ObjectListParams),
-    responses((status = 200, body = ObjectList), (status = 400, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+    params(("project" = crate::rules::ProjectName, Path), ObjectListParams),
+    responses((status = 200, body = ObjectList), Problems<400>,
+              Problems<403>))]
 pub(crate) async fn list(
     Person(cluster): Person,
     Path(project): Path<String>,
@@ -328,12 +332,6 @@ pub(crate) async fn list(
         .served_resources()
         .await
         .map_err(|e| ApiError::from(e.into_problem("the cluster's APIs")))?;
-    // The review is open to every signed-in person; if it fails anyway, every kind is unknown and
-    // reading it tells.
-    let rules = cluster.access_rules(&project).await.unwrap_or(AccessRules {
-        rules: Vec::new(),
-        incomplete: true,
-    });
     let mut kinds: Vec<(ObjectKind, ResourceRef)> = served
         .iter()
         .filter(|s| listed(s))
@@ -347,7 +345,7 @@ pub(crate) async fn list(
                 kind: s.kind.clone(),
                 generated: GENERATED.contains(&pair),
                 curated: CURATED.contains(&pair),
-                access: rules.list(&reference).into(),
+                access: AccessReview::default(),
                 listed: false,
                 items: Vec::new(),
             };
@@ -355,7 +353,7 @@ pub(crate) async fn list(
         })
         .collect();
     let wanted = |kind: &ObjectKind| {
-        kind.access != ObjectAccess::Denied
+        !kind.access.is_denied()
             && ((kind.curated && requested.is_empty())
                 || requested.contains(&key(&kind.group, &kind.resource))
                 || (all && !kind.generated))
@@ -376,6 +374,7 @@ pub(crate) async fn list(
         .buffered(CONCURRENCY)
         .collect()
         .await;
+    let tried = reads.len();
     let mut refused = Vec::new();
     for (i, resource, read) in reads {
         let Some((kind, _)) = kinds.get_mut(i) else {
@@ -391,18 +390,24 @@ pub(crate) async fn list(
                 objects.sort_by(|a, b| a.name.cmp(&b.name));
                 kind.items = objects;
                 kind.listed = true;
+                kind.access = AccessReview::allowed();
             }
             Ok(None) => kind.listed = true,
             Err(error) => {
                 refused.push(unreadable(error, &resource)?);
-                kind.access = ObjectAccess::Denied;
+                kind.access = AccessReview::denied();
             }
         }
     }
-    // Nothing at all may be listed: the project itself is out of reach, not a few kinds.
-    if !kinds.is_empty() && kinds.iter().all(|(k, _)| k.access == ObjectAccess::Denied) {
+    // Every usual kind refused, and the rules review grants no list: the project itself is out of
+    // reach, not a few kinds. Kinds asked for by name are answered one by one in `unreadable`.
+    if requested.is_empty()
+        && tried > 0
+        && refused.len() == tried
+        && lists_nothing(cluster, &project).await
+    {
         return Err(ApiError::from(Problem {
-            kubernetes: refused.into_iter().next().map(|r| r.kubernetes),
+            kubernetes: refused.into_iter().next(),
             ..Problem::new(
                 Kind::Forbidden,
                 format!("You do not have permission to list anything in project {project}."),
@@ -414,8 +419,19 @@ pub(crate) async fn list(
         id: format!("projects/{project}/objects"),
         items: kinds.into_iter().map(|(k, _)| k).collect(),
         scanned: all,
-        unreadable: refused,
+        errors: refused,
     }))
+}
+
+/// Whether the rules review says the person may list nothing in `project`. A failed or incomplete
+/// review says nothing, so the kinds' own refusals are answered instead.
+async fn lists_nothing(cluster: &dyn Cluster, project: &str) -> bool {
+    cluster
+        .access_rules(project)
+        .await
+        .ok()
+        .and_then(|rules| rules.lists_any())
+        == Some(false)
 }
 
 fn not_found(project: &str, what: &str) -> ApiError {
@@ -425,32 +441,46 @@ fn not_found(project: &str, what: &str) -> ApiError {
     ))
 }
 
-/// One object of a project as YAML, without the server's bookkeeping and with a Secret's values
-/// hidden; any namespaced kind the cluster serves (`core` names the empty group).
+/// One object of a project as YAML, without the server's bookkeeping; any namespaced kind the
+/// cluster serves (`core` names the empty group). A Secret comes with its values, read with the
+/// person's own credential.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/objects/{group}/{version}/{resource}/{name}", tag = "resources", operation_id = "getObject",
-    params(("project" = String, Path),
+    params(("project" = crate::rules::ProjectName, Path),
            ("group" = String, Path, description = "The API group; `core` for the core group"),
            ("version" = String, Path),
-           ("resource" = String, Path, description = "The plural resource name, such as `deployments`"),
+           ("resource" = String, Path, description = "The plural resource name, such as `deployments`, or the kind, such as `Deployment`"),
            ("name" = String, Path)),
-    responses((status = 200, body = ObjectDocument), (status = 404, body = Problem, content_type = PROBLEM)))]
+    responses((status = 200, body = ObjectDocument), Problems<403>,
+               Problems<404>))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "an object of any kind shown as YAML"
+)]
 pub(crate) async fn get(
     Person(cluster): Person,
     Path((project, group, version, resource, name)): Path<(String, String, String, String, String)>,
 ) -> Result<Json<ObjectDocument>, ApiError> {
     let group = if group == CORE { String::new() } else { group };
-    let what = format!("{resource} named {name}");
     let served = cluster
         .served_resources()
         .await
         .map_err(|e| ApiError::from(e.into_problem("the cluster's APIs")))?;
     let Some(found) = served.iter().find(|s| {
-        s.group == group && s.version == version && s.resource == resource && s.namespaced
+        s.group == group
+            && s.version == version
+            && (s.resource == resource || s.kind == resource)
+            && s.namespaced
     }) else {
-        return Err(not_found(&project, &what));
+        return Err(not_found(&project, &format!("{resource} named {name}")));
     };
+    let resource = found.resource.clone();
+    let what = format!("{resource} named {name}");
     let reference = found.as_ref();
-    let object = match cluster.get_object(&reference, Some(&project), &name).await {
+    let (object, (can_edit, can_delete)) = futures_util::join!(
+        cluster.get_object(&reference, Some(&project), &name),
+        may_change(cluster.as_ref(), &reference, &project, &name),
+    );
+    let object = match object {
         Ok(Some(object)) => object,
         Ok(None) => return Err(not_found(&project, &what)),
         Err(error) if error.code() == Some(404) => return Err(not_found(&project, &what)),
@@ -469,9 +499,25 @@ pub(crate) async fn get(
         top.insert("apiVersion".to_owned(), reference.api_version().into());
         top.insert("kind".to_owned(), reference.kind.clone().into());
     }
+    let is_secret = reference.is_secret();
+    let secret_data = if is_secret {
+        let values = cluster
+            .reveal_secret(&project, &name)
+            .await
+            .map_err(|error| {
+                if error.is_not_found() {
+                    not_found(&project, &what)
+                } else {
+                    read_problem(error, &what, get_read("", "secrets", Some(&project), &name))
+                }
+            })?;
+        show_data(&mut value, &values)
+    } else {
+        None
+    };
     let yaml = zeabur_graph::manifest::to_yaml(&value)
         .map_err(|e| ApiError::from(Problem::new(Kind::Internal, e)))?;
-    let status = if reference.group.is_empty() && reference.resource == "secrets" {
+    let status = if is_secret {
         None
     } else {
         value
@@ -479,17 +525,79 @@ pub(crate) async fn get(
             .filter(|s| s.as_object().is_some_and(|m| !m.is_empty()))
             .cloned()
     };
+    let explained = status
+        .as_ref()
+        .and_then(|s| serde_json::from_value::<GenericStatus>(s.clone()).ok())
+        .map(|s| {
+            let explained = readiness::generic(&object.metadata, &s);
+            let failed = (explained.readiness.status == readiness::Status::Failed)
+                .then_some(explained.cause)
+                .flatten();
+            (explained.readiness, failed.map(|c| c.condition.to_owned()))
+        });
+    let (readiness, failed_condition) = explained.unzip();
     Ok(Json(ObjectDocument {
         id: object_id(&project, &reference, &name),
         resource: reference.resource.clone(),
         yaml,
         status,
-        origin: Origin::complete(
+        readiness,
+        failed_condition: failed_condition.flatten(),
+        secret_data,
+        origin: ObjectReference::complete(
             &reference.api_version(),
             &reference.kind,
             Some(&project),
             &name,
         ),
         provenance,
+        can_edit,
+        can_delete,
     }))
+}
+
+/// Puts a Secret's `values` in its `data`, in base64, in place of `data` and `stringData`; the
+/// same map, or `None` when `secret` is not an object.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "an object of any kind shown as YAML"
+)]
+fn show_data(
+    secret: &mut serde_json::Value,
+    values: &BTreeMap<String, Vec<u8>>,
+) -> Option<BTreeMap<String, String>> {
+    let top = secret.as_object_mut()?;
+    top.remove("stringData");
+    top.remove("data");
+    let data: BTreeMap<String, String> = values
+        .iter()
+        .map(|(key, bytes)| (key.clone(), STANDARD.encode(bytes)))
+        .collect();
+    if !data.is_empty() {
+        top.insert("data".to_owned(), json!(data));
+    }
+    Some(data)
+}
+
+/// Whether the person may patch and delete the object, one `SelfSubjectAccessReview` each.
+async fn may_change(
+    cluster: &dyn Cluster,
+    resource: &ResourceRef,
+    project: &str,
+    name: &str,
+) -> (AccessReview, AccessReview) {
+    let review = |verb: &str| {
+        Denied::new(
+            verb,
+            &resource.group,
+            &resource.resource,
+            Some(project),
+            Some(name),
+        )
+    };
+    let (edit, delete) = (review("patch"), review("delete"));
+    let (edit, delete) =
+        futures_util::join!(cluster.review_access(&edit), cluster.review_access(&delete));
+    (edit.into(), delete.into())
 }

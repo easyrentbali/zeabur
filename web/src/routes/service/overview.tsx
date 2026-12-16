@@ -1,81 +1,68 @@
 import { useQuery, type UseQueryResult } from "@tanstack/react-query"
+import { useState, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import ArrowLeftIcon from "~icons/ph/arrow-left"
 import ArrowRightIcon from "~icons/ph/arrow-right"
-import CaretDownIcon from "~icons/ph/caret-down"
+import ArrowSquareOutIcon from "~icons/ph/arrow-square-out"
+import BookOpenIcon from "~icons/ph/book-open"
 import CaretRightIcon from "~icons/ph/caret-right"
 import CubeIcon from "~icons/ph/cube"
 import GitBranchIcon from "~icons/ph/git-branch"
-import GlobeIcon from "~icons/ph/globe"
 import WarningCircleFillIcon from "~icons/ph/warning-circle-fill"
 
-import { useLogsReadable } from "@/api/logs-access"
-import { projectAlertsQuery, rolloutQuery, traceQuery } from "@/api/queries"
+import { projectAlertsQuery, projectQuery, rolloutQuery, traceQuery } from "@/api/queries"
 import { AlertList, RecentNote } from "@/components/alerts"
-import { Ago, CopyButton } from "@/components/bits"
+import { CopyButton, More } from "@/components/bits"
 import { Diagnoses } from "@/components/diagnoses"
-import { EventList } from "@/components/events"
-import { replicaCounts } from "@/components/pods"
+import { useWrongPort } from "@/components/wrong-port"
+import { ReplicaCount, Started } from "@/components/pods"
 import { RouteLine } from "@/components/route-trace"
 import { ServiceIcon } from "@/components/service-icon"
 import { useBrowserChecks } from "@/components/browser-check"
-import { plainReason, StatusDot, useStatusFacts } from "@/components/status"
-import { ReachLine, reachSetup, useHeadline } from "@/components/verdict"
+import { useStatusFacts } from "@/components/status"
+import { useHeadline } from "@/components/verdict"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Container } from "@zeabur-oss/design-system/components/container"
 import { Meter } from "@zeabur-oss/design-system/components/meter"
 import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@zeabur-oss/design-system/components/popover"
-import {
   SummaryCard,
-  SummaryCardCount,
   SummaryCardFact,
   SummaryCardFacts,
   SummaryCardMain,
-  SummaryCardSince,
   SummaryCardStatus,
   SummaryCardWord,
 } from "@zeabur-oss/design-system/components/summary-card"
 import { SwapText } from "@zeabur-oss/design-system/components/swap-text"
 import { TermDetail } from "@zeabur-oss/design-system/components/term"
 import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
-import { useI18n, useSentence, useT, type Translate } from "@/i18n"
+import { useSentence, useT, type Translate } from "@/i18n"
 import { LoadingRows } from "@/components/page"
 import { Problem } from "@/components/problem"
-import { GateTip, useGate } from "@/components/gate"
+import { GateTip, useGate, type Gate } from "@/components/gate"
 import { usePlanner } from "@/components/plan/planner"
-import { formatAgo, formatTime } from "@/lib/format"
 import { serviceLink } from "@/lib/place"
 import { cn } from "@/lib/utils"
 import type { Schemas } from "@/api/client"
 import { alertsFor, folded } from "@/model/alerts"
-import {
-  failureText,
-  ranOutOfMemory,
-  refusedCredentials,
-  runsOf,
-  type Build,
-  type BuildRun,
-} from "@/model/builds"
-import { neighboursOf, type Edge } from "@/model/connections"
+import { ownerChain, ownerName, type Owner } from "@/model/owners"
+import { objectKey, parseObjectKey } from "@/lib/objects"
+import { kindName } from "@/i18n/kind-name"
+import { failureText, runsOf, type Build, type BuildRun } from "@/model/builds"
+import { isDomainEdge, neighboursOf, otherEnd, type Edge } from "@/model/connections"
 import { edgeText } from "@/model/evidence"
 import { overviewOf, type Overview } from "@/model/overview"
-import { verdictOf, type Verdict } from "@/model/verdict"
+import { ADDRESSES_SHOWN, addressesOf, verdictOf, type Verdict } from "@/model/verdict"
 import {
-  imageTag,
+  imageParts,
   isHealthy,
   isTask,
-  podHealth,
-  podReason,
-  serviceId,
+  replicaCounts,
   statusOf,
   type Event,
   type Service,
 } from "@/model/service"
 import type { ServicePlace } from "@/routes/search"
+import { UploadProgress } from "@/components/upload-folder"
 import { UploadAction, useServiceBuilds } from "@/routes/service/builds"
 import { TaskRunsCard } from "@/routes/service/task-runs"
 import { UsageGlance } from "@/routes/service/usage"
@@ -83,6 +70,13 @@ import { UsageGlance } from "@/routes/service/usage"
 type OnTab = (place: ServicePlace, pod?: string) => void
 type RolloutProgress = Schemas.RolloutProgress
 type ServiceTrace = Schemas.ServiceTrace
+type Route = Schemas.RouteTraceView
+
+const lineLabels = {
+  waits: "rollout.waitsLine",
+  stuck: "rollout.stuckLine",
+  notReady: "status.notReady",
+} as const
 
 /** Health first, then each cause once with what it takes down, then how the service is reached. */
 export function OverviewTab({
@@ -100,7 +94,6 @@ export function OverviewTab({
   events: Event[]
   onTab: OnTab
 }) {
-  const t = useT()
   const task = isTask(service.kind)
   const rollout = useQuery({
     ...rolloutQuery(project, service.kind, service.name),
@@ -108,24 +101,24 @@ export function OverviewTab({
   })
   const trace = useQuery(traceQuery(project, service.kind, service.name))
   const said = overviewOf(
-    { diagnoses: service.diagnoses, stopped: service.replicas?.desired === 0 },
+    {
+      diagnoses: service.diagnoses,
+      stopped: service.replicas?.desired === 0,
+      replicas: service.replicas,
+    },
     task ? undefined : rollout.data,
     trace.data?.routes ?? [],
     events,
   )
   const diagnosed = said.causes.length > 0
+  const wrong = useWrongPort(project, service)
   const browser = useBrowserChecks()
   const routes = trace.data?.routes ?? []
-  const verdict = verdictOf({
-    status: statusOf(service),
-    said,
-    routes,
-    pods: service.pods,
-    checks: (address) => {
-      const route = routes.find((r) => r.kind === "domain" && r.address === address)
-      return browser(address, route?.hops.some((h) => h.step === "certificate") ?? false)
-    },
-  })
+  const checks = (address: string) => {
+    const route = routes.find((r) => r.kind === "domain" && r.address === address)
+    return browser(address, route?.hops.some((h) => h.step === "certificate") ?? false)
+  }
+  const verdict = verdictOf({ verdict: service.verdict, said, routes, checks })
   return (
     <div className="flex flex-col gap-5">
       <Summary
@@ -133,6 +126,17 @@ export function OverviewTab({
         service={service}
         verdict={verdict}
         explained={diagnosed || said.rollout.as === "card"}
+        addresses={
+          <Addresses
+            project={project}
+            service={service}
+            trace={trace}
+            routes={addressesOf(routes, said.waiting, checks)}
+            waiting={said.waiting}
+            onTab={onTab}
+          />
+        }
+        warnings={said.warnings.length}
         onTab={onTab}
       />
       {diagnosed ? (
@@ -143,36 +147,15 @@ export function OverviewTab({
           also={
             <AlsoMeans project={project} service={service} said={said} rollout={rollout.data} />
           }
+          wrongPort={wrong}
         />
       ) : null}
       {service.kind === "CronJob" ? <TaskRunsCard project={project} service={service} /> : null}
       {said.rollout.as === "card" && rollout.data && !buildSays(service) ? (
         <Rollout project={project} service={service} data={rollout.data} />
       ) : null}
-      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2 lg:gap-5">
-        <Reachability
-          project={project}
-          service={service}
-          trace={trace}
-          waiting={said.waiting}
-          onTab={onTab}
-        />
-        <div className="flex min-w-0 flex-col gap-4 lg:gap-5">
-          {said.warnings.length > 0 ? (
-            <Container
-              title={t("overview.warnings")}
-              titleAction={<More onClick={() => onTab("events")}>{t("common.all")}</More>}
-              variant="list"
-            >
-              <div className="px-4">
-                <EventList events={said.warnings} limit={3} compact plain />
-              </div>
-            </Container>
-          ) : null}
-          <AlertsCard project={project} service={service} />
-          <ConnectionsCard project={project} service={service} services={services} edges={edges} />
-        </div>
-      </div>
+      <AlertsCard project={project} service={service} />
+      <ConnectionsCard project={project} service={service} services={services} edges={edges} />
     </div>
   )
 }
@@ -183,7 +166,7 @@ const ALERTS_SHOWN = 3
 function AlertsCard({ project, service }: { project: string; service: Service }) {
   const t = useT()
   const data = useQuery(projectAlertsQuery(project)).data
-  const alerts = data?.state === "installed" ? alertsFor(data.items, service) : []
+  const alerts = data && !data.error ? alertsFor(data.items, service) : []
   if (alerts.length === 0) return null
   return (
     <Container
@@ -193,7 +176,7 @@ function AlertsCard({ project, service }: { project: string; service: Service })
           <Link
             to="/projects/$project"
             params={{ project }}
-            className="flex items-center gap-0.5 rounded text-xs font-medium text-secondary outline-none hover:text-main"
+            className="flex items-center gap-0.5 rounded text-xs font-medium text-secondary hover:text-main"
           >
             {t("common.all")}
             <CaretRightIcon className="size-3.5" aria-hidden="true" />
@@ -225,33 +208,16 @@ function AlsoMeans({
   const t = useT()
   const planner = usePlanner(project)
   const gate = useGate(project, "changeServices")
-  const down = said.alsoDown
   const line = said.rollout.as === "line" && rollout ? said.rollout : undefined
-  if (!down && !line) return null
+  if (!line) return null
   const rollback = rollout?.rollback
   return (
     <>
-      {down ? (
-        <p>
-          <span className="font-medium">
-            {t("overview.alsoMeans")}
-            {t("common.colon")}
-          </span>
-          {t(
-            "overview.alsoDown",
-            t("common.list", [
-              ...down.domains,
-              ...(down.private ? [t("overview.privateAddress")] : []),
-            ]),
-            service.name,
-          )}
-        </p>
-      ) : null}
       {line && rollout ? (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <p className="min-w-0 flex-1 basis-60">
             <span className="font-medium">
-              {t(line.stuck ? "rollout.stuckLine" : "rollout.waitsLine")}
+              {t(lineLabels[line.label])}
               {t("common.colon")}
             </span>
             <span className="tabular-nums">
@@ -259,21 +225,7 @@ function AlsoMeans({
             </span>
           </p>
           {rollback ? (
-            <GateTip gate={gate}>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  void planner.plan({
-                    title: t("rollout.rollBack", service.name),
-                    changes: rollback.changes,
-                    service: { kind: service.kind, name: service.name },
-                  })
-                }
-              >
-                {t("rollout.rollBackButton")}
-              </Button>
-            </GateTip>
+            <RollBackButton service={service} rollback={rollback} planner={planner} gate={gate} />
           ) : null}
           {planner.dialog}
         </div>
@@ -339,21 +291,7 @@ function Rollout({
         ) : null}
         {rollback ? (
           <span className="ml-auto">
-            <GateTip gate={gate}>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() =>
-                  void planner.plan({
-                    title: t("rollout.rollBack", service.name),
-                    changes: rollback.changes,
-                    service: { kind: service.kind, name: service.name },
-                  })
-                }
-              >
-                {t("rollout.rollBackButton")}
-              </Button>
-            </GateTip>
+            <RollBackButton service={service} rollback={rollback} planner={planner} gate={gate} />
           </span>
         ) : null}
       </div>
@@ -379,22 +317,33 @@ function BuildLine({
   onTab: OnTab
 }) {
   const t = useT()
-  const { builds, built } = useServiceBuilds(project, service)
-  const build = built[0]?.build
-  const run = build ? runsOf(builds.data?.runs ?? [], build)[0] : undefined
+  const { build, run } = latestBuild(useServiceBuilds(project, service))
   const failed = statusOf(service).reason === "BuildFailed"
   const waiting = !failed && statusOf(service).word === "waitingUpload"
   const why = buildWhy(t, { service, build, run, failed, waiting })
+  const upload = uploadOf(build)
+  const uploadAction = waiting ? upload : undefined
   return (
-    <p className="mt-1 flex max-w-prose flex-wrap items-baseline gap-x-2 gap-y-1 text-sm text-secondary">
-      {why ? <span className="min-w-0 break-words">{why}</span> : null}
-      {waiting && build?.archive ? (
-        <UploadAction project={project} build={build.name} primary />
-      ) : null}
-      <More onClick={() => onTab("builds")}>{t("overview.seeBuild")}</More>
-    </p>
+    <>
+      <p className="mt-1 flex max-w-prose flex-wrap items-baseline gap-x-2 gap-y-1 text-sm text-secondary">
+        {why ? <span className="min-w-0 break-words">{why}</span> : null}
+        {uploadAction ? <UploadAction project={project} build={uploadAction} primary /> : null}
+        <More onClick={() => onTab("builds")}>{t("overview.seeBuild")}</More>
+      </p>
+      {upload ? <UploadProgress project={project} build={upload} /> : null}
+    </>
   )
 }
+
+/** The service's latest build and that build's latest run. */
+function latestBuild({ builds, built }: ReturnType<typeof useServiceBuilds>) {
+  const build = built[0]?.build
+  const run = build ? runsOf(builds.data?.runs ?? [], build)[0] : undefined
+  return { build, run }
+}
+
+/** The name of a Build of an uploaded folder. */
+const uploadOf = (build: Build | undefined) => (build?.archive ? build.name : undefined)
 
 function buildWhy(
   t: Translate,
@@ -408,22 +357,9 @@ function buildWhy(
 ): string | null | undefined {
   const { service, build, run, failed, waiting } = at
   if (!failed) return waiting ? t("builds.waitingUpload", service.name) : t("overview.building")
-  if (ranOutOfMemory(build, run)) return t("builds.reason.OutOfMemory")
-  const refused = build ? refusedCredentials(build, run) : undefined
-  return (refused ? t(`builds.refused.${refused}`) : undefined) ?? failureText(build, run)
-}
-
-function More({ onClick, children }: { onClick: () => void; children: string }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex items-center gap-0.5 rounded text-xs font-medium text-secondary outline-none hover:text-main"
-    >
-      {children}
-      <CaretRightIcon className="size-3.5" aria-hidden="true" />
-    </button>
-  )
+  if (build?.outOfMemory) return t("builds.reason.OutOfMemory")
+  const refused = build?.rejectedCredentials
+  return (refused ? t(`builds.rejected.${refused}`) : undefined) ?? failureText(build, run)
 }
 
 function Summary({
@@ -431,6 +367,8 @@ function Summary({
   service,
   verdict,
   explained,
+  addresses,
+  warnings,
   onTab,
 }: {
   project: string
@@ -438,22 +376,15 @@ function Summary({
   verdict: Verdict
   /** A diagnosis or a rollout below already says what is missing. */
   explained: boolean
+  /** Each domain and private address with its state. */
+  addresses: ReactNode
+  /** How many warning events no cause explains. */
+  warnings: number
   onTab: OnTab
 }) {
   const t = useT()
-  const { locale } = useI18n()
   const headline = useHeadline()
   const status = statusOf(service)
-  const facts = useStatusFacts()(undefined, status.pod)
-  const term = status.pod?.running ? undefined : status.reason
-  const started = service.pods
-    .map((pod) => pod.created)
-    .filter((created): created is string => !!created)
-    .toSorted()
-    .at(-1)
-  const since = started ?? service.created ?? undefined
-  const setup = verdict.reach ? reachSetup(verdict.reach) : undefined
-  const buildSaid = buildSays(service)
   return (
     <SummaryCard aria-label={t("common.status")}>
       <SummaryCardMain>
@@ -465,53 +396,12 @@ function Summary({
             <Replicas project={project} service={service} onTab={onTab} />
           ) : null}
         </SummaryCardStatus>
-        {verdict.reach ? (
-          <ReachLine
-            reach={verdict.reach}
-            more={setup ? <More onClick={() => onTab("networking")}>{t(setup)}</More> : undefined}
-          />
-        ) : null}
-        {since ? (
-          <SummaryCardSince>
-            <Tooltip content={formatTime(since, locale)}>
-              <time dateTime={since}>{t("overview.started", formatAgo(since, locale))}</time>
-            </Tooltip>
-          </SummaryCardSince>
-        ) : null}
-        {buildSaid ? <BuildLine project={project} service={service} onTab={onTab} /> : null}
-        {(facts || term) && !isHealthy(status) && !buildSaid ? (
-          <p className="mt-1 flex flex-wrap items-baseline gap-x-2 text-sm text-secondary">
-            {facts}
-            {term ? <TermDetail translate="no">{term}</TermDetail> : null}
-          </p>
-        ) : null}
-        {!isHealthy(status) && !explained && !buildSaid ? <Exceptions service={service} /> : null}
-        {status.unchecked ? (
-          <p className="mt-2 flex max-w-prose flex-wrap items-baseline gap-x-2 gap-y-1 text-sm text-secondary">
-            {t("status.uncheckedWhy")}
-            <More onClick={() => onTab("health-checks")}>{t("status.addTrafficCheck")}</More>
-          </p>
-        ) : null}
-        <SummaryCardFacts>
-          {service.image ? (
-            <SummaryCardFact label={t("overview.source")}>
-              <CubeIcon aria-hidden="true" />
-              <span className="flex min-w-0 font-mono" title={service.image} translate="no">
-                <span className="truncate">{service.image.replace(/[:@][^:/@]+$/, "")}</span>
-                <span className="shrink-0">:{imageTag(service.image)}</span>
-              </span>
-              <CopyButton value={service.image} />
-            </SummaryCardFact>
-          ) : null}
-          {service.provenance.tool ? (
-            <SummaryCardFact label={t("overview.managedBy")}>
-              <GitBranchIcon aria-hidden="true" />
-              <Tooltip content={t("common.managedByDetail", service.provenance.tool)}>
-                <span className="cursor-help truncate">{service.provenance.tool}</span>
-              </Tooltip>
-            </SummaryCardFact>
-          ) : null}
-        </SummaryCardFacts>
+        {addresses}
+        <Started pods={service.pods} created={service.createdAt} />
+        <StatusDetail project={project} service={service} explained={explained} onTab={onTab} />
+        <WarningsNote warnings={warnings} onTab={onTab} />
+        {status.unchecked ? <UncheckedNote onTab={onTab} /> : null}
+        <Facts project={project} service={service} />
       </SummaryCardMain>
       {isTask(service.kind) ? null : (
         <UsageGlance
@@ -521,6 +411,152 @@ function Summary({
         />
       )}
     </SummaryCard>
+  )
+}
+
+/** Why the service is not healthy: its build, or its pod and what no diagnosis explains. */
+function StatusDetail({
+  project,
+  service,
+  explained,
+  onTab,
+}: {
+  project: string
+  service: Service
+  explained: boolean
+  onTab: OnTab
+}) {
+  if (buildSays(service)) return <BuildLine project={project} service={service} onTab={onTab} />
+  if (isHealthy(statusOf(service))) return null
+  return (
+    <>
+      <PodFacts service={service} />
+      {explained ? null : <Exceptions service={service} />}
+    </>
+  )
+}
+
+function PodFacts({ service }: { service: Service }) {
+  const status = statusOf(service)
+  const facts = useStatusFacts()(undefined, status.pod)
+  const term = status.pod?.running ? undefined : status.reason
+  if (!facts && !term) return null
+  return (
+    <p className="mt-1 flex flex-wrap items-baseline gap-x-2 text-sm text-secondary">
+      {facts}
+      {term ? <TermDetail translate="no">{term}</TermDetail> : null}
+    </p>
+  )
+}
+
+function WarningsNote({ warnings, onTab }: { warnings: number; onTab: OnTab }) {
+  const t = useT()
+  if (warnings === 0) return null
+  return (
+    <p className="mt-1 flex flex-wrap items-baseline gap-x-2 text-sm text-secondary">
+      {t("overview.recentWarnings", warnings)}
+      <More onClick={() => onTab("deployments")}>{t("overview.seeDeployments")}</More>
+    </p>
+  )
+}
+
+function UncheckedNote({ onTab }: { onTab: OnTab }) {
+  const t = useT()
+  return (
+    <p className="mt-2 flex max-w-prose flex-wrap items-baseline gap-x-2 gap-y-1 text-sm text-secondary">
+      {t("status.uncheckedWhy")}
+      <More onClick={() => onTab("health-checks")}>{t("status.addTrafficCheck")}</More>
+    </p>
+  )
+}
+
+/** What the service runs, which tool manages it and where its documentation is. */
+function Facts({ project, service }: { project: string; service: Service }) {
+  const t = useT()
+  const owners = useQuery({ ...projectQuery(project), select: (d) => d.owners ?? [] }).data ?? []
+  const chain = ownerChain(service, owners)
+  return (
+    <SummaryCardFacts>
+      {chain.length > 0 ? (
+        <SummaryCardFact label={t("overview.createdBy")}>
+          <CubeIcon aria-hidden="true" />
+          <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+            {chain.map((owner, i) => (
+              <span key={owner.id} className="flex min-w-0 items-baseline gap-1.5">
+                {i > 0 ? <span aria-hidden="true">←</span> : null}
+                <OwnerLink project={project} owner={owner} />
+              </span>
+            ))}
+          </span>
+        </SummaryCardFact>
+      ) : null}
+      {service.image ? (
+        <SummaryCardFact label={t("overview.source")}>
+          <CubeIcon aria-hidden="true" />
+          <ImageRef image={service.image} />
+          <CopyButton value={service.image} />
+        </SummaryCardFact>
+      ) : null}
+      {service.provenance.tool ? (
+        <SummaryCardFact label={t("overview.managedBy")}>
+          <GitBranchIcon aria-hidden="true" />
+          <Tooltip content={t("common.managedByDetail", service.provenance.tool)}>
+            <span className="cursor-help truncate">{service.provenance.tool}</span>
+          </Tooltip>
+        </SummaryCardFact>
+      ) : null}
+      {service.documentation ? (
+        <SummaryCardFact label={t("overview.documentation")}>
+          <BookOpenIcon aria-hidden="true" />
+          <a
+            href={service.documentation}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="inline-flex min-w-0 items-center gap-1 hover:underline"
+          >
+            <span className="truncate" translate="no">
+              {documentationLabel(service.documentation)}
+            </span>
+            <ArrowSquareOutIcon className="size-3 shrink-0" aria-hidden="true" />
+            <span className="sr-only">{t("settings.opensInNewTab")}</span>
+          </a>
+        </SummaryCardFact>
+      ) : null}
+    </SummaryCardFacts>
+  )
+}
+
+/** Opens the owner on the objects page, where its description and YAML are. */
+function OwnerLink({ project, owner }: { project: string; owner: Owner }) {
+  const t = useT()
+  const address = parseObjectKey(owner.id)
+  return (
+    <Link
+      to="/projects/$project/objects"
+      params={{ project }}
+      search={{ object: address ? objectKey(address) : undefined }}
+      className="truncate hover:underline"
+      translate="no"
+    >
+      {kindName(t, owner.kind)} {ownerName(owner)}
+    </Link>
+  )
+}
+
+/** A documentation URL without its scheme and trailing slash: `oss.zeabur.com/catalog/…`. */
+function documentationLabel(url: string): string {
+  return url.replace(/^https:\/\//, "").replace(/\/$/, "")
+}
+
+/** Repository and tag each truncate in proportion to their length, so both stay in view. */
+function ImageRef({ image }: { image: string }) {
+  const { repository, tag, digest } = imageParts(image)
+  const version = tag ? `:${tag}` : digest ? `@${digest.slice(0, 12)}` : ""
+  return (
+    <span className="flex min-w-0 font-mono" title={image} translate="no">
+      <span className="truncate">{repository}</span>
+      {version ? <span className="truncate">{version}</span> : null}
+    </span>
   )
 }
 
@@ -567,139 +603,95 @@ function Replicas({
   onTab: OnTab
 }) {
   const t = useT()
-  const logs = useLogsReadable(project)
   const { ready, desired } = replicaCounts(service)
-  const task = isTask(service.kind)
   const scalable = service.kind === "Deployment" || service.kind === "StatefulSet"
   return (
-    <Popover>
-      <PopoverTrigger
-        render={<SummaryCardCount aria-label={t("overview.replicas", ready, desired)} />}
-      >
-        <SwapText variant="number">{`${ready}/${desired}`}</SwapText>
-        <CaretDownIcon aria-hidden="true" />
-      </PopoverTrigger>
-      <PopoverContent>
-        {service.pods.length === 0 ? (
-          <p className="px-2 py-1.5 text-xs text-muted-foreground">{t("pod.none")}</p>
-        ) : (
-          <ul className="flex max-h-80 flex-col overflow-y-auto">
-            {service.pods.map((pod) => {
-              const health = podHealth(pod)
-              const reason =
-                plainReason(t, podReason(pod), task) ??
-                (pod.ready ? t("pod.ready") : t("pod.notReady"))
-              return (
-                <li key={pod.name} className="flex flex-col gap-0.5 rounded px-2 py-1.5">
-                  <span className="flex min-w-0 items-center gap-2 text-xs">
-                    <StatusDot health={health} />
-                    <span className="min-w-0 flex-1 truncate font-mono" translate="no">
-                      {pod.name}
-                    </span>
-                    {logs ? (
-                      <button
-                        type="button"
-                        onClick={() => onTab("logs", pod.name)}
-                        className="shrink-0 rounded px-1 text-muted-foreground outline-none hover:bg-muted hover:text-foreground"
-                        aria-label={t("pod.logsOf", pod.name)}
-                      >
-                        {t("tab.logs")}
-                      </button>
-                    ) : null}
-                  </span>
-                  <span className="flex flex-wrap gap-x-2 pl-3.5 type-meta text-muted-foreground">
-                    <span className={health === "ok" ? undefined : "text-foreground"}>
-                      {reason}
-                    </span>
-                    {pod.node ? (
-                      <span className="font-mono" translate="no">
-                        {pod.node}
-                      </span>
-                    ) : null}
-                    {pod.created ? <Ago iso={pod.created} /> : null}
-                    {pod.restarts > 0 ? <span>{t("pod.restarts", pod.restarts)}</span> : null}
-                  </span>
-                </li>
-              )
-            })}
-          </ul>
-        )}
-        {scalable ? (
-          <div className="mt-1 border-t border-v2-border px-2 pt-2 pb-1">
-            <More onClick={() => onTab("compute")}>{t("overview.replicaSettings")}</More>
-          </div>
-        ) : null}
-      </PopoverContent>
-    </Popover>
+    <ReplicaCount
+      project={project}
+      pods={service.pods}
+      ready={ready}
+      desired={desired}
+      onLogs={(pod) => onTab("logs", pod)}
+    >
+      {scalable ? (
+        <More onClick={() => onTab("compute")}>{t("overview.replicaSettings")}</More>
+      ) : null}
+    </ReplicaCount>
   )
 }
 
-function Reachability({
+/** Each address with its state, worst first; the rest open in place. */
+function Addresses({
   project,
   service,
   trace,
+  routes,
   waiting,
   onTab,
 }: {
   project: string
   service: Service
   trace: UseQueryResult<ServiceTrace>
+  routes: Route[]
   waiting: Overview["waiting"]
   onTab: OnTab
 }) {
   const t = useT()
   const planner = usePlanner(project)
-  const routes = trace.data?.routes ?? []
-  if (trace.isSuccess && routes.length === 0) return null
+  const [all, setAll] = useState(false)
+  if (trace.isPending) return <LoadingRows label={t("common.loading")} rows={1} />
+  if (trace.isError) return <Problem error={trace.error} />
+  if (routes.length === 0) return null
+  // Each line runs its own browser check, so the rest open here rather than elsewhere.
+  const shown = all ? routes : routes.slice(0, ADDRESSES_SHOWN)
+  const more = routes.length - shown.length
   return (
-    <Container
-      title={t("tab.networking")}
-      titleAction={<More onClick={() => onTab("networking")}>{t("overview.manage")}</More>}
-      variant="list"
-    >
-      {trace.isPending ? (
-        <div className="px-4 py-3">
-          <LoadingRows label={t("common.loading")} rows={2} />
-        </div>
-      ) : trace.isError ? (
-        <div className="px-4 py-3">
-          <Problem error={trace.error} />
-        </div>
-      ) : null}
-      {routes.map((route) => {
-        const fix = route.fix
-        const waits = waiting.get(route.address)
-        return (
-          <RouteLine
-            key={`${route.kind}/${route.address}`}
-            route={route}
-            waiting={
-              waits === "cause"
-                ? t("trace.waiting", service.name)
-                : waits === "stopped"
-                  ? t("trace.stopped", service.name)
+    <div className="my-2 flex w-full flex-col gap-2">
+      <ul className="flex flex-col gap-3" aria-label={t("tab.networking")}>
+        {shown.map((route) => {
+          const fix = route.fix
+          const waits = waiting.get(route.address)
+          return (
+            <RouteLine
+              key={`${route.kind}/${route.address}`}
+              route={route}
+              waiting={
+                waits === "cause"
+                  ? t("trace.waiting", service.name)
+                  : waits === "stopped"
+                    ? t("trace.stopped", service.name)
+                    : waits === "noReplica"
+                      ? t("trace.noReplica")
+                      : undefined
+              }
+              fix={
+                waits
+                  ? undefined
+                  : trace.data?.diagnoses.find((d) => d.cause.params?.address === route.address)
+                      ?.fix
+              }
+              onFix={
+                fix && !waits
+                  ? () =>
+                      void planner.plan({
+                        title: t("trace.fixTitle", route.address),
+                        changes: fix.changes,
+                        service: { kind: service.kind, name: service.name },
+                      })
                   : undefined
-            }
-            fix={
-              waits
-                ? undefined
-                : trace.data?.diagnoses.find((d) => d.cause.params?.address === route.address)?.fix
-            }
-            onFix={
-              fix && !waits
-                ? () =>
-                    void planner.plan({
-                      title: t("trace.fixTitle", route.address),
-                      changes: fix.changes,
-                      service: { kind: service.kind, name: service.name },
-                    })
-                : undefined
-            }
-          />
-        )
-      })}
+              }
+              onSetup={() => onTab("networking")}
+            />
+          )
+        })}
+      </ul>
+      {more > 0 ? (
+        <span className="text-sm">
+          <More onClick={() => setAll(true)}>{t("verdict.more", more)}</More>
+        </span>
+      ) : null}
       {planner.dialog}
-    </Container>
+    </div>
   )
 }
 
@@ -715,11 +707,11 @@ function ConnectionsCard({
   edges: Edge[]
 }) {
   const t = useT()
-  const { upstream, downstream } = neighboursOf(edges, service)
+  const between = edges.filter((e) => !isDomainEdge(e))
+  const { upstream, downstream } = neighboursOf(between, service)
   if (upstream.length + downstream.length === 0) return null
   const row = (edge: Edge, direction: "out" | "in") => {
-    const otherId = direction === "out" ? edge.to : edge.from
-    const other = services.find((s) => serviceId(s) === otherId)
+    const { id: otherId, service: other } = otherEnd(edge, direction, services)
     const DirectionIcon = direction === "out" ? ArrowRightIcon : ArrowLeftIcon
     return (
       <div key={edge.id} className="flex items-center gap-2.5 px-4 py-2.5 text-sm">
@@ -734,9 +726,8 @@ function ConnectionsCard({
             {other.name}
           </Link>
         ) : (
-          <span className="flex shrink-0 items-center gap-2 font-mono text-xs" translate="no">
-            <GlobeIcon className="size-4 text-muted-foreground" aria-hidden="true" />
-            {otherId.replace(/^domain:/, "")}
+          <span className="shrink-0 font-mono text-xs" translate="no">
+            {otherId}
           </span>
         )}
         <span
@@ -756,5 +747,36 @@ function ConnectionsCard({
       {downstream.map((e) => row(e, "out"))}
       {upstream.map((e) => row(e, "in"))}
     </Container>
+  )
+}
+
+function RollBackButton({
+  service,
+  rollback,
+  planner,
+  gate,
+}: {
+  service: Service
+  rollback: Schemas.PlanRequest
+  planner: ReturnType<typeof usePlanner>
+  gate: Gate
+}) {
+  const t = useT()
+  return (
+    <GateTip gate={gate}>
+      <Button
+        variant="outline"
+        size="sm"
+        onClick={() =>
+          void planner.plan({
+            title: t("rollout.rollBack", service.name),
+            changes: rollback.changes,
+            service: { kind: service.kind, name: service.name },
+          })
+        }
+      >
+        {t("rollout.rollBackButton")}
+      </Button>
+    </GateTip>
   )
 }

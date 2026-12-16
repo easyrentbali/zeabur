@@ -15,13 +15,18 @@ use zeabur_model::{ConfigReload, WorkloadKind, WorkloadRef};
 
 use crate::json::{pointer, remove, replace, test};
 use crate::plan::{ErrorKind, PlanError, Planner, error, workload_json, workload_target};
-use crate::project::{set_key, shown, steps};
+use crate::project::set_key;
 
 #[expect(
     clippy::multiple_inherent_impl,
     reason = "the planner's change kinds are split across modules by area"
 )]
 impl Planner<'_> {
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn config_reload(
         &mut self,
         reference: &WorkloadRef,
@@ -67,11 +72,6 @@ impl Planner<'_> {
                 ),
             ));
         }
-        self.claim(
-            index,
-            &steps("annotations", ConfigReload::AUTO),
-            &shown("annotations", ConfigReload::AUTO),
-        )?;
         self.impact.insert(reference.clone());
         let operations = match (before, enabled) {
             (Some(before), true) => {

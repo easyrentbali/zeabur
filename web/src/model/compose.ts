@@ -1,11 +1,12 @@
 // A Docker Compose file, as the server reads it (`POST /projects/{p}/compose`), turned into the
-// objects the "Docker image" and database forms create, in one plan.
+// changes the "Docker image" and database forms send, in one plan.
 import type { Schemas } from "@/api/client"
 import { pendingDatabase, variablesFor, type Connectable } from "@/model/connect"
+import type { AppTemplate } from "@/model/app-templates"
 import {
   createDatabase,
   newDatabase,
-  versions,
+  versionChoices,
   type Engine,
   type NewDatabase,
 } from "@/model/databases"
@@ -17,13 +18,14 @@ import {
   type NewObjectStorage,
 } from "@/model/object-storage"
 import {
-  imageObjects,
+  createImageService,
   newImageService,
   suggestedHost,
   type DomainSettings,
   type ImageService,
   type ServiceVariable,
 } from "@/model/image-service"
+import type { ProviderState } from "@/lib/status"
 
 type Change = Schemas.Change
 export type Conversion = Schemas.Conversion
@@ -60,7 +62,7 @@ export type KeptReason = "notInstalled" | "unknown" | "role"
 /** For each service with a counterpart: what Zeabur can create, or why not. */
 export function managedOffer(
   service: ComposeService,
-  operators: Partial<Record<Managed, Schemas.ProviderState>>,
+  operators: Partial<Record<Managed, ProviderState>>,
   mayCreate: (engine: Managed) => boolean,
 ): { engine: Managed } | { kept: KeptReason } | undefined {
   if (!service.counterpart || !service.image) return undefined
@@ -77,7 +79,11 @@ export interface ComposeContext {
   /** Which parts of a service the person's rights allow (`imageOptions`). */
   options: { port: boolean; publicUrl: boolean; secrets: boolean; volume: boolean }
   nodes: number
+  /** The catalogue templates Zeabur offers, which some engines are created from. */
+  templates: readonly AppTemplate[]
 }
+
+type Place = Pick<ComposeContext, "project" | "nodes" | "templates">
 
 export interface ComposeChoices {
   /** Services made by an operator, by name; the others run their image. */
@@ -87,14 +93,22 @@ export interface ComposeChoices {
 }
 
 /** The version label for the Compose image's tag, when the form offers it. */
-function versionOf(engine: Engine, image: string): string | undefined {
+function versionOf(
+  engine: Engine,
+  image: string,
+  templates: readonly AppTemplate[],
+): string | undefined {
   const tag = image.split("@")[0]?.split("/").at(-1)?.split(":")[1] ?? ""
-  return versions[engine].find((v) => tag === v.label || tag.startsWith(`${v.label}.`))?.label
+  return versionChoices(engine, templates).find((v) => tag === v || tag.startsWith(`${v}.`))
 }
 
-function managedForm(service: ComposeService, engine: Engine, nodes: number): NewDatabase {
-  const form = newDatabase(engine, nodes)
-  const version = versionOf(engine, service.image ?? "")
+function managedForm(
+  service: ComposeService,
+  engine: Engine,
+  { nodes, templates }: Pick<ComposeContext, "nodes" | "templates">,
+): NewDatabase {
+  const form = newDatabase(engine, nodes, templates)
+  const version = versionOf(engine, service.image ?? "", templates)
   return { ...form, name: service.name, ...(version ? { version } : {}) }
 }
 
@@ -109,7 +123,7 @@ const urlVariables = (v: Variable, database: Connectable): ServiceVariable[] =>
       edit.valueFrom
         ? {
             name: edit.name,
-            from: { secret: edit.valueFrom.secretName ?? "", key: edit.valueFrom.key ?? "" },
+            valueFrom: { secretName: edit.valueFrom.secretName, key: edit.valueFrom.key },
           }
         : { name: edit.name, value: edit.value ?? "", expands: true },
   )
@@ -133,13 +147,18 @@ const REWRITE: Record<
 > = {
   url: (v, database) => (database.engine === "s3" ? s3Url : urlVariables)(v, database),
   host: (v, database) => [{ name: v.name, value: withPort(database, v.value) }],
-  password: (v, _, app) => [{ name: v.name, from: { secret: app.secret, key: app.passwordKey } }],
+  password: (v, _, app) => [
+    { name: v.name, valueFrom: { secretName: app.secretName, key: app.passwordKey } },
+  ],
   user: (v, database, app) =>
     database.engine === "s3"
       ? [
           {
             name: v.name,
-            from: { secret: app.secret, key: database.connection.usernameKey ?? "accessKey" },
+            valueFrom: {
+              secretName: app.secretName,
+              key: database.connection.usernameKey ?? "accessKey",
+            },
           },
         ]
       : [{ name: v.name, value: app.username ?? v.value }],
@@ -177,8 +196,16 @@ function bucketsOf(conversion: Conversion, store: ComposeService): string[] {
   return [...new Set([...own, ...named])].filter((b) => !bucketProblem(b, []))
 }
 
-function storeForm(conversion: Conversion, service: ComposeService): NewObjectStorage {
-  return { ...newObjectStorage(), name: service.name, buckets: bucketsOf(conversion, service) }
+function storeForm(
+  conversion: Conversion,
+  service: ComposeService,
+  templates: readonly AppTemplate[],
+): NewObjectStorage {
+  return {
+    ...newObjectStorage(templates),
+    name: service.name,
+    buckets: bucketsOf(conversion, service),
+  }
 }
 
 /** How a service an operator makes differs from its Compose service. */
@@ -195,16 +222,16 @@ function managedTarget(
   conversion: Conversion,
   service: ComposeService,
   engine: Managed,
-  { project, nodes }: Pick<ComposeContext, "project" | "nodes">,
+  { project, nodes, templates }: Place,
 ) {
   if (engine === "objectStorage") {
-    const form = storeForm(conversion, service)
+    const form = storeForm(conversion, service, templates)
     const port = pendingObjectStorage(form, project).connection.port
     return { port, storage: form.storage, members: 1, version: undefined }
   }
-  const form = managedForm(service, engine, nodes)
+  const form = managedForm(service, engine, { nodes, templates })
   const port = pendingDatabase(form, project).connection.port
-  const version = versionOf(engine, service.image ?? "") ? undefined : form.version
+  const version = versionOf(engine, service.image ?? "", templates) ? undefined : form.version
   return { port, storage: form.storage, members: form.members, version }
 }
 
@@ -213,7 +240,7 @@ export function differences(
   conversion: Conversion,
   service: ComposeService,
   engine: Managed,
-  context: Pick<ComposeContext, "project" | "nodes">,
+  context: Place,
 ): Difference[] {
   const target = managedTarget(conversion, service, engine, context)
   const out: Difference[] = []
@@ -246,16 +273,16 @@ export function composeChanges(
     const engine = service.counterpart ? ENGINE[service.counterpart] : undefined
     if (!engine || !choices.managed.has(service.name)) continue
     if (engine === "objectStorage") {
-      const form = storeForm(conversion, service)
+      const form = storeForm(conversion, service, context.templates)
       databases.set(service.name, {
         changes: createObjectStorage(form),
         connection: pendingObjectStorage(form, context.project),
       })
       continue
     }
-    const form = managedForm(service, engine, context.nodes)
+    const form = managedForm(service, engine, context)
     databases.set(service.name, {
-      changes: createDatabase(form),
+      changes: createDatabase(form, context.templates),
       connection: pendingDatabase(form, context.project),
     })
   }
@@ -274,12 +301,7 @@ export function composeChanges(
     )
     const hosts = service.dependsOn.flatMap((d) => reach(d) ?? [])
     if (hosts.length > 0) form.waitFor = { hosts, image: conversion.waitImage }
-    changes.push(
-      ...imageObjects(form, context.domains).map((object): Change => ({
-        op: "create",
-        object: object as Record<string, never>,
-      })),
-    )
+    changes.push(...createImageService(form))
   }
   return changes
 }

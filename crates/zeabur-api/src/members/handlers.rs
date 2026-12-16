@@ -1,22 +1,23 @@
 //! `/api/v1/members`: everyone who can sign in, invitations, setup links and removals.
 
-use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use zeabur_core::message::Message;
-use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::{Denied, Kind, Problem};
+use zeabur_identity_api::credential::Credential;
 use zeabur_kube::{Cluster, Preconditions, WriteBody, WriteRequest};
 
 use super::directory::{
-    CredentialObject, Directory, IdentityKind, MembersView, SetupLinks, can_manage, request,
+    Directory, IdentityKind, MembersView, Named, SetupLinks, can_manage, is_passkey, request,
     setup_links,
 };
 use super::writes::{
     RESET_SECONDS, SetupLinkRequest, SetupLinkView, clear, delete, issue, refuse, target,
     user_object,
 };
-use super::{USER_PREFIX, access};
-use crate::error::{ApiError, read_problem};
+use super::{USER_PREFIX, access, tokens};
+use crate::error::{ApiError, Problems, list_read, list_read_of_key, read_problem};
+use crate::extract::{Json, Path};
 use crate::handlers::{AppState, Person};
 
 /// The problem when Zeabur Identity is not installed.
@@ -66,40 +67,99 @@ fn no_member(username: &str) -> ApiError {
     ))
 }
 
+/// The reads of `GET /members` that decide whether the page opens: any of Identity's kinds, or
+/// the bindings and ServiceAccounts that API tokens are, which work without Zeabur Identity.
+fn reads(namespace: &str) -> Vec<Denied> {
+    use super::directory::IdentityKind;
+    [
+        IdentityKind::User,
+        IdentityKind::Credential,
+        IdentityKind::Invitation,
+        IdentityKind::Grant,
+    ]
+    .map(|kind| list_read(super::GROUP, kind.plural(), Some(namespace)))
+    .into_iter()
+    .chain([list_read_of_key(&access::key()), tokens::read()])
+    .collect()
+}
+
+/// Whether the person may open Members: see [`crate::head`].
+#[utoipa::path(head, path = "/api/v1/members", tag = "members", operation_id = "checkMembers", responses((status = 200, description = "The person may open the page."), (status = 403, description = "None of its reads is allowed."), (status = 503, description = "Whether it is allowed could not be checked.")))]
+pub(crate) async fn head(State(state): State<AppState>, Person(cluster): Person) -> StatusCode {
+    crate::head::status(cluster.as_ref(), &reads(&state.settings.identity.namespace)).await
+}
+
 /// Everyone who can sign in, and the setup links waiting to be used.
 #[utoipa::path(get, path = "/api/v1/members", tag = "members", operation_id = "listMembers",
     responses((status = 200, body = MembersView),
-              (status = 401, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+              Problems<401>,
+              Problems<403>))]
 pub(crate) async fn list(
     State(state): State<AppState>,
     Person(cluster): Person,
 ) -> Result<Json<MembersView>, ApiError> {
     let identity = &state.settings.identity;
     let namespace = identity.namespace.as_str();
-    let (directory, you, links, can, bindings) = futures_util::join!(
+    crate::head::require(cluster.as_ref(), &reads(namespace), "the members").await?;
+    let (directory, you, links, can, can_tokens, bindings) = futures_util::join!(
         Directory::load(cluster.as_ref(), namespace),
         you(cluster.as_ref()),
         setup_links(cluster.as_ref(), identity),
         can_manage(cluster.as_ref(), namespace),
+        tokens::can_manage(cluster.as_ref()),
         access::read(cluster.as_ref()),
     );
-    let Some(mut directory) = directory? else {
-        return Ok(Json(MembersView::not_installed(links, can)));
-    };
+    let mut found = Access::default();
     match bindings {
         Ok(bindings) => {
-            directory.projects = Some(access::grants_by_member(&bindings.unwrap_or_default()));
+            let bindings = bindings.unwrap_or_default();
+            found.projects = Some(access::grants_by_member(&bindings));
+            match tokens::list(cluster.as_ref(), &bindings).await {
+                Ok(listed) => found.api_tokens = listed,
+                Err(error) => {
+                    if let Ok(refused) = error.into_unreadable(&tokens::key()) {
+                        found.unreadable.push(refused.into());
+                    }
+                }
+            }
         }
         Err(error) => {
             if let Ok(refused) = error.into_unreadable(&access::key()) {
-                directory.unreadable.push(refused.into());
+                found.unreadable.push(refused.into());
             }
         }
     }
-    let mut view = directory.view(namespace, Some(&you), (state.clock)(), links, can);
-    view.project_roles = identity.project_roles;
+    // API tokens are plain ServiceAccounts: they work without Zeabur Identity.
+    let Some(mut directory) = directory? else {
+        let mut view = MembersView::not_installed(links, can);
+        view.project_roles = identity.project_roles;
+        view.api_tokens = found.api_tokens;
+        view.can_manage_tokens = can_tokens;
+        view.errors = found.unreadable;
+        return Ok(Json(view));
+    };
+    directory.projects = found.projects;
+    directory.errors.extend(found.unreadable);
+    let mut view = directory.view(
+        namespace,
+        Some(&you),
+        (state.clock)(),
+        links,
+        can,
+        identity.project_roles,
+    )?;
+    view.api_tokens = found.api_tokens;
+    view.can_manage_tokens = can_tokens;
     Ok(Json(view))
+}
+
+/// Roles in projects and API tokens, read from the bindings whether Zeabur Identity is installed
+/// or not.
+#[derive(Default)]
+struct Access {
+    projects: Option<std::collections::BTreeMap<String, Vec<access::ProjectGrant>>>,
+    api_tokens: Vec<tokens::ApiTokenView>,
+    unreadable: Vec<zeabur_core::problem::Status>,
 }
 
 /// Revokes a setup link that has not been used. One already used or expired is gone already.
@@ -107,7 +167,7 @@ pub(crate) async fn list(
     operation_id = "revokeInvitation",
     params(("name" = String, Path, description = "The `Invitation` object's name")),
     responses((status = 204),
-              (status = 403, body = Problem, content_type = PROBLEM)))]
+              Problems<403>))]
 pub(crate) async fn revoke_invitation(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -135,9 +195,9 @@ pub(crate) async fn revoke_invitation(
     operation_id = "createSetupLink", request_body = SetupLinkRequest,
     params(("username" = String, Path, description = "The member's user name")),
     responses((status = 201, body = SetupLinkView),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn setup_link(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -185,12 +245,12 @@ pub(crate) async fn setup_link(
 /// The rule for removing a credential of `username` as `you`: never your own last passkey.
 pub(crate) fn check_removal(
     directory: &Directory,
-    credential: &CredentialObject,
+    credential: &Credential,
     you: &str,
 ) -> Result<(), ApiError> {
     let owner = &credential.spec.user;
     let own = you == format!("{USER_PREFIX}{owner}");
-    if own && credential.spec.kind == "Passkey" && directory.passkeys_of(owner) <= 1 {
+    if own && is_passkey(credential) && directory.passkeys_of(owner) <= 1 {
         return Err(refuse(
             "This is your only passkey, so removing it could lock you out.",
             "Add another passkey first, then remove this one.",
@@ -205,7 +265,7 @@ pub(crate) fn credential<'a>(
     directory: &'a Directory,
     username: &str,
     id: &str,
-) -> Result<&'a CredentialObject, ApiError> {
+) -> Result<&'a Credential, ApiError> {
     directory
         .credentials
         .iter()
@@ -225,9 +285,9 @@ pub(crate) fn credential<'a>(
     params(("username" = String, Path, description = "The member's user name"),
            ("id" = String, Path, description = "The `Credential` object's name")),
     responses((status = 204),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn remove_passkey(
     State(state): State<AppState>,
     Person(cluster): Person,
@@ -246,10 +306,7 @@ pub(crate) async fn remove_passkey(
 }
 
 impl MembersView {
-    fn not_installed(
-        setup_links: SetupLinks,
-        can_manage: crate::projects::namespace::Permission,
-    ) -> Self {
+    fn not_installed(setup_links: SetupLinks, can_manage: zeabur_model::AccessReview) -> Self {
         Self {
             id: "members".to_owned(),
             installed: false,
@@ -258,16 +315,20 @@ impl MembersView {
             setup_links,
             can_manage,
             project_roles: false,
-            unreadable: Vec::new(),
+            assignable_roles: access::ProjectRole::ALL.to_vec(),
+            default_role: access::ProjectRole::DEFAULT,
+            api_tokens: Vec::new(),
+            can_manage_tokens: zeabur_model::AccessReview::default(),
+            errors: Vec::new(),
         }
     }
 }
 
 impl SetupLinkView {
-    pub(crate) fn new(
+    pub(crate) const fn new(
         url: String,
         username: String,
-        expires_at: i64,
+        expires_at: zeabur_kube::k8s_openapi::jiff::Timestamp,
         name: String,
         created_member: bool,
         reset: bool,
@@ -275,8 +336,7 @@ impl SetupLinkView {
         Self {
             url,
             username,
-            expires_at: zeabur_kube::k8s_openapi::jiff::Timestamp::from_second(expires_at)
-                .map_or_default(|t| t.to_string()),
+            expires_at,
             name,
             created_member,
             reset,

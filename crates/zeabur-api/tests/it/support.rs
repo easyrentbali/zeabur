@@ -1,20 +1,41 @@
 //! [`TestApi`]: the API over an in-memory cluster, with what a test changes from the defaults.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::http::request::Parts;
 use secrecy::SecretString;
 use zeabur_api::access::{ClusterAccess, Handoff, SingleCluster};
+pub(crate) use zeabur_api::cluster::catalog::Fixture as FixtureCatalog;
 use zeabur_api::images::Inspector;
-use zeabur_api::plan_token::PlanKey;
+use zeabur_api::sealing::PlanKey;
 use zeabur_api::services::proxy::ZeaburProxy;
+use zeabur_api::used::Used;
 use zeabur_api::{Options, Settings};
 use zeabur_core::problem::Problem;
 use zeabur_kube::Cluster;
 use zeabur_kube::k8s_openapi::jiff::{SignedDuration, Timestamp};
+use zeabur_telemetry::Feature;
+
+/// The features a test's API reported.
+pub(crate) type Seen = Arc<Mutex<Vec<Feature>>>;
+
+/// A `used` callback and what it was given.
+pub(crate) fn recorder() -> (Used, Seen) {
+    let seen = Seen::default();
+    let log = Arc::clone(&seen);
+    (
+        Arc::new(move |feature| log.lock().unwrap().push(feature)),
+        seen,
+    )
+}
+
+/// What `seen` holds now.
+pub(crate) fn taken(seen: &Seen) -> Vec<Feature> {
+    seen.lock().unwrap().clone()
+}
 
 /// The API over one cluster, as one person, with [`Options::default`] but for each `with_*`.
 pub(crate) struct TestApi {
@@ -28,7 +49,10 @@ impl TestApi {
         Self {
             cluster: Arc::new(cluster.clone()),
             token: None,
-            options: Options::default(),
+            options: Options {
+                catalog: Some(Arc::new(FixtureCatalog::default())),
+                ..Options::default()
+            },
         }
     }
 
@@ -61,6 +85,14 @@ impl TestApi {
         self
     }
 
+    pub(crate) fn with_store_http(
+        mut self,
+        http: Arc<dyn zeabur_api::services::direct::ServiceHttp>,
+    ) -> Self {
+        self.options.store_http = Some(http);
+        self
+    }
+
     pub(crate) fn with_zeabur_proxy(mut self, proxy: Arc<dyn ZeaburProxy>) -> Self {
         self.options.zeabur_proxy = Some(proxy);
         self
@@ -84,6 +116,26 @@ impl TestApi {
     /// The issuer's page for sign-in methods is `url`.
     pub(crate) fn with_sign_in(mut self, url: Option<&str>) -> Self {
         self.options.sign_in = Arc::new(zeabur_api::account::Fixed(url.map(str::to_owned)));
+        self
+    }
+
+    /// `used` receives each feature a successful write used.
+    pub(crate) fn with_used(mut self, used: Used) -> Self {
+        self.options.used = Some(used);
+        self
+    }
+
+    /// What happens to each change of one Deployment goes to `changes`.
+    pub(crate) fn with_changes(mut self, changes: zeabur_api::measure::Changes) -> Self {
+        self.options.changes = Some(changes);
+        self
+    }
+
+    pub(crate) fn with_catalog(
+        mut self,
+        fetch: Arc<dyn zeabur_api::cluster::catalog::Fetch>,
+    ) -> Self {
+        self.options.catalog = Some(fetch);
         self
     }
 
@@ -115,6 +167,52 @@ impl ClusterAccess for Signed {
         Some(Handoff {
             token: zeabur_kube::UserToken::new(SecretString::from(self.token)).unwrap(),
             expires_at: (self.clock)() + SignedDuration::from_mins(10),
+        })
+    }
+}
+
+/// The templates of [`FixtureCatalog`] Zeabur offers.
+pub(crate) fn fixture_templates() -> zeabur_catalog::Catalog {
+    zeabur_catalog::Catalog::new(&zeabur_catalog::api::fixture().unwrap()).0
+}
+
+/// Zeabur Catalog v0.7.0 with one component and no templates: Velero's file, that provides the
+/// registry `host` with its CA in the `ca.crt` of the Secret `zot/zot-tls`.
+pub(crate) struct RegistryCatalog {
+    pub(crate) host: String,
+}
+
+impl zeabur_api::cluster::catalog::Fetch for RegistryCatalog {
+    fn get(
+        &self,
+        url: String,
+        _etag: Option<String>,
+    ) -> futures_util::future::BoxFuture<'_, Result<zeabur_api::cluster::catalog::Fetched, String>>
+    {
+        Box::pin(async move {
+            let bytes = if url.ends_with("/catalog.json") {
+                let mut index: serde_json::Value = serde_json::from_slice(
+                    &zeabur_catalog::api::fixture_file("catalog.json").unwrap(),
+                )
+                .unwrap();
+                index["components"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|c| c["id"] == "velero");
+                index["templates"] = serde_json::json!([]);
+                serde_json::to_vec(&index).unwrap()
+            } else {
+                let mut file: serde_json::Value = serde_json::from_slice(
+                    &zeabur_catalog::api::fixture_file("components/velero.json").unwrap(),
+                )
+                .unwrap();
+                file["declaration"]["provides"]["registry"] = serde_json::json!({
+                    "host": self.host,
+                    "caSecretRef": {"name": "zot-tls", "key": "ca.crt", "namespace": "zot"},
+                });
+                serde_json::to_vec(&file).unwrap()
+            };
+            Ok(zeabur_api::cluster::catalog::Fetched::Body { bytes, etag: None })
         })
     }
 }
