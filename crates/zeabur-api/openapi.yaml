@@ -9477,6 +9477,11 @@ components:
       type: object
       description: Where a workload is listed.
       properties:
+        displayName:
+          type:
+          - string
+          - "null"
+          description: The validated display-name annotation, without changing the workload identity.
         group:
           type:
           - string
@@ -14619,6 +14624,13 @@ components:
           description: |-
             Something of it other than its CRDs is on the cluster. A removal keeps the CRDs, so CRDs
             alone are what is left of a component, not a component that works.
+        runtimeImages:
+          type: array
+          items:
+            $ref: "#/components/schemas/RuntimeImage"
+          description: >-
+            Configured workload images; separate from chart versions and chart upgrade
+            comparisons.
         source:
           $ref: "#/components/schemas/InstallSource"
           description: How it was installed.
@@ -16572,6 +16584,11 @@ components:
               The kubelet's filesystem (`nodefs`), where pods' logs, writable layers and `emptyDir`
               volumes live, from the metrics store; absent when the store has no value for this node.
           - type: "null"
+        displayName:
+          type:
+          - string
+          - "null"
+          description: The human-readable `erb.easyrentbali.com/display-name` annotation, when set.
         id:
           type: string
           description: "`cluster/nodes/<name>`."
@@ -21762,6 +21779,37 @@ components:
           description: |-
             Newest first. A report keeps its newest alerts only (100 when Zeabur Catalog installs
             Falco), so older ones may be gone.
+    RuntimeImage:
+      type: object
+      description: >-
+        A configured workload image and its version tag. Digest-only images stay
+        explicitly pinned.
+      required:
+      - workload
+      - container
+      - image
+      properties:
+        container:
+          type: string
+          description: Container name.
+        image:
+          type: string
+          description: Full image reference, including any immutable digest.
+        version:
+          type:
+          - string
+          - "null"
+          description: Version tag if it is a version; absent for digest-only or unversioned tags.
+        versionSource:
+          type:
+          - string
+          - "null"
+          description: >-
+            image-tag or workload-app-version (the latter only for a single-container
+            workload).
+        workload:
+          type: string
+          description: Kind/namespace/name of the workload template this reference came from.
     S3Destination:
       type: object
       description: One S3 destination, without its keys.

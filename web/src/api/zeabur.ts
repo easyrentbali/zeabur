@@ -3352,6 +3352,28 @@ export type Component = {
 }
 
 /**
+ * A configured workload image and its version tag. Digest-only images stay explicitly pinned.
+ */
+export type RuntimeImage = {
+  /** Container name. */
+  container: string
+  /** Full image reference, including any immutable digest. */
+  image: string
+  /**
+   * Version tag if it is a version; absent for digest-only or unversioned tags.
+   * @nullable
+   */
+  version?: string | null
+  /**
+   * image-tag or workload-app-version (the latter only for a single-container workload).
+   * @nullable
+   */
+  versionSource?: string | null
+  /** Kind/namespace/name of the workload template this reference came from. */
+  workload: string
+}
+
+/**
  * How a component was installed.
  */
 export type InstallSource = (typeof InstallSource)[keyof typeof InstallSource]
@@ -3411,6 +3433,8 @@ export type Installation = {
    * alone are what is left of a component, not a component that works.
    */
   running: boolean
+  /** Configured workload images; separate from chart versions and chart upgrade comparisons. */
+  runtimeImages?: RuntimeImage[]
   /** How it was installed. */
   source: InstallSource
   /**
@@ -3666,6 +3690,11 @@ export type ClaimStorage = {
  * Where a workload is listed.
  */
 export type Classification = {
+  /**
+   * The validated display-name annotation, without changing the workload identity.
+   * @nullable
+   */
+  displayName?: string | null
   /**
    * The group the group label (`zeabur.com/group`) names, else `app.kubernetes.io/part-of`.
    * None when neither is set, or when the group label is empty.
@@ -9453,6 +9482,11 @@ export type NodeView = {
    */
   createdAt?: string | null
   disk?: DiskUsage | null
+  /**
+   * The human-readable `erb.easyrentbali.com/display-name` annotation, when set.
+   * @nullable
+   */
+  displayName?: string | null
   /** `cluster/nodes/<name>`. */
   id: string
   /** What is wrong with it, worst first. */
