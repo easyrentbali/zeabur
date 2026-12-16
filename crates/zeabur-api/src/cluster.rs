@@ -930,7 +930,7 @@ mod tests {
         let view = serde_json::to_value(node_view(&node)).unwrap();
         assert_eq!(view["displayName"], "HDZ-NL-worker-1");
         assert_eq!(view["name"], "hostdzire-worker-1");
-        assert_eq!(view["id"], "nodes/hostdzire-worker-1");
+        assert_eq!(view["id"], "cluster/nodes/hostdzire-worker-1");
         assert_eq!(view["origin"]["name"], "hostdzire-worker-1");
     }
 

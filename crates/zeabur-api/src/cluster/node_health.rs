@@ -378,6 +378,7 @@ mod tests {
             id: format!("cluster/nodes/{name}"),
             origin: ObjectReference::complete("v1", "Node", None, name),
             name: name.to_owned(),
+            display_name: None,
             roles: Vec::new(),
             readiness: Readiness {
                 status: Status::Current,
