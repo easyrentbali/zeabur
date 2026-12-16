@@ -1,4 +1,5 @@
 import type { Schemas } from "@/api/client"
+import { rules } from "@/api/rules"
 import type { PublicRoute } from "@/model/service"
 
 /** Distinct host names, and how many of them serve plain HTTP. */
@@ -25,23 +26,13 @@ export function filterRoutes(routes: PublicRoute[], query: string): PublicRoute[
 
 type DomainCheck = Schemas.DomainCheck
 
-export interface DnsRecord {
-  type: "A" | "AAAA" | "CNAME"
+export interface DnsRecord extends Schemas.DnsRecord {
   name: string
-  value: string
 }
 
-const isIp = (address: string) => /^\d{1,3}(\.\d{1,3}){3}$/.test(address) || address.includes(":")
-
-/** The records that send `name` to `target`: an A or AAAA record per address, or one CNAME to
- * the first host name, since a name with a CNAME can have no other record. */
-export function recordsFor(name: string, target: readonly string[]): DnsRecord[] {
-  const ips = target.filter(isIp)
-  if (ips.length > 0)
-    return ips.map((value) => ({ type: value.includes(":") ? "AAAA" : "A", name, value }))
-  const host = target[0]
-  return host ? [{ type: "CNAME", name, value: host }] : []
-}
+/** The records the server says a domain should have, for `name`, in their order. */
+export const recordsFor = (name: string, records: readonly Schemas.DnsRecord[]): DnsRecord[] =>
+  records.map((record) => ({ ...record, name }))
 
 /** The wildcard of a suffix that covers `host`: one label under it, as a DNS wildcard matches. */
 export function wildcardFor(host: string, suffixes: readonly string[] = []): string | undefined {
@@ -53,44 +44,42 @@ export function wildcardFor(host: string, suffixes: readonly string[] = []): str
 }
 
 /** sslip.io and nip.io names resolve to the address they carry, with no record to add. */
-export const isSslip = (host: string) => /\.(sslip|nip)\.io$/.test(host)
-
-/** The sslip.io suffix for `address`: dashes, so URLs under it stay one label deep. */
-export const sslipSuffix = (address: string) => `${address.replaceAll(/[.:]/g, "-")}.sslip.io`
-
-/** Let's Encrypt refused for its rate limit, in cert-manager's words. */
-export const rateLimited = (message?: string | null) =>
-  Boolean(message && /rateLimited|too many (new )?(certificates|orders)/i.test(message))
+export const isSslip = (host: string) => new RegExp(rules.SslipName.pattern).test(host)
 
 /** What a domain's DNS needs, Vercel-style: fine, or the records to add and why. */
 export type DnsSetup =
   | { as: "valid" }
   | { as: "missing"; records: DnsRecord[] }
   | { as: "elsewhere"; records: DnsRecord[]; resolved: string[] }
+  | { as: "name"; resolved: string[] }
   | { as: "unknown"; records: DnsRecord[] }
 
 export function dnsSetup(host: string, check: DomainCheck, suffixes?: readonly string[]): DnsSetup {
   if (check.dns === "pointsHere") return { as: "valid" }
-  const records = recordsFor(wildcardFor(host, suffixes) ?? host, check.target)
+  if (check.readAsAddress && check.dns === "elsewhere")
+    return { as: "name", resolved: check.resolved ?? [] }
+  const records = recordsFor(wildcardFor(host, suffixes) ?? host, check.records)
   if (check.dns === "missing") return { as: "missing", records }
   if (check.dns === "elsewhere") return { as: "elsewhere", records, resolved: check.resolved ?? [] }
   return { as: "unknown", records }
 }
 
-/** Valid only when DNS points here and the certificate, if any, is issued or not cert-manager's;
- * invalid when a record is missing or issuing failed. Another address may be a CDN in front. */
-export function configuration(
-  check: DomainCheck,
-): "valid" | "invalid" | "pending" | "elsewhere" | "unknown" {
-  const certificate = check.certificate?.state
-  if (check.dns === "missing" || certificate === "failed") return "invalid"
-  if (certificate === "issuing") return "pending"
-  if (check.dns === "pointsHere") return "valid"
-  return check.dns === "elsewhere" ? "elsewhere" : "unknown"
+export const isGateway = (route: Schemas.Route) => route.origin.kind === "HTTPRoute"
+
+export const servedByTraefik = (route: Schemas.Route) =>
+  !route.class || route.class.includes("traefik")
+
+/** The route, if its access settings can be read: on an Ingress, redirects and passwords are
+ * Traefik middlewares, which only an Ingress that Traefik serves can list. An HTTPRoute redirects
+ * with a filter. */
+export function withAccess(route?: Schemas.Route): Schemas.Route | undefined {
+  return route && (isGateway(route) || servedByTraefik(route)) ? route : undefined
 }
 
-/** Whether a domain has something to do: a record to set or a certificate not issued yet. */
-export const needsSetup = (check: DomainCheck) =>
-  check.dns !== "pointsHere" ||
-  check.certificate?.state === "failed" ||
-  check.certificate?.state === "issuing"
+/** A Traefik Middleware of the project, as the object reader addresses it. */
+export const middlewareAddress = (name: string) => ({
+  group: "traefik.io",
+  version: "v1alpha1",
+  resource: "middlewares",
+  name,
+})

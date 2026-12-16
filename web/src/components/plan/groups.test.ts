@@ -5,16 +5,18 @@ import { describe, undoTitle } from "@/components/plan/describe"
 import { bounded, editGroups, outcomeGroups, segments } from "@/components/plan/groups"
 import { translator, type Translate } from "@/i18n"
 import { en } from "@/i18n/en"
-import type { Pods, PodsOf } from "@/model/risk"
+import type { Pods, PodsOf } from "@/model/undo"
+import { plannedObject } from "@/test/fixtures"
 
 const show = (value: unknown): string =>
   Array.isArray(value) ? `[${value.map(show).join(", ")}]` : String(value)
-const t = ((key: string, ...args: unknown[]) =>
-  args.length > 0 ? `${key}(${args.map(show).join(", ")})` : key) as unknown as Translate
+const t: Translate = (key, ...args: unknown[]) =>
+  args.length > 0 ? `${key}(${args.map(show).join(", ")})` : key
 const english = translator(en)
 
 type Plan = Pick<Schemas.PlanResponse, "objects" | "impact" | "warnings"> & {
   preview?: Schemas.Preview
+  risk?: Schemas.Risk
 }
 const api = { kind: "Deployment", name: "api" } as const
 
@@ -23,14 +25,13 @@ const object = (
   changes: Schemas.FieldChange[],
   over: Partial<Schemas.PlannedObject> = {},
 ) =>
-  ({
+  plannedObject({
     target: { apiVersion: "apps/v1", plural: "deployments", ...target },
     changes,
-    owners: [],
     beforeYaml: "kind: x",
     write: { type: "patch", operations: [] },
     ...over,
-  }) as unknown as Schemas.PlannedObject
+  })
 
 const env = (name: string, leaf: string) =>
   `spec.template.spec.containers[name=api].env[name=${name}].${leaf}`
@@ -59,11 +60,10 @@ const apiChanges: Schemas.FieldChange[] = [
 const preview = (over: Partial<Schemas.Preview> = {}): Schemas.Preview => ({
   rollouts: [],
   databases: [],
+  deletedDatabases: [],
   domains: [],
-  fit: { status: "notNeeded", pods: 0, cpuMillicores: 0, memoryBytes: 0 },
   dataLoss: [],
   removals: [],
-  unreadable: [],
   ...over,
 })
 
@@ -141,6 +141,15 @@ group("editGroups", () => {
     expect(groups[2]?.rows).toStrictEqual([
       { kind: "added", label: "Ingress", name: "shop", after: "plan.create", before: undefined },
     ])
+  })
+
+  test("an object of another kind, made whole, is named by its kind and not by `other fields`", () => {
+    const bucket = object({ kind: "ObjectBucketClaim", name: "media" }, [], {
+      beforeYaml: undefined,
+    })
+    const [group] = editGroups(t, plan({ objects: [bucket] }))
+    expect(group?.part).toBe("other")
+    expect(group?.kind).toBeTruthy()
   })
 
   test("a restart's annotation is no row", () => {
@@ -269,7 +278,6 @@ group("describe at 1, 5 and 45 changes", () => {
               replicas: 5,
             },
           ],
-          fit: { status: "fits", pods: 2, cpuMillicores: 0, memoryBytes: 0 },
         }),
       }),
       pods({ api: { desired: 3, ready: 3 } }),
@@ -280,7 +288,6 @@ group("describe at 1, 5 and 45 changes", () => {
       "plan.fact.added(45)",
       "plan.fact.replicas(3, 5)",
       "plan.fact.staysUp",
-      "plan.fact.fits",
     ])
     expect(d.edits?.map((g) => [g.part, g.rows.length])).toStrictEqual([
       ["variables", 45],
@@ -294,9 +301,14 @@ group("describe at 1, 5 and 45 changes", () => {
     const d = describe(
       t,
       { changes: names.map((name) => ({ op: "restart" as const, workload: workload(name) })) },
-      plan({ preview: preview({ rollouts }) }),
+      plan({
+        preview: preview({ rollouts }),
+        risk: {
+          level: "high",
+          reasons: [{ reason: "fewPods", workloads: names.slice(0, 27).map(workload) }],
+        },
+      }),
       pods(known),
-      ["fewPods"],
     )
     expect(d.lines).toStrictEqual([])
     expect(d.facts?.map((f) => f.text)).toStrictEqual([
@@ -316,7 +328,11 @@ group("describe at 1, 5 and 45 changes", () => {
       workload: workload(name),
       replicas: 0,
     }))
-    const d = describe(t, { changes }, plan(), pods(known), ["scaleToZero"])
+    const risk: Schemas.Risk = {
+      level: "high",
+      reasons: [{ reason: "scaleToZero", workloads: changes.map((c) => c.workload) }],
+    }
+    const d = describe(t, { changes }, plan({ risk }), pods(known))
     expect(d.action).toBe("action.pauseMany(45)")
     expect(d.risk).toStartWith("common.sentences([risk.scaleToZero(")
     expect(d.cost).toBe("common.sentences([plan.cost.undo])")
@@ -331,7 +347,6 @@ group("describe at 1, 5 and 45 changes", () => {
       { changes: [{ op: "restart", workload: db }] },
       plan(),
       pods({ db: { desired: 1, ready: 1 } }),
-      ["fewPods"],
       () => ["/data"],
     )
     expect(d.cost).toBe("common.sentences([plan.cost.dataStaysOne(db, common.list([/data]))])")

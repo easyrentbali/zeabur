@@ -4,11 +4,11 @@ import { useMutation, useQuery } from "@tanstack/react-query"
 
 import {
   applyClusterTools,
-  planClusterTools,
+  clusterToolsPlanQuery,
   refreshClusterTools,
   type ClusterToolsPlan,
 } from "@/api/cluster-tools"
-import { Exposed, PlanFrame, PlanWrites } from "@/components/cluster-plan"
+import { PlanDiffs, PlanFrame } from "@/components/cluster-plan"
 import { terminalLines } from "@/components/plan/describe"
 import { useT } from "@/i18n"
 
@@ -21,15 +21,9 @@ export function ClusterToolsDialog({
 }) {
   const t = useT()
   // Planning writes nothing, so it is a query.
-  const plan = useQuery({
-    queryKey: ["cluster-tools-plan"],
-    queryFn: ({ signal }) => planClusterTools(signal),
-    retry: false,
-    staleTime: Infinity,
-    gcTime: 0,
-  })
+  const plan = useQuery(clusterToolsPlanQuery)
   const apply = useMutation({
-    mutationFn: (token: string) => applyClusterTools(token),
+    mutationFn: (_planned: ClusterToolsPlan) => applyClusterTools(),
     onSuccess: (applied) => {
       refreshClusterTools()
       onClose()
@@ -55,16 +49,13 @@ function Planned({ plan }: { plan: ClusterToolsPlan }) {
   const t = useT()
   return (
     <>
-      {plan.exposed.length > 0 ? (
-        <Exposed namespace={plan.namespace} exposed={plan.exposed} />
-      ) : null}
       {plan.writes.length > 0 ? <p>{t("clusterTools.starts", plan.namespace)}</p> : null}
       <ul className="flex list-disc flex-col gap-1 pl-5">
         {terminalLines(t, plan).map((line) => (
           <li key={line}>{line}</li>
         ))}
       </ul>
-      {plan.writes.length > 0 ? <PlanWrites writes={plan.writes} /> : null}
+      {plan.writes.length > 0 ? <PlanDiffs writes={plan.writes} /> : null}
     </>
   )
 }

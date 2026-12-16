@@ -21,20 +21,23 @@
 //! [mongodump]: https://www.mongodb.com/docs/database-tools/mongodump/
 //! [mysqldump]: https://dev.mysql.com/doc/refman/8.4/en/mysqldump.html
 
+use std::sync::Arc;
+
 use axum::body::Body;
-use axum::extract::Path;
+use axum::extract::State;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse as _, Response};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use zeabur_core::message::Message;
-use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::{Kind, Problem};
 use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_kube::{Cluster, ClusterError, ClusterExt as _, ExecStream, ExitStatus};
-use zeabur_modules::databases::Database;
-use zeabur_modules::{mariadb_operator, moco, percona_mongodb};
+use zeabur_modules::databases::{Database, Engine, Objects, PROVIDERS};
+use zeabur_modules::moco;
 
-use crate::error::{ApiError, get_read, read_problem};
-use crate::handlers::Person;
+use crate::error::{ApiError, Problems, get_read, read_problem};
+use crate::extract::Path;
+use crate::handlers::{AppState, Person};
 use crate::pods::exec::{exec_refusal, exec_right};
 
 /// The most of a failed dump's standard error kept for the problem.
@@ -51,6 +54,10 @@ struct Dump {
     input: Option<Vec<u8>>,
     extension: &'static str,
 }
+
+/// Bash that escapes `\` and `"` in `$p`, for a value inside double quotes in an option or YAML
+/// file.
+const ESCAPE_QUOTED: &str = r#"p=${p//\\/\\\\}; p=${p//\"/\\\"};"#;
 
 const SYSTEM_SCHEMAS: &str = "'mysql','information_schema','performance_schema','sys'";
 
@@ -78,10 +85,10 @@ fn sql_dump(
     };
     let script = format!(
         "set -o pipefail\n{read}\
-         options() {{ printf '[client]\\nuser=%s\\npassword=\"%s\"\\nhost=127.0.0.1\\n' '{user}' \"${variable}\"; }}\n\
-         schemas=$({client} --defaults-extra-file=<(options) -N -B -e \"SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ({SYSTEM_SCHEMAS})\")\n\
-         if [ -z \"$schemas\" ]; then printf -- '-- No databases\\n' | gzip; exit 0; fi\n\
-         {dump} --defaults-extra-file=<(options) --single-transaction --quick --routines --triggers --events{extra} --databases $schemas | gzip\n"
+         options() {{ local p=\"${variable}\"; {ESCAPE_QUOTED} printf '[client]\\nuser=%s\\npassword=\"%s\"\\nhost=127.0.0.1\\n' '{user}' \"$p\"; }}\n\
+         mapfile -t schemas < <({client} --defaults-extra-file=<(options) -N -B -e \"SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ({SYSTEM_SCHEMAS})\")\n\
+         if [ \"${{#schemas[@]}}\" -eq 0 ]; then printf -- '-- No databases\\n' | gzip; exit 0; fi\n\
+         {dump} --defaults-extra-file=<(options) --single-transaction --quick --routines --triggers --events{extra} --databases -- \"${{schemas[@]}}\" | gzip\n"
     );
     vec!["bash".to_owned(), "-c".to_owned(), script]
 }
@@ -97,7 +104,7 @@ async fn plan(cluster: &dyn Cluster, project: &str, database: &Database) -> Resu
     };
     let name = &database.name;
     Ok(match database.engine {
-        zeabur_modules::databases::Engine::Postgresql => Dump {
+        Engine::Postgresql => Dump {
             pod: first(format!("{name}-1")),
             container: "postgres",
             command: vec![
@@ -111,21 +118,22 @@ async fn plan(cluster: &dyn Cluster, project: &str, database: &Database) -> Resu
             input: None,
             extension: "dump",
         },
-        zeabur_modules::databases::Engine::Mongodb => Dump {
+        Engine::Mongodb => Dump {
             pod: first(format!("{name}-rs0-0")),
             container: "mongod",
             command: vec![
                 "bash".to_owned(),
                 "-c".to_owned(),
-                "exec mongodump --quiet --archive --gzip --oplog --authenticationDatabase=admin \
-                 --username=\"$(cat /etc/users-secret/MONGODB_BACKUP_USER)\" \
-                 --config=<(printf 'password: \"%s\"\\n' \"$(cat /etc/users-secret/MONGODB_BACKUP_PASSWORD)\")"
-                    .to_owned(),
+                format!(
+                    "exec mongodump --quiet --archive --gzip --oplog --authenticationDatabase=admin \
+                     --username=\"$(cat /etc/users-secret/MONGODB_BACKUP_USER)\" \
+                     --config=<(p=$(cat /etc/users-secret/MONGODB_BACKUP_PASSWORD); {ESCAPE_QUOTED} printf 'password: \"%s\"\\n' \"$p\")"
+                ),
             ],
             input: None,
             extension: "archive.gz",
         },
-        zeabur_modules::databases::Engine::Mysql => {
+        Engine::Mysql => {
             let secret = &format!("moco-{name}");
             let values = cluster.reveal_secret(project, secret).await.map_err(|e| {
                 read_problem(
@@ -153,7 +161,7 @@ async fn plan(cluster: &dyn Cluster, project: &str, database: &Database) -> Resu
                 extension: "sql.gz",
             }
         }
-        zeabur_modules::databases::Engine::Mariadb => Dump {
+        Engine::Mariadb => Dump {
             pod: first(format!("{name}-0")),
             container: "mariadb",
             command: sql_dump(
@@ -166,8 +174,10 @@ async fn plan(cluster: &dyn Cluster, project: &str, database: &Database) -> Resu
             input: None,
             extension: "sql.gz",
         },
-        zeabur_modules::databases::Engine::Dragonfly => {
-            return Err(failed("Dragonfly has no dump to export; its snapshots are its backups."));
+        Engine::Dragonfly => {
+            return Err(failed(
+                "Dragonfly has no dump to export; its data is on its volume.",
+            ));
         }
     })
 }
@@ -178,29 +188,26 @@ fn failed(detail: &str) -> ApiError {
     ApiError::from(problem)
 }
 
-/// The database `name` of `engine`, read as the person.
+/// The database `name` of `engine`, read as the person, from the provider Zeabur manages it with.
 async fn find(
     cluster: &dyn Cluster,
     project: &str,
-    engine: &str,
+    engine: Engine,
     name: &str,
 ) -> Result<Database, ApiError> {
-    let read = match engine {
-        "postgresql" => &zeabur_modules::cloudnative_pg::CLUSTERS,
-        "mongodb" => &percona_mongodb::CLUSTERS,
-        "mysql" => &moco::CLUSTERS,
-        "mariadb" => &mariadb_operator::SERVERS,
-        _ => {
-            return Err(Problem::new(
-                Kind::NotFound,
-                format!("Zeabur cannot export a {engine} database."),
-            )
-            .into());
-        }
+    let not_found = || {
+        ApiError::from(Problem::new(
+            Kind::NotFound,
+            format!("Database {name} could not be found."),
+        ))
     };
-    let resource = read.resource();
+    let provider = PROVIDERS
+        .iter()
+        .find(|p| p.engine == engine && !p.unmanaged)
+        .ok_or_else(not_found)?;
+    let read = &provider.clusters;
     let object = cluster
-        .find_object(&resource, Some(project), name)
+        .find_object(&read.resource(), Some(project), name)
         .await
         .map_err(|e| {
             read_problem(
@@ -209,18 +216,9 @@ async fn find(
                 get_read(read.group, read.resource, Some(project), name),
             )
         })?
-        .ok_or_else(|| {
-            ApiError::from(Problem::new(
-                Kind::NotFound,
-                format!("Database {name} could not be found."),
-            ))
-        })?;
-    Ok(match engine {
-        "postgresql" => zeabur_modules::cloudnative_pg::database(project, &object, &[], &[], &[]),
-        "mongodb" => percona_mongodb::database(project, &object, &[]),
-        "mysql" => moco::database(project, &object, &[], &[]),
-        _ => mariadb_operator::database(project, &object, &[], &[]),
-    })
+        .ok_or_else(not_found)?;
+    (provider.database)(project, &object, &Objects::default())
+        .map_err(|error| ApiError::from(Problem::new(Kind::Invalid, error.to_string())))
 }
 
 fn exec_problem(error: ClusterError, project: &str, pod: &str) -> ApiError {
@@ -249,18 +247,19 @@ async fn drain(mut error: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>) -
 /// The database's dump, streamed as it is made.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/databases/{engine}/{name}/export", tag = "projects",
     operation_id = "exportDatabase",
-    params(("project" = String, Path, description = "The project's namespace"),
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace"),
            ("engine" = String, Path, description = "`postgresql`, `mongodb`, `mysql` or `mariadb`"),
            ("name" = String, Path, description = "The database")),
     responses((status = 200, description = "The dump's bytes", content_type = "application/octet-stream"),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM),
-              (status = 409, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>,
+              Problems<409>))]
 pub(crate) async fn export(
+    State(state): State<AppState>,
     Person(cluster): Person,
-    Path((project, engine, name)): Path<(String, String, String)>,
+    Path((project, engine, name)): Path<(String, Engine, String)>,
 ) -> Result<Response, ApiError> {
-    let database = find(cluster.as_ref(), &project, &engine, &name).await?;
+    let database = find(cluster.as_ref(), &project, engine, &name).await?;
     let dump = plan(cluster.as_ref(), &project, &database).await?;
     let ExecStream {
         mut input,
@@ -299,28 +298,37 @@ pub(crate) async fn export(
         });
     }
     first.truncate(n);
-    let state = (output, Some(first), Some(exit));
-    let body = futures_util::stream::unfold(state, |(mut output, first, exit)| async move {
-        if let Some(chunk) = first {
-            return Some((Ok(chunk), (output, None, exit)));
-        }
-        let exit = exit?;
-        let mut buffer = vec![0_u8; CHUNK];
-        match output.read(&mut buffer).await {
-            Ok(0) => match exit.await {
-                ExitStatus::Exited(0) => None,
-                ExitStatus::Exited(_) | ExitStatus::CommandNotFound | ExitStatus::Failed(_) => {
-                    Some((
-                        Err(std::io::Error::other("the dump failed")),
-                        (output, None, None),
-                    ))
-                }
-            },
-            Ok(n) => {
-                buffer.truncate(n);
-                Some((Ok(buffer), (output, None, Some(exit))))
+    let exported: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        crate::used::tell(&state, zeabur_telemetry::Feature::DatabaseExported);
+    });
+    let stream = (output, Some(first), Some(exit));
+    let body = futures_util::stream::unfold(stream, move |(mut output, first, exit)| {
+        let exported = Arc::clone(&exported);
+        async move {
+            if let Some(chunk) = first {
+                return Some((Ok(chunk), (output, None, exit)));
             }
-            Err(e) => Some((Err(e), (output, None, None))),
+            let exit = exit?;
+            let mut buffer = vec![0_u8; CHUNK];
+            match output.read(&mut buffer).await {
+                Ok(0) => match exit.await {
+                    ExitStatus::Exited(0) => {
+                        exported();
+                        None
+                    }
+                    ExitStatus::Exited(_) | ExitStatus::CommandNotFound | ExitStatus::Failed(_) => {
+                        Some((
+                            Err(std::io::Error::other("the dump failed")),
+                            (output, None, None),
+                        ))
+                    }
+                },
+                Ok(n) => {
+                    buffer.truncate(n);
+                    Some((Ok(buffer), (output, None, Some(exit))))
+                }
+                Err(e) => Some((Err(e), (output, None, None))),
+            }
         }
     });
     let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
@@ -335,4 +343,47 @@ pub(crate) async fn export(
         crate::pods::files::disposition(&format!("{name}-{stamp}.{}", dump.extension)),
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+    use std::process::Command;
+
+    use super::*;
+
+    const STUBS: &str = "client() { printf '%s\\n' '-x y*' 'plain'; }\n\
+                         dump() { for a; do printf '[%s]\\n' \"$a\"; done; cat \"${1#--defaults-extra-file=}\"; }\n";
+
+    fn run(source: PasswordSource) -> String {
+        let script = sql_dump("client", "dump", "root", source, "")
+            .pop()
+            .unwrap();
+        let output = Command::new("bash")
+            .arg("-c")
+            .arg(format!("{STUBS}{script}"))
+            .env("PW", "a\"b\\c")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(output.stdout.as_slice())
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    }
+
+    #[test]
+    fn a_dump_names_each_database_whole_after_the_end_of_options() {
+        let text = run(PasswordSource::Env("PW"));
+        let lines: Vec<&str> = text.lines().collect();
+        let at = lines.iter().position(|l| *l == "[--]").unwrap();
+        assert_eq!(&lines[at + 1..at + 3], ["[-x y*]", "[plain]"], "{text}");
+    }
+
+    #[test]
+    fn a_password_with_a_quote_or_backslash_is_written_escaped() {
+        let text = run(PasswordSource::Env("PW"));
+        assert!(text.contains("password=\"a\\\"b\\\\c\"\n"), "{text}");
+    }
 }

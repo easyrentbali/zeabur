@@ -1,9 +1,12 @@
 //! Workloads as clients list them.
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::provenance::Provenance;
-use crate::source::Origin;
+use crate::readiness::{Condition, Readiness};
+use crate::source::ObjectReference;
 
 /// One pod of a workload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,18 +32,24 @@ pub struct PodSummary {
     /// container that is not ready, why it last stopped (`OOMKilled`, `Error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// When it was created, in RFC 3339.
+    /// What that reason means, when Zeabur knows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created: Option<String>,
+    pub cause: Option<crate::PodCause>,
+    /// When it was created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<Timestamp>,
     /// The node it runs on, once scheduled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// It is being deleted (`metadata.deletionTimestamp` is set): a replica a release replaces.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub terminating: bool,
     /// Each container's state as the kubelet reports it, init containers first; empty before
     /// the kubelet reports any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub container_statuses: Vec<ContainerStatusSummary>,
     /// The Pod object.
-    pub origin: Origin,
+    pub origin: ObjectReference,
 }
 
 /// One container's state in a pod [k8s-container-states].
@@ -62,9 +71,9 @@ pub struct ContainerStatusSummary {
     /// Why it is waiting, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<ContainerWaiting>,
-    /// When the current run started, in RFC 3339, when it is running.
+    /// When the current run started, when it is running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at: Option<String>,
+    pub started_at: Option<Timestamp>,
     /// How it ended, when it is terminated now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminated: Option<ContainerTermination>,
@@ -96,12 +105,12 @@ pub struct ContainerTermination {
     pub reason: Option<String>,
     /// The process's exit code.
     pub exit_code: i32,
-    /// When it started, in RFC 3339.
+    /// When it started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started: Option<String>,
-    /// When it ended, in RFC 3339.
+    pub started_at: Option<Timestamp>,
+    /// When it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished: Option<String>,
+    pub finished_at: Option<Timestamp>,
     /// The container's termination message, or the runtime's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -182,58 +191,18 @@ impl WorkloadKind {
     }
 }
 
-/// A one-word aggregate of a workload's status for lists. The Kubernetes conditions stay the
-/// authority; this is only the badge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub enum Phase {
-    /// Every desired replica is up to date and ready.
-    Running,
-    /// A rollout is under way.
-    Progressing,
-    /// Nothing is ready although no rollout is pending.
-    Degraded,
-    /// Paused, or scaled to zero.
-    Paused,
-    /// A suspended Job or CronJob.
-    Suspended,
-    /// A Job that finished successfully.
-    Completed,
-    /// A rollout past its progress deadline, or a failed Job.
-    Failed,
-    /// The status says too little to tell.
-    Unknown,
-}
-
-/// The custom resource whose operator controls a workload. Direct edits to the workload are
-/// reverted by that operator; the resource is what to change.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct ManagedBy {
-    /// The resource's kind as people create it, such as `PerconaPGCluster`.
-    pub kind: String,
-    /// The resource's name.
-    pub name: String,
-    /// The database engine, such as `PostgreSQL`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub engine: Option<String>,
-}
-
-/// Where a workload is listed and under which name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a workload is listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct Classification {
-    /// The group the workload is listed in.
-    pub group: String,
-    /// The name to show instead of the workload's, when it stands for something a person named,
-    /// such as the database cluster whose data it holds.
+    /// The validated display-name annotation, without changing the workload identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// The operator-managed resource the workload belongs to.
+    /// The group the group label (`zeabur.com/group`) names, else `app.kubernetes.io/part-of`.
+    /// None when neither is set, or when the group label is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub managed_by: Option<ManagedBy>,
+    pub group: Option<String>,
 }
 
 /// Ready and desired replicas (per node for a DaemonSet, completions for a Job).
@@ -248,7 +217,7 @@ pub struct Replicas {
 }
 
 /// A workload as lists show it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct WorkloadSummary {
@@ -258,27 +227,51 @@ pub struct WorkloadSummary {
     pub name: String,
     /// The workload's namespace.
     pub namespace: String,
-    /// Group, display name and managing resource.
+    /// Its group.
     #[serde(flatten)]
     pub classification: Classification,
-    /// The status badge.
-    pub phase: Phase,
+    /// Whether it has reached the state its spec asks for, as kstatus computes it.
+    pub readiness: Readiness,
+    /// Its `status.conditions`, as the controller writes them.
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
     /// Ready and desired replicas; absent for a CronJob, which has no meaningful ratio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<Replicas>,
     /// The first container's image, as a quick identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// When the workload was created, in RFC 3339.
+    /// When the workload was created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created: Option<String>,
+    pub created_at: Option<Timestamp>,
     /// The tool that manages the workload, if any.
     pub provenance: Provenance,
+    /// Its documentation, from its `org.opencontainers.image.documentation` annotation, when that
+    /// is an https URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documentation: Option<String>,
     /// A CronJob's schedule; absent for other kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule: Option<TaskSchedule>,
     /// The workload object.
-    pub origin: Origin,
+    pub origin: ObjectReference,
+    /// Its `metadata.ownerReferences`.
+    #[serde(default)]
+    #[cfg_attr(feature = "openapi", schema(value_type = Vec<Object>))]
+    pub owner_references: Vec<OwnerReference>,
+}
+
+impl WorkloadSummary {
+    /// Whether it is a Job that another object controls, such as a CronJob's run: a child of that
+    /// object, not a service of its own.
+    #[must_use]
+    pub fn is_owned_job(&self) -> bool {
+        self.kind == WorkloadKind::Job
+            && self
+                .owner_references
+                .iter()
+                .any(|owner| owner.controller == Some(true))
+    }
 }
 
 /// When a CronJob runs [k8s-cronjob].
@@ -296,9 +289,9 @@ pub struct TaskSchedule {
     /// The controller starts no new runs (`spec.suspend`).
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub suspended: bool,
-    /// When a run was last started, in RFC 3339.
+    /// When a run was last started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_scheduled: Option<String>,
+    pub last_scheduled_at: Option<Timestamp>,
     /// The service it was made from: its `zeabur.com/task-of` label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_of: Option<String>,

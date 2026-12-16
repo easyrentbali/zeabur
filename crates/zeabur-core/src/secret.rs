@@ -6,28 +6,22 @@
 /// string never grows, so it leaves no copy of a secret part behind.
 #[must_use]
 pub fn join(parts: &[&str]) -> String {
-    let mut joined = String::with_capacity(parts.iter().map(|part| part.len()).sum());
-    for part in parts {
-        joined.push_str(part);
-    }
-    joined
+    parts.concat()
 }
 
-/// Stops this process from writing a core dump: `RLIMIT_CORE` becomes 0 and, on Linux, the
-/// process becomes non-dumpable (`PR_SET_DUMPABLE` 0).
+/// Stops this process from writing a core dump.
 ///
-/// A non-dumpable process also refuses `ptrace` and `/proc/<pid>/mem` to other processes of its
-/// user. It can still read its own `/proc/self`, except files with mode `0400`, such as
-/// `environ`, which then belong to root [proc].
+/// `RLIMIT_CORE` becomes 0 and, on Linux, the process becomes non-dumpable (`PR_SET_DUMPABLE` 0),
+/// which also refuses `ptrace` and `/proc/<pid>/mem` to other processes of its user [proc].
 ///
 /// # Errors
 ///
 /// For each setting that the kernel refused, a message. The other setting is still applied.
 ///
 /// [proc]: https://man7.org/linux/man-pages/man5/proc_pid.5.html
+#[cfg(unix)]
 pub fn forbid_core_dumps() -> Result<(), String> {
     let mut refused = Vec::new();
-    #[cfg(unix)]
     {
         use rustix::process::{Resource, Rlimit, setrlimit};
         let none = Rlimit {
@@ -50,6 +44,16 @@ pub fn forbid_core_dumps() -> Result<(), String> {
     } else {
         Err(refused.join("; "))
     }
+}
+
+/// Does nothing: outside Unix there is no core dump setting to change.
+///
+/// # Errors
+///
+/// Never.
+#[cfg(not(unix))]
+pub const fn forbid_core_dumps() -> Result<(), String> {
+    Ok(())
 }
 
 #[cfg(test)]

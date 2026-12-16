@@ -3,19 +3,19 @@ import { describe, expect, test } from "bun:test"
 import type { Schemas } from "@/api/client"
 import {
   covers,
-  hourOf,
   insideCluster,
   lastGood,
   locationForm,
   locationProblems,
   locationRequest,
   pickLocation,
-  projectCoverage,
+  writeThing,
+  locationBadge,
   scheduleForm,
   scheduleProblems,
   scheduleRequest,
-  verdict,
 } from "@/model/cluster-backups"
+import { echoT, s3Destination } from "@/test/fixtures"
 
 const location = (patch: Partial<Schemas.VeleroLocation> = {}): Schemas.VeleroLocation => ({
   name: "default",
@@ -23,7 +23,8 @@ const location = (patch: Partial<Schemas.VeleroLocation> = {}): Schemas.VeleroLo
   default: true,
   provider: "aws",
   bucket: "shop-backups",
-  phase: "available",
+  phase: "Available",
+  state: "ok",
   ...patch,
 })
 
@@ -38,6 +39,7 @@ const schedule = (patch: Partial<Schemas.VeleroSchedule> = {}): Schemas.VeleroSc
   fsBackup: true,
   validationErrors: [],
   zeabur: true,
+  object: { apiVersion: "velero.io/v1", kind: "Schedule", namespace: "velero", name: "zeabur" },
   ...patch,
 })
 
@@ -50,54 +52,7 @@ const backup = (
   outcome,
   errors: 0,
   warnings: 0,
-})
-
-const data = (patch: Partial<Schemas.ClusterBackups> = {}): Schemas.ClusterBackups => ({
-  state: "installed",
-  namespace: "velero",
-  locations: [location()],
-  schedules: [schedule()],
-  backups: [],
-  restores: [],
-  totalBackups: 0,
-  canChange: "allowed",
-  canRestore: "allowed",
-  unreadable: [],
-  ...patch,
-})
-
-describe("verdict", () => {
-  test("Velero not installed or not readable is a state", () => {
-    expect(verdict(data({ state: "not-installed" })).as).toBe("notInstalled")
-    expect(verdict(data({ state: "refused" })).as).toBe("refused")
-  })
-
-  test("the location comes before the schedule", () => {
-    expect(verdict(data({ locations: [] })).as).toBe("noLocation")
-    expect(verdict(data({ locations: [location({ phase: "unavailable" })] })).as).toBe(
-      "locationUnavailable",
-    )
-    expect(verdict(data({ schedules: [] })).as).toBe("noSchedule")
-  })
-
-  test("the newest backup decides, after a pause", () => {
-    expect(verdict(data()).as).toBe("waiting")
-    expect(verdict(data({ schedules: [schedule({ paused: true })] })).as).toBe("paused")
-    const failed = data({ backups: [backup("partiallyFailed"), backup("succeeded")] })
-    expect(verdict(failed)).toMatchObject({
-      as: "failed",
-      backup: { name: "zeabur-partiallyFailed" },
-    })
-    expect(verdict(data({ backups: [backup("succeeded")] })).as).toBe("ok")
-    expect(verdict(data({ backups: [backup("running"), backup("failed")] })).as).toBe("running")
-  })
-
-  test("a location named default counts when none is marked default", () => {
-    expect(verdict(data({ locations: [location({ default: false })] })).as).toBe("waiting")
-    expect(verdict(data({ locations: [location({ default: false, name: "other" })] })).as).toBe(
-      "noLocation",
-    )
-  })
+  object: { apiVersion: "velero.io/v1", kind: "Backup", namespace: "velero", name },
 })
 
 describe("the location form", () => {
@@ -109,14 +64,8 @@ describe("the location form", () => {
   })
 
   test("a destination brings its own keys and gets a folder of its own", () => {
-    const destination = {
-      name: "r2",
-      endpoint: "https://r2.test",
-      bucket: "backups",
-      region: "",
-      prefix: "p",
-    }
-    const form = { ...locationForm(undefined), ...pickLocation(destination as never) }
+    const destination = s3Destination({ region: "", prefix: "p" })
+    const form = { ...locationForm(undefined), ...pickLocation(destination) }
     expect(locationProblems(form, false)).toEqual([])
     expect(locationRequest(form)).toMatchObject({ destination: "r2", prefix: "p/velero" })
   })
@@ -139,6 +88,7 @@ describe("the location form", () => {
       endpoint: "https://s3.example.com/",
       accessKeyId: " id ",
       secretAccessKey: "secret",
+      caCert: "",
     })
     expect(request).toMatchObject({
       op: "location",
@@ -147,6 +97,19 @@ describe("the location form", () => {
       endpoint: "https://s3.example.com",
       accessKeyId: "id",
     })
+  })
+
+  test("typed keys send a CA only when one is given, and a destination sends its own", () => {
+    const typed = { ...locationForm(location()), caCert: " -----BEGIN CERTIFICATE----- " }
+    expect(locationRequest(typed)).toMatchObject({ caCert: "-----BEGIN CERTIFICATE-----" })
+    expect(locationRequest({ ...typed, caCert: " " })).not.toHaveProperty(
+      "caCert",
+      expect.anything(),
+    )
+    expect(locationRequest({ ...typed, destination: "r2" })).not.toHaveProperty(
+      "caCert",
+      expect.anything(),
+    )
   })
 
   test("a Service or a single-label host is inside the cluster", () => {
@@ -162,7 +125,7 @@ describe("the location form", () => {
 describe("the schedule form", () => {
   test("starts daily at 03:00 UTC, kept a week, for the whole cluster", () => {
     expect(scheduleForm(undefined)).toEqual({
-      hour: 3,
+      time: { weekly: false, day: 0, minute: 180 },
       keepDays: 7,
       scope: "cluster",
       namespaces: [],
@@ -176,15 +139,20 @@ describe("the schedule form", () => {
   })
 
   test("a cron of another shape is kept as written", () => {
-    const weekly = schedule({ cron: "30 2 * * 0" })
-    const form = scheduleForm(weekly)
-    expect(form.hour).toBeUndefined()
-    expect(scheduleRequest({ ...form, keepDays: 14 }, weekly)).toMatchObject({
-      cron: "30 2 * * 0",
+    const monthly = schedule({ cron: "30 2 1 * *" })
+    const form = scheduleForm(monthly)
+    expect(form.time).toBeUndefined()
+    expect(scheduleRequest({ ...form, keepDays: 14 }, monthly)).toMatchObject({
+      cron: "30 2 1 * *",
       keepDays: 14,
     })
-    expect(hourOf("0 23 * * *")).toBe(23)
-    expect(hourOf("0 24 * * *")).toBeUndefined()
+  })
+
+  test("any minute of a day or a week is a time the form writes back", () => {
+    const weekly = schedule({ cron: "45 17 * * 6" })
+    const form = scheduleForm(weekly)
+    expect(form.time).toEqual({ weekly: true, day: 6, minute: 17 * 60 + 45 })
+    expect(scheduleRequest(form, weekly)).toMatchObject({ cron: "45 17 * * 6" })
   })
 
   test("chosen projects need one at least, and days are 1 to 365", () => {
@@ -205,35 +173,52 @@ test("coverage and the last good backup", () => {
   )
 })
 
-test("the project's line comes from its own read of Velero", () => {
-  const project = (
-    state: Schemas.ProviderState,
-    row: Partial<Schemas.BackupCoverage> = {},
-  ): Schemas.ProjectBackups => ({
-    providers: [{ module: "velero", state }],
-    coverage: [{ target: { kind: "namespace", name: "shop" }, scheduledBy: [], ...row }],
-    runs: [],
-    keysFrom: {},
-    schedules: [],
-    unreadable: [],
-    unscheduled: [],
+describe("a plan's lines", () => {
+  const t = echoT
+  const write = (kind: string, name: string, namespace?: string) =>
+    ({
+      target: { apiVersion: "v1", kind, plural: "", name, namespace },
+      write: { type: "delete", foreground: false },
+    }) as Schemas.ClusterWrite
+
+  test("name the CA certificate apart from the storage keys", () => {
+    expect(writeThing(t, write("Secret", "zeabur-backup-ca", "velero"))).toBe(
+      "clusterBackups.thing.caSecret",
+    )
+    expect(writeThing(t, write("Secret", "zeabur-backup-credentials", "velero"))).toBe(
+      "clusterBackups.thing.Secret",
+    )
   })
-  expect(projectCoverage(project("refused"))).toBeUndefined()
-  expect(projectCoverage(project("not-installed"))).toEqual({ as: "noVelero" })
-  expect(projectCoverage(project("installed"))).toEqual({ as: "notCovered" })
-  expect(projectCoverage(project("installed", { scheduledBy: ["velero:velero/zeabur"] }))).toEqual({
-    as: "waiting",
+
+  test("name a route by its namespace and a project by its name", () => {
+    expect(writeThing(t, write("HTTPRoute", "web", "shop"))).toBe(
+      "clusterBackups.thing.route(shop, web)",
+    )
+    expect(writeThing(t, write("Namespace", "shop"))).toBe("clusterBackups.thing.Namespace(shop)")
   })
-  const run = {
-    name: "zeabur-1",
-    provider: "velero",
-    outcome: "succeeded" as const,
-    finished: "2026-10-23T03:05:00Z",
-    targets: [],
-  }
-  expect(projectCoverage(project("installed", { lastRun: run }))).toEqual({
-    as: "last",
-    at: "2026-10-23T03:05:00Z",
-    outcome: "succeeded",
+})
+
+describe("locationBadge", () => {
+  test("a reachable location whose newest backup failed does not read as reachable", () => {
+    const badge = locationBadge(echoT, location({ state: "failing" }))
+    expect(badge.health).toBe("fail")
+    expect(badge.label).toBe("clusterBackups.phase.lastFailed")
+  })
+
+  test("an unreachable location says so, and a good one is reachable", () => {
+    expect(locationBadge(echoT, location({ state: "failing", phase: "Unavailable" })).label).toBe(
+      "clusterBackups.phase.unavailable",
+    )
+    expect(locationBadge(echoT, location()).health).toBe("ok")
+  })
+
+  test("a reachable location whose backups could not be read does not read as reachable", () => {
+    expect(locationBadge(echoT, location({ state: "unknown" }))).toEqual({
+      health: "idle",
+      label: "clusterBackups.phase.backupUnknown",
+    })
+    expect(locationBadge(echoT, location({ state: "unknown", phase: undefined })).label).toBe(
+      "clusterBackups.phase.unknown",
+    )
   })
 })

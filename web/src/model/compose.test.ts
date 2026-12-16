@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
+import type { Schemas } from "@/api/client"
+import { at, postgresTemplate } from "@/test/fixtures"
 import {
   composeChanges,
   differences,
@@ -9,6 +11,7 @@ import {
   type ComposeService,
   type Conversion,
 } from "@/model/compose"
+import { present } from "@/test/present"
 
 // What the server answers for a web app with PostgreSQL and Valkey (zeabur-plan's compose tests).
 const conversion: Conversion = {
@@ -77,96 +80,133 @@ const context: ComposeContext = {
   domains: { suffixes: ["apps.example.com"] },
   options: { port: true, publicUrl: true, secrets: true, volume: true },
   nodes: 1,
+  templates: [postgresTemplate()],
 }
 
-type Object = { kind: string; metadata: { name: string }; [key: string]: any }
+type Object = { [key: string]: unknown }
+const isObject = (object: unknown): object is Object =>
+  typeof object === "object" && object !== null && "kind" in object && "metadata" in object
+const objectsOf = (changes: Schemas.Change[]) =>
+  changes.flatMap((c) => (c.op === "create" && isObject(c.object) ? [c.object] : []))
+const servicesOf = (changes: Schemas.Change[]) =>
+  changes.flatMap((c) => (c.op === "createImageService" ? [c] : []))
 const objects = (choices: ComposeChoices) => {
   const changes = composeChanges(conversion, choices, context)
-  return {
-    ops: changes.map((c) => c.op),
-    objects: changes.flatMap((c) => (c.op === "create" ? [c.object as unknown as Object] : [])),
-  }
+  return { objects: objectsOf(changes), services: servicesOf(changes) }
 }
 const named = (list: Object[], kind: string, name: string) =>
-  list.find((o) => o.kind === kind && o.metadata.name === name)
+  list.find((o) => at(o, "kind") === kind && at(o, "metadata", "name") === name)
+const service = (list: Schemas.ImageServiceChange[], name: string) =>
+  present(
+    list.find((s) => s.name === name),
+    `service ${name}`,
+  )
 
 describe("composeChanges", () => {
   test("databases an operator makes get the connection variables of the database forms", () => {
-    const { ops, objects: made } = objects({
-      managed: new Set(["db", "cache"]),
-      published: new Map([["web", ""]]),
+    const choices = { managed: new Set(["db", "cache"]), published: new Map([["web", ""]]) }
+    const { objects: made, services } = objects(choices)
+    const changes = composeChanges(conversion, choices, context)
+    expect(changes.find((c) => c.op === "template")).toMatchObject({
+      template: "postgresql",
+      inputs: { name: "db", version: "16" },
     })
-    expect(ops.every((op) => op === "create")).toBe(true)
-    expect(named(made, "Cluster", "db")?.spec.imageName).toContain(":16-")
     expect(named(made, "Dragonfly", "cache")).toBeDefined()
-    expect(named(made, "PersistentVolumeClaim", "db-db-data")).toBeUndefined()
-    expect(named(made, "Ingress", "web")?.spec.rules[0].host).toBe("web-shop.apps.example.com")
+    expect(services.map((s) => s.name)).toEqual(["web"])
 
-    const pod = named(made, "Deployment", "web")?.spec.template.spec
-    const container = pod.containers[0]
-    expect(container.args).toEqual(["node", "server.js"])
-    expect(container.env).toEqual([
-      { name: "DATABASE_URL", valueFrom: { secretKeyRef: { name: "db-app", key: "uri" } } },
-      { name: "DB_PASSWORD", valueFrom: { secretKeyRef: { name: "db-app", key: "password" } } },
+    const web = service(services, "web")
+    expect(web.host).toBe("web-shop.apps.example.com")
+    expect(web.args).toEqual(["node", "server.js"])
+    expect(web.variables).toEqual([
+      { name: "LOG", value: "info" },
+      { name: "DATABASE_URL", valueFrom: { secretName: "db-app", key: "uri" } },
+      { name: "DB_HOST", value: "db-rw.shop.svc:5432" },
+      { name: "DB_PASSWORD", valueFrom: { secretName: "db-app", key: "password" } },
+      { name: "REDIS_PASSWORD", valueFrom: { secretName: "cache-auth", key: "password" } },
       {
-        name: "REDIS_PASSWORD",
-        valueFrom: { secretKeyRef: { name: "cache-auth", key: "password" } },
+        name: "REDIS_URL",
+        value: "redis://:$(REDIS_PASSWORD)@cache.shop.svc:6379",
+        expands: true,
       },
-      { name: "REDIS_URL", value: "redis://:$(REDIS_PASSWORD)@cache.shop.svc:6379" },
     ])
-    expect(named(made, "Secret", "web-env")?.stringData).toEqual({
-      LOG: "info",
-      DB_HOST: "db-rw.shop.svc:5432",
-    })
-    expect(pod.initContainers.map((c: any) => c.command[2])).toEqual([
-      "until nc -z -w 2 cache.shop.svc 6379; do sleep 2; done",
-      "until nc -z -w 2 db-rw.shop.svc 5432; do sleep 2; done",
+    expect(web.waitFor?.hosts).toEqual([
+      { host: "cache.shop.svc", port: 6379 },
+      { host: "db-rw.shop.svc", port: 5432 },
     ])
   })
 
   test("a database kept as its image runs it with its usual port and volume", () => {
-    const { objects: made } = objects({ managed: new Set(), published: new Map() })
-    const db = named(made, "Deployment", "db")?.spec
+    const { services } = objects({ managed: new Set(), published: new Map() })
+    const db = service(services, "db")
     expect(db.replicas).toBe(1)
-    expect(named(made, "Service", "db")?.spec.ports[0].port).toBe(5432)
-    expect(named(made, "PersistentVolumeClaim", "db-db-data")).toBeDefined()
-    expect(named(made, "Ingress", "web")).toBeUndefined()
-    const env = named(made, "Secret", "web-env")?.stringData
-    expect(env.DATABASE_URL).toBe("postgres://acme:s3cret@db:5432/acme")
-    expect(named(made, "Deployment", "web")?.spec.replicas).toBe(3)
+    expect(db.port).toBe(5432)
+    expect(db.volumes?.map((v) => v.name)).toEqual(["db-data"])
+    const web = service(services, "web")
+    expect(web.host).toBeUndefined()
+    expect(web.variables).toContainEqual({
+      name: "DATABASE_URL",
+      value: "postgres://acme:s3cret@db:5432/acme",
+    })
+    expect(web.replicas).toBe(3)
   })
 })
 
 describe("differences", () => {
+  test("a Compose PostgreSQL on 19 keeps version 19", () => {
+    const db = conversion.services[1] as ComposeService
+    const form = (image: string) =>
+      differences(conversion, { ...db, image }, "postgresql", {
+        project: "shop",
+        nodes: 1,
+        templates: [postgresTemplate()],
+      }).map((d) => d.kind)
+    expect(form("postgres:19")).not.toContain("version")
+    expect(form("postgres:19.1")).not.toContain("version")
+    expect(form("postgres:15")).toContain("version")
+  })
+
   test("list what the operator's service does unlike the Compose service", () => {
     const [cache, db] = conversion.services as [ComposeService, ComposeService]
-    expect(differences(conversion, db, "postgresql", { project: "shop", nodes: 1 })).toEqual([
+    expect(
+      differences(conversion, db, "postgresql", {
+        project: "shop",
+        nodes: 1,
+        templates: [postgresTemplate()],
+      }),
+    ).toEqual([
       { kind: "volumes", paths: ["/var/lib/postgresql/data"], gib: 5 },
       { kind: "variables", names: ["POSTGRES_PASSWORD"] },
     ])
     const custom = { ...db, image: "postgres:latest", args: ["-c", "fsync=off"], ports: [15432] }
     expect(
-      differences(conversion, custom, "postgresql", { project: "shop", nodes: 3 }).map(
-        (d) => d.kind,
-      ),
+      differences(conversion, custom, "postgresql", {
+        project: "shop",
+        nodes: 3,
+        templates: [postgresTemplate()],
+      }).map((d) => d.kind),
     ).toEqual(["version", "command", "ports", "volumes", "variables"])
-    expect(differences(conversion, cache, "dragonfly", { project: "shop", nodes: 1 })).toEqual([
-      { kind: "version", image: "valkey/valkey:8", version: expect.any(String) },
-    ])
+    expect(
+      differences(conversion, cache, "dragonfly", {
+        project: "shop",
+        nodes: 1,
+        templates: [postgresTemplate()],
+      }),
+    ).toEqual([{ kind: "version", image: "valkey/valkey:8", version: expect.any(String) }])
   })
 })
 
 describe("managedOffer", () => {
-  const [cache, db] = conversion.services
+  const cache = present(conversion.services[0])
+  const db = present(conversion.services[1])
   const yes = () => true
   test("says why a database stays an image", () => {
-    expect(managedOffer(db!, { postgresql: "installed" }, yes)).toEqual({ engine: "postgresql" })
-    expect(managedOffer(db!, { postgresql: "not-installed" }, yes)).toEqual({
+    expect(managedOffer(db, { postgresql: "installed" }, yes)).toEqual({ engine: "postgresql" })
+    expect(managedOffer(db, { postgresql: "not-installed" }, yes)).toEqual({
       kept: "notInstalled",
     })
-    expect(managedOffer(cache!, {}, yes)).toEqual({ kept: "unknown" })
-    expect(managedOffer(db!, { postgresql: "installed" }, () => false)).toEqual({ kept: "role" })
-    const minio = { ...db!, image: "minio/minio", counterpart: "objectStorage" as const }
+    expect(managedOffer(cache, {}, yes)).toEqual({ kept: "unknown" })
+    expect(managedOffer(db, { postgresql: "installed" }, () => false)).toEqual({ kept: "role" })
+    const minio = { ...db, image: "minio/minio", counterpart: "objectStorage" as const }
     expect(managedOffer(minio, { objectStorage: "installed" }, yes)).toEqual({
       engine: "objectStorage",
     })
@@ -229,24 +269,16 @@ describe("MinIO", () => {
       { managed: new Set(["minio"]), published: new Map() },
       context,
     )
-    const made = changes.flatMap((c) => (c.op === "create" ? [c.object as unknown as Object] : []))
+    const made = objectsOf(changes)
     expect(named(made, "Seaweed", "minio")).toBeDefined()
-    expect(named(made, "Bucket", "minio-uploads")?.spec.name).toBe("uploads")
-    expect(named(made, "Deployment", "minio")).toBeUndefined()
-    const container = named(made, "Deployment", "app")?.spec.template.spec.containers[0]
-    expect(container.env).toEqual([
-      {
-        name: "S3_ACCESS_KEY_ID",
-        valueFrom: { secretKeyRef: { name: "minio-app", key: "accessKey" } },
-      },
-      {
-        name: "S3_SECRET_ACCESS_KEY",
-        valueFrom: { secretKeyRef: { name: "minio-app", key: "secretKey" } },
-      },
+    expect(at(named(made, "Bucket", "minio-uploads"), "spec", "name")).toBe("uploads")
+    const services = servicesOf(changes)
+    expect(services.map((s) => s.name)).toEqual(["app"])
+    expect(service(services, "app")?.variables).toEqual([
+      { name: "S3_ENDPOINT", value: "http://minio-s3.shop.svc:8333" },
+      { name: "S3_ACCESS_KEY_ID", valueFrom: { secretName: "minio-app", key: "accessKey" } },
+      { name: "S3_SECRET_ACCESS_KEY", valueFrom: { secretName: "minio-app", key: "secretKey" } },
+      { name: "S3_BUCKET", value: "uploads" },
     ])
-    expect(named(made, "Secret", "app-env")?.stringData).toEqual({
-      S3_ENDPOINT: "http://minio-s3.shop.svc:8333",
-      S3_BUCKET: "uploads",
-    })
   })
 })

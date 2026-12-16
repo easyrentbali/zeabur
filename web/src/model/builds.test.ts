@@ -1,22 +1,26 @@
 import { describe, expect, test } from "bun:test"
 
+import type { Schemas } from "@/api/client"
+
 import {
   buildDeletions,
-  building,
   builtContainers,
   durationOf,
   failureText,
-  ranOutOfMemory,
+  focusPhase,
+  foldCached,
+  notReadyMessage,
+  phaseWeights,
   reasonKey,
-  refusedCredentials,
   repositoryOf,
   runsLatest,
   shortSha,
+  stepKind,
+  takesNewBuilds,
   type Build,
   type BuildRun,
-  type Builds,
 } from "@/model/builds"
-import type { Service } from "@/model/service"
+import { buildRun, container, service as serviceOf } from "@/test/fixtures"
 
 const digest = (n: string) => `sha256:${n.repeat(64)}`
 
@@ -29,15 +33,19 @@ const build = (over: Partial<Build> = {}): Build => ({
   awaitingUpload: false,
   keelWebhooks: [],
   env: [],
+  envSecret: "web-build-env",
+  outOfMemory: false,
+  readiness: { status: "current", reason: "ready" },
+  conditions: [],
   ...over,
 })
 
 const service = (images: string[]) =>
-  ({
+  serviceOf({
     kind: "Deployment",
     name: "web",
-    containers: images.map((image, i) => ({ name: `c${i}`, image })),
-  }) as unknown as Service
+    containers: images.map((image, i) => container({ name: `c${i}`, image })),
+  })
 
 describe("repositoryOf", () => {
   test("drops the tag and digest but keeps a registry's port", () => {
@@ -84,49 +92,23 @@ describe("runsLatest", () => {
 })
 
 test("a run's duration runs to now until it finishes", () => {
-  const run = {
-    started: "2026-10-23T08:00:00Z",
-    finished: null,
-  } as unknown as BuildRun
+  const run = buildRun({ startedAt: "2026-10-23T08:00:00Z", finishedAt: null })
   expect(durationOf(run, Date.parse("2026-10-23T08:01:30Z"))).toBe(90_000)
-  expect(durationOf({ ...run, finished: "2026-10-23T08:00:20Z" }, 0)).toBe(20_000)
-  expect(durationOf({ ...run, started: null }, 0)).toBeUndefined()
-})
-
-test("a request to build again counts as building until a run answers it", () => {
-  const now = Date.parse("2026-10-23T08:01:00Z")
-  const run = (over: Partial<BuildRun>) =>
-    ({ build: "web", phase: "Succeeded", created: "2026-10-23T07:00:00Z", ...over }) as BuildRun
-  const data = (runs: BuildRun[], asked?: string) =>
-    ({ builds: [build({ rebuildRequested: asked })], runs, keel: [] }) as unknown as Builds
-  expect(building(data([run({})]), now)).toBe(false)
-  expect(building(data([run({ phase: null })]), now)).toBe(true)
-  expect(building(data([run({ phase: "Building" })]), now)).toBe(true)
-  expect(building(data([run({})], "2026-10-23T08:00:30Z"), now)).toBe(true)
-  const answered = run({ created: "2026-10-23T08:00:40Z" })
-  expect(building(data([answered], "2026-10-23T08:00:30Z"), now)).toBe(false)
-  expect(building(data([run({})], "2026-10-23T07:30:00Z"), now)).toBe(false)
-})
-
-test("a new Build counts as building until it has a run or a problem", () => {
-  const fresh = (over: Partial<Build>) =>
-    ({
-      builds: [build({ latestImage: null, problem: null, ...over })],
-      runs: [],
-      keel: [],
-    }) as unknown as Builds
-  expect(building(fresh({}), 0)).toBe(true)
-  const problem = { condition: "SourceReady", lasting: true } as Build["problem"]
-  expect(building(fresh({ problem }), 0)).toBe(false)
+  expect(durationOf({ ...run, finishedAt: "2026-10-23T08:00:20Z" }, 0)).toBe(20_000)
+  expect(durationOf({ ...run, startedAt: null }, 0)).toBeUndefined()
 })
 
 describe("buildDeletions", () => {
   const image = "zot.zot.svc:5000/shop/web:pending"
-  const named = (name: string, images: string[]) => ({ ...service(images), name }) as Service
+  const named = (name: string, images: string[]) => ({ ...service(images), name })
   const web = named("web", [image])
 
   test("deletes the service's Build and the Secret the drawer made for it", () => {
-    const deletions = buildDeletions(web, [web], [build({ credentials: "web-git" })])
+    const deletions = buildDeletions(
+      web,
+      [web],
+      [build({ credentials: { name: "web-git", own: true } })],
+    )
     expect(deletions).toEqual([
       {
         op: "delete",
@@ -139,37 +121,25 @@ describe("buildDeletions", () => {
 
   test("keeps a Build another service runs, and credentials Zeabur did not make or another Build reads", () => {
     const copy = named("copy", [image])
-    expect(buildDeletions(web, [web, copy], [build({ credentials: "web-git" })])).toEqual([])
+    expect(
+      buildDeletions(web, [web, copy], [build({ credentials: { name: "web-git", own: true } })]),
+    ).toEqual([])
     const kinds = (deletions: ReturnType<typeof buildDeletions>) =>
       deletions.map((d) => (d.op === "delete" ? d.resource.resource : d.op))
-    expect(kinds(buildDeletions(web, [web], [build({ credentials: "github" })]))).toEqual([
-      "builds",
-    ])
+    expect(
+      kinds(buildDeletions(web, [web], [build({ credentials: { name: "github", own: false } })])),
+    ).toEqual(["builds"])
     const api = build({
       name: "api",
       repository: "zot.zot.svc:5000/shop/api",
-      credentials: "web-git",
+      credentials: { name: "web-git", own: false },
     })
-    expect(kinds(buildDeletions(web, [web], [build({ credentials: "web-git" }), api]))).toEqual([
-      "builds",
-    ])
-    expect(buildDeletions(named("redis", ["redis:7"]), [web], [build()])).toEqual([])
-  })
-})
-
-describe("refusedCredentials", () => {
-  const refused = { condition: "SourceReady", reason: "AuthFailed", lasting: true }
-  test("a deploy key over SSH, a token over HTTPS, nothing without credentials", () => {
-    const ssh = build({ gitUrl: "git@github.com:acme/web.git", credentials: "web-git" })
-    expect(refusedCredentials({ ...ssh, problem: refused }, undefined)).toBe("deployKey")
-    const https = build({ gitUrl: "https://github.com/acme/web.git", credentials: "web-git" })
-    expect(refusedCredentials({ ...https, problem: refused }, undefined)).toBe("token")
-    expect(refusedCredentials({ ...ssh, credentials: null, problem: refused }, undefined)).toBe(
-      undefined,
-    )
     expect(
-      refusedCredentials({ ...ssh, problem: { ...refused, reason: "RefNotFound" } }, undefined),
-    ).toBe(undefined)
+      kinds(
+        buildDeletions(web, [web], [build({ credentials: { name: "web-git", own: true } }), api]),
+      ),
+    ).toEqual(["builds"])
+    expect(buildDeletions(named("redis", ["redis:7"]), [web], [build()])).toEqual([])
   })
 })
 
@@ -184,15 +154,32 @@ describe("shortSha", () => {
 describe("failureText", () => {
   test("the build's problem comes before the run's words, and those before the resource's", () => {
     const run = { message: "run said", reason: "RunReason" } as BuildRun
-    expect(failureText(build({ message: "build said" }), run)).toBe("run said")
-    expect(failureText(build({ reason: "BuildReason" }), undefined)).toBe("BuildReason")
+    const ready = (said: { message?: string; reason?: string }) => [
+      { type: "Ready", status: "False", ...said },
+    ]
+    expect(failureText(build({ conditions: ready({ message: "build said" }) }), run)).toBe(
+      "run said",
+    )
+    expect(failureText(build({ conditions: ready({ reason: "BuildReason" }) }), undefined)).toBe(
+      "BuildReason",
+    )
     expect(failureText(undefined, undefined)).toBeUndefined()
+  })
+})
+
+describe("notReadyMessage", () => {
+  test("only a Ready condition that is False speaks", () => {
+    const said = (status: string) => [{ type: "Ready", status, message: "pushing failed" }]
+    expect(notReadyMessage(build({ conditions: said("False") }))).toBe("pushing failed")
+    expect(notReadyMessage(build({ conditions: said("True") }))).toBeUndefined()
+    expect(notReadyMessage(build({ conditions: [] }))).toBeUndefined()
   })
 })
 
 describe("reasonKey", () => {
   test("a reason the builder reports gets its own sentence", () => {
     expect(reasonKey("PlanFailed")).toBe("builds.reason.PlanFailed")
+    expect(reasonKey("BuildkitdNotStarted")).toBe("builds.reason.BuildkitdNotStarted")
   })
 
   test("a reason Zeabur does not know shares one sentence", () => {
@@ -201,13 +188,75 @@ describe("reasonKey", () => {
   })
 })
 
-describe("a build that ran out of memory", () => {
-  const failed = (reason: string): BuildRun =>
-    ({ name: "r", build: "web", phase: "Failed", reason }) as BuildRun
+test("the build switch is on only when Keel takes every new build", () => {
+  const updating = (setting: Schemas.UpdateSetting | null) =>
+    serviceOf({ imageUpdates: { allowed: [], setting } })
+  expect(takesNewBuilds(updating({ type: "newBuilds" }))).toBe(true)
+  expect(takesNewBuilds(updating({ type: "other", policy: "force" }))).toBe(true)
+  expect(takesNewBuilds(updating({ type: "image", policy: "sameTag" }))).toBe(false)
+  expect(takesNewBuilds(updating(null))).toBe(false)
+})
 
-  test("is told from other failures by the run's reason", () => {
-    expect(ranOutOfMemory(build(), failed("OutOfMemory"))).toBe(true)
-    expect(ranOutOfMemory(build(), failed("BuildFailed"))).toBe(false)
-    expect(ranOutOfMemory(build(), undefined)).toBe(false)
+const step = (name: string, cached = false) =>
+  ({ name, state: "succeeded", cached, lines: [], omittedLines: 0 }) as Schemas.BuildStep
+
+const phase = (name: Schemas.PhaseName, state: Schemas.PhaseState, seconds?: number) =>
+  ({
+    name,
+    state,
+    seconds,
+    lines: [],
+    omittedLines: 0,
+    steps: [],
+    omittedSteps: 0,
+  }) as Schemas.BuildPhase
+
+test("runs of cached steps fold into one entry, a lone cached step stays a step", () => {
+  const folded = foldCached([
+    step("a", true),
+    step("b", true),
+    step("c"),
+    step("d", true),
+    step("e"),
+  ])
+  expect(folded.map((e) => ("cached" in e ? e.cached.map((s) => s.name) : e.step.name))).toEqual([
+    ["a", "b"],
+    "c",
+    "d",
+    "e",
+  ])
+})
+
+test("the failed phase comes first, then the one under way", () => {
+  const running = [phase("fetch", "succeeded", 2), phase("plan", "running")]
+  expect(focusPhase(running)?.name).toBe("plan")
+  expect(focusPhase([...running, phase("build", "failed")])?.name).toBe("build")
+  expect(focusPhase([phase("fetch", "succeeded")])).toBeUndefined()
+})
+
+test("a short or waiting phase still gets a visible share of the bar", () => {
+  const [fetch, plan, build, push] = phaseWeights([
+    phase("fetch", "succeeded", 0.1),
+    phase("plan", "skipped"),
+    phase("build", "succeeded", 100),
+    phase("push", "waiting"),
+  ])
+  expect(build).toBe(100)
+  expect(fetch).toBeGreaterThan(0.1)
+  expect(plan).toBe(push)
+  expect(plan).toBeGreaterThan(fetch ?? Infinity)
+})
+
+test("BuildKit's step names read as what they do", () => {
+  expect(stepKind("[1/6] FROM docker.io/library/node:24-slim")).toEqual({
+    kind: "from",
+    detail: "node:24-slim",
   })
+  expect(stepKind("[4/6] RUN npm ci")).toEqual({ kind: "run", command: "npm ci" })
+  expect(stepKind("[internal] load metadata for docker.io/library/node:24")).toEqual({
+    kind: "metadata",
+    detail: "node:24",
+  })
+  expect(stepKind("exporting to image")).toEqual({ kind: "export" })
+  expect(stepKind("resolve image config")).toEqual({ kind: "other", name: "resolve image config" })
 })

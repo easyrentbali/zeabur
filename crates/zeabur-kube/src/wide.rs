@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::events::v1::Event;
+use k8s_openapi::jiff::Timestamp;
 use kube::api::ListParams;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -47,12 +48,14 @@ struct PageMeta {
 }
 
 /// Reads `path` (a collection) page by page until the end or until `limit` items; `true` when
-/// the limit stopped it.
-async fn paged<T: DeserializeOwned>(
+/// the limit stopped it. `deadline` bounds each page request, not the whole list, so a large
+/// cluster whose pages keep arriving is read to the end.
+pub(crate) async fn paged<T: DeserializeOwned>(
     client: &kube::Client,
     path: &str,
     fields: Option<&str>,
     limit: usize,
+    deadline: std::time::Duration,
 ) -> Result<(Vec<T>, bool), ClusterError> {
     let request = kube::core::Request::new(path);
     let mut items = Vec::new();
@@ -68,7 +71,8 @@ async fn paged<T: DeserializeOwned>(
         let http = request
             .list(&params)
             .map_err(|e| ClusterError::Transport(e.to_string()))?;
-        let page: Page<T> = client.request(http).await?;
+        let page: Page<T> =
+            crate::adapter::within(deadline, async { Ok(client.request(http).await?) }).await?;
         items.extend(page.items);
         next = page.metadata.next.filter(|t| !t.is_empty());
         // A page can hold more than the limit (pages are `PAGE` long), so cut it here too.
@@ -172,6 +176,36 @@ struct RawResources {
 struct RawPodStatus {
     #[serde(default)]
     phase: Option<String>,
+    #[serde(default)]
+    conditions: Vec<RawCondition>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RawCondition {
+    #[serde(default, rename = "type")]
+    type_: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    last_transition_time: Option<Timestamp>,
+}
+
+impl ClusterPod {
+    /// The pod a Pod's JSON describes, as kube-apiserver answered it.
+    ///
+    /// Edge: `object` is the write path's answer, which is JSON for every kind.
+    ///
+    /// # Errors
+    ///
+    /// When `object` is not a Pod's JSON.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "`object` is the write path's answer, which is JSON for every kind"
+    )]
+    pub fn from_object(object: serde_json::Value) -> Result<Self, serde_json::Error> {
+        serde_json::from_value::<RawPod>(object).map(Self::from)
+    }
 }
 
 impl From<RawPod> for ClusterPod {
@@ -201,6 +235,12 @@ impl From<RawPod> for ClusterPod {
             namespace: raw.metadata.namespace,
             name: raw.metadata.name,
             node_name: raw.spec.node_name.filter(|n| !n.is_empty()),
+            ready_since: raw
+                .status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == "Ready" && c.status == "True")
+                .and_then(|c| c.last_transition_time),
             phase: raw.status.phase,
             containers: raw.spec.containers.into_iter().map(container).collect(),
             init_containers: raw
@@ -219,14 +259,15 @@ impl From<RawPod> for ClusterPod {
     }
 }
 
-/// A pod as JSON (from kube-apiserver or a test) reduced to a [`ClusterPod`].
+/// `pod` reduced to a [`ClusterPod`].
 ///
 /// # Errors
 ///
-/// When the JSON is not a pod.
+/// When `pod` does not write as JSON.
 #[cfg(any(test, feature = "memory"))]
-pub(crate) fn slim_pod(value: serde_json::Value) -> Result<ClusterPod, ClusterError> {
-    serde_json::from_value::<RawPod>(value)
+pub(crate) fn slim_pod(pod: &k8s_openapi::api::core::v1::Pod) -> Result<ClusterPod, ClusterError> {
+    serde_json::to_value(pod)
+        .and_then(serde_json::from_value::<RawPod>)
         .map(ClusterPod::from)
         .map_err(|e| ClusterError::Decode(e.to_string()))
 }
@@ -234,12 +275,14 @@ pub(crate) fn slim_pod(value: serde_json::Value) -> Result<ClusterPod, ClusterEr
 pub(crate) async fn cluster_pods(
     client: &kube::Client,
     limit: usize,
+    deadline: std::time::Duration,
 ) -> Result<ClusterPods, ClusterError> {
     let (pods, truncated) = paged::<RawPod>(
         client,
         "/api/v1/pods",
         Some("status.phase!=Succeeded,status.phase!=Failed"),
         limit,
+        deadline,
     )
     .await?;
     Ok(ClusterPods {
@@ -251,22 +294,26 @@ pub(crate) async fn cluster_pods(
 pub(crate) async fn cluster_events(
     client: &kube::Client,
     limit: usize,
+    deadline: std::time::Duration,
 ) -> Result<ClusterEvents, ClusterError> {
-    let (events, truncated) =
-        paged::<Event>(client, "/apis/events.k8s.io/v1/events", None, limit).await?;
+    let (events, truncated) = paged::<Event>(
+        client,
+        "/apis/events.k8s.io/v1/events",
+        None,
+        limit,
+        deadline,
+    )
+    .await?;
     Ok(ClusterEvents { events, truncated })
 }
 
 /// Whether kube-apiserver serves `group_version` (`GET /apis/{group}/{version}`, or
-/// `/api/{version}` for the core group): `Some(false)`
-/// for a `404`, `None` when discovery itself is refused.
+/// `/api/{version}` for the core group): `Some(false)` for a `404`, `None` when discovery itself is
+/// refused.
 ///
-/// kube-apiserver authorizes a request before it looks the resource up, so listing a resource
-/// whose API is not installed answers `403`, not `404`, to someone without the permission
-/// [authz]. Discovery is readable by every authenticated person through the default
-/// `system:discovery` role [discovery-rbac], so asking it when a read is refused tells "not
-/// installed" apart from "not allowed"; a `get` that answers `404` asks it too, as the object or
-/// the API may be missing.
+/// A resource whose API is not installed answers `403`, not `404`, to someone without the
+/// permission, as authorization comes first [authz]. Discovery is open to every authenticated
+/// person [discovery-rbac], so it tells "not installed" from "not allowed".
 ///
 /// [authz]: https://kubernetes.io/docs/reference/access-authn-authz/authorization/
 /// [discovery-rbac]: https://kubernetes.io/docs/reference/access-authn-authz/rbac/#discovery-roles
@@ -294,9 +341,13 @@ pub(crate) async fn serves(
 mod tests {
     use super::*;
 
+    fn pod(value: serde_json::Value) -> k8s_openapi::api::core::v1::Pod {
+        serde_json::from_value(value).unwrap()
+    }
+
     #[test]
     fn a_pod_is_decoded_slim_with_sidecars_and_pod_level_resources() {
-        let pod = slim_pod(serde_json::json!({
+        let pod = slim_pod(&pod(serde_json::json!({
             "metadata": {"name": "web-1", "namespace": "shop", "labels": {"app": "web"}},
             "spec": {
                 "nodeName": "node-1",
@@ -312,7 +363,7 @@ mod tests {
                 "resources": {"limits": {"memory": "1Gi"}}
             },
             "status": {"phase": "Running", "containerStatuses": []}
-        }))
+        })))
         .unwrap();
         assert_eq!(pod.node_name.as_deref(), Some("node-1"));
         assert_eq!(pod.containers[0].requests["cpu"], "100m");
@@ -327,7 +378,7 @@ mod tests {
 
     #[test]
     fn a_pods_controller_mirror_deletion_and_claims_are_kept() {
-        let pod = slim_pod(serde_json::json!({
+        let pod = slim_pod(&pod(serde_json::json!({
             "metadata": {"name": "canal-x", "namespace": "kube-system",
                 "deletionTimestamp": "2026-10-23T10:00:00Z",
                 "annotations": {MIRROR: "abc"},
@@ -340,7 +391,7 @@ mod tests {
                 {"name": "data", "persistentVolumeClaim": {"claimName": "data-0"}},
                 {"name": "tmp", "emptyDir": {}}
             ]}
-        }))
+        })))
         .unwrap();
         assert_eq!(pod.controller.as_deref(), Some("DaemonSet"));
         assert!(pod.mirror && pod.terminating);

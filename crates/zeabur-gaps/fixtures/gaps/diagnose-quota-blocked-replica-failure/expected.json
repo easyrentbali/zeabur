@@ -1,6 +1,7 @@
 [
   {
     "kind": "quotaBlocked",
+    "remedy": "setReplicas",
     "container": null,
     "pods": [],
     "cause": {
@@ -34,6 +35,6 @@
         "name": "compute"
       }
     ],
-    "lastSeen": "2026-10-15T11:55:00Z"
+    "lastSeenAt": "2026-10-15T11:55:00Z"
   }
 ]

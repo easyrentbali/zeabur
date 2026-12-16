@@ -8,23 +8,25 @@ Choose a database engine from the project's **Add** menu, set the version and st
 ## Before you begin
 
 - You have a project and permission to create databases and the required secrets. To connect a service, you also need permission to modify that service.
-- An administrator has installed the operator for the engine you choose. If it's missing, the **Add** menu says under the engine which operator to install first, and clicking it lists the install commands. See [View and install cluster components](../cluster/components.mdx).
-- The cluster has an available storage class and enough space. When you create multiple instances, the capacity and resources in the form apply to each instance.
+- An administrator has installed the operator for the engine you choose. If it's missing, the **Add** menu says under the engine which operator to install first, and clicking it opens its install dialog in **Cluster** → **Components**. See [View and install cluster components](../cluster/components.mdx).
+- The cluster has an available storage class and enough space. When you create multiple replicas, the capacity and resources in the form apply to each replica.
 - To set up backups, have an S3-compatible endpoint reachable from the cluster, an existing bucket, and access keys, or a [shared S3 destination](../cluster/s3-destinations.mdx) you can read. PostgreSQL backups also require the Barman Cloud plugin.
 
 ## Choose an engine
 
-| Engine | Management component | Versions available in the creation form | Default capacity per instance |
+| Engine | Management component | Versions available in the creation form | Default capacity per replica |
 | --- | --- | --- | --- |
-| PostgreSQL | CloudNativePG | 18, 17, 16 | 5 GiB |
+| PostgreSQL | CloudNativePG | 19, 18, 17, 16 | 5 GiB |
 | MongoDB | Percona Operator for MongoDB | 8.0, 7.0 | 10 GiB |
 | MySQL | MOCO | 8.4 | 10 GiB |
 | MariaDB | mariadb-operator | 12.3, 11.8 | 10 GiB |
 | Dragonfly (Redis-compatible) | Dragonfly Operator | 1.34 | 2 GiB |
 
-The form selects the latest version by default. On some Linux versions, MongoDB 8.0 needs a memory setting changed before it can start. Zeabur adds `GLIBC_TUNABLES=glibc.pthread.rseq=1` to every MongoDB 8 database it creates or restores, which may slightly reduce performance. For existing MongoDB 8 databases without this setting, the database page shows a notice. Select “Edit settings” to add it.
+The form selects PostgreSQL 18 and the latest version of the other engines by default. On some Linux versions, MongoDB 8.0 needs a memory setting changed before it can start. Zeabur OSS adds `GLIBC_TUNABLES=glibc.pthread.rseq=1` to every MongoDB 8 database it creates or restores, which may slightly reduce performance. For existing MongoDB 8 databases without this setting, the database page shows a notice. Select “Edit settings” to add it.
 
 Dragonfly is licensed under `Apache-2.0 AND BUSL-1.1`. Before choosing it, read the license restrictions shown in the form, especially if you plan to offer hosted database services to others.
+
+Zeabur OSS also shows MongoDB databases that MongoDB Controllers for Kubernetes runs (`MongoDBCommunity` objects) in the project, with their state, members and connection. Zeabur OSS does not create, back up, restore or delete these databases; use MongoDB Controllers for Kubernetes for those tasks. You can edit a database's YAML on its **Settings** tab.
 
 ## Create a database and connect it to an app
 
@@ -35,13 +37,20 @@ Dragonfly is licensed under `Apache-2.0 AND BUSL-1.1`. Before choosing it, read 
 
 In the project, select **Add** → the engine you need, or select **New database**.
 
-Enter a **Name**, then choose the **Version**, **Instances**, **Storage per instance**, **Size**, and storage class. Names can contain up to 30 characters, must use lowercase letters, numbers, and hyphens, and must start with a letter.
+Enter a **Name**, then choose the **Version**, **Replicas**, **Storage per replica**, and storage class. CPU and memory come from the defaults of the engine's Zeabur Catalog template; the form shows what each replica reserves, and you change them in **Settings** after it is created. Names can contain up to 30 characters, must use lowercase letters, numbers, and hyphens, and must start with a letter.
 
-Single-node clusters default to one instance. On multi-node clusters, MongoDB and MySQL default to three instances; the other engines default to one. MongoDB and MySQL support 1, 3, or 5 instances. For other engines, choose from the counts available in the form.
+Single-node clusters default to one replica. On multi-node clusters, MongoDB and MySQL default to three replicas; the other engines default to one. MongoDB and MySQL support 1, 3, or 5 replicas. For other engines, choose from the counts available in the form.
 
-With only one instance, no other instance can take over after a failure, and there's only one copy of the data on one volume. For fault tolerance, plan instance placement and storage locations as well as the instance count.
+With only one replica, no other replica can take over after a failure, and there's only one copy of the data on one volume. For fault tolerance, plan replica placement and storage locations as well as the replica count.
 
-![New PostgreSQL form with the name, version, instance count, and storage filled in, and a warning about using only one instance](../images/shots/database-form.avif)
+If you don't change the **Storage class**, the form picks one from the replica count:
+
+- Two or more replicas: each replica already has a full copy of the data, so the form picks a **Local disk**, which keeps the data only on the replica's node. A cluster with Longhorn uses `longhorn-local`; other K3s clusters use `local-path`. Longhorn then doesn't copy every write to other nodes.
+- One replica: the cluster's default storage class. When that is Longhorn, the data also has copies on other nodes.
+
+A replica on a local disk runs only on that node. When the node is down, that replica starts again only after the node is back, and the other replicas keep running. When the node's disk is lost, that replica's data is lost with it. Databases that already exist keep their storage class.
+
+![New PostgreSQL form with the name, version, replica count, and storage filled in, and a warning about using only one replica](../images/shots/database-form.avif)
 
 </Step>
 <Step>
@@ -66,9 +75,9 @@ Passwords stay in secrets, and services read them through secret references. If 
 
 ### Review and apply
 
-Select **Review changes** and check the engine, name, instance count, and capacity. If you're also connecting services, check which services will have their connections updated.
+Select **Review changes** and check the engine, name, replica count, and capacity. If you're also connecting services, check which services will have their connections updated.
 
-After applying the changes, open the database, wait for **Ready**, and check the instance count. If a newly created database shows **Unknown**, check **Events** and **Logs** for the operator and instance status.
+After applying the changes, open the database, wait for **Ready**, and check the replica count. If a newly created database shows **Unknown**, check **Events** and **Logs** for the operator and replica status.
 
 </Step>
 </Steps>
@@ -79,10 +88,12 @@ The database's **Connections** section shows an address inside the cluster. To c
 
 ## Set up S3 backups
 
+PostgreSQL, MongoDB, MySQL and MariaDB can back up to S3. Dragonfly has no **Backups**. It keeps its data in snapshots on its volume and loads the newest one when it starts.
+
 1. Open the database's **Backups** → **Set up backups**.
 2. **S3 destination** defaults to the first destination registered in the cluster. To use a different location, choose another destination, or select **Enter manually** and fill in the **Endpoint**, **Bucket**, **Region**, **Access key ID**, and **Secret access key**. If the cluster has no destinations yet, the form links to where you can add one.
 3. If a **Folder** field is available, use it to specify the storage location. Leave it empty to use the database name. MySQL always writes to `moco/<project-name>/<database-name>`.
-4. Under **Schedule**, select **Daily at 03:00 UTC** or **Sundays at 03:00 UTC**. That's 11:00 AM Taiwan time.
+4. Under **Schedule**, select **Every day** or **Every week**, then the **Day** for weekly backups and the **Time**. You pick them in your browser's time zone, and the line below shows the same time in UTC. New backups default to 03:00 UTC every day. Zeabur OSS stores the time in UTC, so it does not follow daylight saving time.
 5. Set retention for the engine, then select **Review changes**. The review lists the schedule and destination, retention days, the secret that stores the keys, and whether the database will restart, each in a sentence. Check the details, then select **Set up backups**.
 
 <Callout type="warn">
@@ -97,13 +108,20 @@ When you use a shared destination, applying the changes copies its keys to the p
 | MongoDB | The form converts days to a backup count. Daily backups keep the same number; weekly backups keep the number of days divided by 7, rounded up | Available | Successful backups that include restore information |
 | MySQL | Keeps all backups; configure lifecycle cleanup in the S3 bucket | Unavailable; runs on schedule | Successful backups that include restore information |
 | MariaDB | **Keep, in days** | Available | Successful backups that include restore information |
-| Dragonfly | Keeps all snapshots; configure lifecycle cleanup in the S3 bucket | Unavailable; writes snapshots on schedule and when stopping | The latest snapshot |
 
-<Callout type="warn">
-A single-instance Dragonfly database restarts when you switch it to S3 snapshots. If the destination has no snapshots yet, it starts with empty data, leaving the original data only in snapshots on the original volume. If the database already has data, plan a data migration before applying this change.
-</Callout>
+After setting up backups for PostgreSQL, MongoDB, or MariaDB, select **Back up now** at the top of the page. The review shows the backup destination. Select **Back up now** again, then wait for it to succeed in **Backups**. Until the first successful record appears, there's no backup you can restore.
 
-After setting up backups for PostgreSQL, MongoDB, or MariaDB, select **Back up now** at the top of the page. The review shows the backup destination. Select **Back up now** again, then wait for it to succeed in **Backups**. Until the first successful record appears, there's no backup you can restore. Dragonfly snapshots aren't listed on this page. Check the S3 destination for snapshot files.
+## Change or turn off backups
+
+Once backups are on, the **Destination** section of **Backups** has **Edit** and **Turn off backups**.
+
+1. Select **Edit**. The form shows the current endpoint, bucket, folder, schedule and retention. It never shows the access keys.
+2. Change what you need. To keep the keys, leave **Access key ID** and **Secret access key** empty. To replace them, type both, or choose a shared S3 destination to copy its keys. For PostgreSQL and MySQL, the region is saved with the keys, so leave **Region** empty to keep it.
+3. Select **Review changes**, check the sentences, then select **Change backups**.
+
+Moving to another bucket, folder or endpoint leaves earlier backups where they are, and restoring from them needs the old settings. For PostgreSQL, restoring to a point in time from the new destination works after the next scheduled backup.
+
+**Turn off backups** stops the schedule and the database stops sending backups to the bucket. The keys secret `<name>-backups-s3` stays, and so do the backups already in the bucket. PostgreSQL and MariaDB keep their schedule paused, so **Restore to a new database** still lists their backups. MySQL keeps its BackupPolicy, and MOCO removes the backup CronJob. To turn backups on again, fill in the form under **Set up backups**. It starts from the earlier settings and keeps the saved keys when you leave them empty.
 
 ## Restore to a new database and switch services
 
@@ -114,7 +132,7 @@ After setting up backups for PostgreSQL, MongoDB, or MariaDB, select **Back up n
 
 Go to the original database's **Backups** and select **Restore to a new database**. Choose a **Backup**, enter an unused **New database name**, then review and apply the changes.
 
-PostgreSQL, MongoDB, MySQL, and MariaDB only list successful records that include restore information. Dragonfly uses the **Newest snapshot**. The new database uses the original database's size settings and contains data as of the selected backup. The original database and app connections stay unchanged.
+PostgreSQL, MongoDB, MySQL, and MariaDB only list successful records that include restore information. The new database uses the original database's CPU and memory and contains data as of the selected backup. The original database and app connections stay unchanged.
 
 </Step>
 <Step>
@@ -151,11 +169,22 @@ From **More** in the top-right corner of the database page, select **Export**. T
 | MongoDB | `mongodump --archive --gzip --oplog`; downloads an `.archive.gz` file. |
 | MySQL | `mysqldump --single-transaction`; excludes system databases and downloads gzip-compressed SQL. |
 | MariaDB | `mariadb-dump --single-transaction`; excludes system databases and downloads gzip-compressed SQL. |
-| Dragonfly | No **Export** action; use snapshot backups. |
+| Dragonfly | No **Export** action. Its data is in snapshots on its volume. |
 
 Exports run in the database container using your `pods/exec` permission. MySQL also requires permission to read its secret. If a download fails or stops partway through, the file is incomplete. Export it again.
 
 Use the corresponding database tools to work with downloaded dumps. **Restore to a new database** uses S3 backup records and has no field for uploading a dump.
+
+## Connect from outside the cluster
+
+**Connect** on the database page lists addresses that work only inside the cluster. To reach the database from your own computer, for example with `psql` or a desktop client, run the commands under **Connect from outside the cluster** on your computer. They use kubectl with your kubeconfig and work for every engine:
+
+```sh
+kubectl -n shop port-forward svc/orders-rw 15432:5432
+kubectl -n shop get secret orders-app -o go-template='{{.data.password | base64decode}}'
+```
+
+The first command forwards a local port to the database through kube-apiserver. Leave it running, and press Ctrl-C to stop. The second prints the password. The page also shows the connection string on `127.0.0.1`. Nothing in the cluster changes. You need `create pods/portforward` in the project and permission to read its secrets, which Developers have. See [Connect from your computer or CI](./from-outside.mdx) to sign in from your computer and open the database in psql or DBeaver.
 
 ## Verify the result
 
@@ -171,7 +200,7 @@ kubectl -n shop wait --for=condition=Ready mariadb/blogdb --timeout=10m
 kubectl -n shop wait --for=jsonpath='{.status.phase}'=Ready dragonfly/cache --timeout=10m
 ```
 
-Database objects, secrets, and backup settings created by Zeabur all carry `zeabur.com/database: <name>`. Use it to list objects for the same database:
+Database objects, secrets, and backup settings created by Zeabur OSS all carry `zeabur.com/database: <name>`. Use it to list objects for the same database:
 
 ```sh
 kubectl -n shop get secret,job -l zeabur.com/database=shopdb
@@ -191,7 +220,7 @@ A PostgreSQL Backup succeeds when its `PHASE` is `completed`; a MongoDB backup s
 
 ## Do the same with kubectl
 
-Each engine's operator manages its databases. Zeabur only writes the objects the operator reads. If you remove Zeabur, the operators keep running. The YAML below matches what the form creates with default values: one instance and the **Small** size. Save it to a file and apply it with `kubectl -n shop apply -f <file>`. Replace `<24 alphanumeric characters>` with a password you generate, for example with `openssl rand -base64 18 | tr -d '/+='`.
+Each engine's operator manages its databases. Zeabur OSS only writes the objects the operator reads. If you remove Zeabur OSS, the operators keep running. The YAML below matches what the form creates with default values: one replica. Save it to a file and apply it with `kubectl -n shop apply -f <file>`. Replace `<24 alphanumeric characters>` with a password you generate, for example with `openssl rand -base64 18 | tr -d '/+='`.
 
 <Tabs items={["PostgreSQL", "MongoDB", "MySQL", "MariaDB", "Dragonfly"]}>
 <Tab value="PostgreSQL">
@@ -211,8 +240,9 @@ spec:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 512Mi
     limits:
+      cpu: "1"
       memory: 512Mi
 ```
 
@@ -243,8 +273,9 @@ spec:
       resources:
         requests:
           cpu: 100m
-          memory: 512Mi
+          memory: 1Gi
         limits:
+          cpu: "1"
           memory: 1Gi
       volumeSpec:
         persistentVolumeClaim:
@@ -264,7 +295,7 @@ spec:
     image: percona/percona-backup-mongodb:2.15.0
 ```
 
-With only one or two instances, add `unsafeFlags.replsetSize: true`. For MongoDB 7.0, use `percona/percona-server-mongodb:7.0.43-23`; it doesn't need `GLIBC_TUNABLES`. The operator stores the `app` user's password in the `app` key of `catalog-custom-user-secret`. Services connect to `catalog-rs0` on port 27017.
+With only one or two replicas, add `unsafeFlags.replsetSize: true`. For MongoDB 7.0, use `percona/percona-server-mongodb:7.0.43-23`; it doesn't need `GLIBC_TUNABLES`. The operator stores the `app` user's password in the `app` key of `catalog-custom-user-secret`. Services connect to `catalog-rs0` on port 27017.
 
 </Tab>
 <Tab value="MySQL">
@@ -309,6 +340,7 @@ spec:
               cpu: 100m
               memory: 512Mi
             limits:
+              cpu: "1"
               memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
@@ -392,7 +424,7 @@ spec:
               drop: [ALL]
 ```
 
-MOCO doesn't create the app's database, so an additional Job uses MOCO's `moco-writable` account to create the `app` database and `app` user. The `zeabur.com/app-database` and `zeabur.com/app-secret` annotations tell Zeabur which database and password secret the app uses. MySQL works without them, but **Connect to a service** in the interface won't find the app account. Services connect to `moco-shopdb-primary` on port 3306.
+MOCO doesn't create the app's database, so an additional Job uses MOCO's `moco-writable` account to create the `app` database and `app` user. The `zeabur.com/app-database` and `zeabur.com/app-secret` annotations tell Zeabur OSS which database and password secret the app uses. MySQL works without them, but **Connect to a service** in the interface won't find the app account. Services connect to `moco-shopdb-primary` on port 3306.
 
 </Tab>
 <Tab value="MariaDB">
@@ -442,8 +474,9 @@ spec:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 512Mi
     limits:
+      cpu: "1"
       memory: 512Mi
   podSecurityContext:
     runAsNonRoot: true
@@ -459,7 +492,7 @@ spec:
       drop: [ALL]
 ```
 
-For two or more instances, add `replication: {enabled: true}` and connect services to `blogdb-primary`. With one instance, connect to `blogdb` on port 3306.
+For two or more replicas, add `replication: {enabled: true}` and connect services to `blogdb-primary`. With one replica, connect to `blogdb` on port 3306.
 
 </Tab>
 <Tab value="Dragonfly">
@@ -487,9 +520,10 @@ spec:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 384Mi
     limits:
-      memory: 512Mi
+      cpu: "1"
+      memory: 384Mi
   authentication:
     passwordFromSecret:
       name: cache-auth
@@ -646,7 +680,6 @@ Other engines store backup settings in the following objects, using the same nam
 | MongoDB | In the PerconaServerMongoDB's `spec.backup`, `storages.backups.s3` sets the bucket and endpoint, `credentialsSecret` points to the key secret (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`), and `tasks` contains a `scheduled` entry. An immediate backup is a PerconaServerMongoDBBackup. |
 | MySQL | ServiceAccount `<name>-backup` and BackupPolicy `<name>-backups`. The MySQLCluster's `spec.backupPolicyName` points to the policy. |
 | MariaDB | Backup `<name>-scheduled`, where `schedule.cron` sets the schedule and `maxRetention` sets the retention period. |
-| Dragonfly | Add `--s3_endpoint` and `--s3_use_https` to the Dragonfly's `spec.args`, read keys through `spec.env`, and change `spec.snapshot.dir` to `s3://<bucket>/<folder>`. |
 
 To see all the fields, set up backups once in the interface, then inspect the result with `kubectl -n shop get <kind> <name> -o yaml`.
 
@@ -702,7 +735,7 @@ The `zeabur.com/restored-*` annotations make the interface show restore informat
 
 ## Resize and troubleshoot failures
 
-- To change **Instances**, **Size**, or **Storage per instance**, edit them in **Settings**, then select **Review changes**. Storage can only increase, and the storage class must support expansion. Dragonfly's snapshot volume size is set at creation; the settings form doesn't support expanding it.
+- To change **Replicas**, CPU and memory, or **Storage per replica**, edit them in **Settings**, then select **Review changes**. Storage can only increase, and the storage class must support expansion. Dragonfly's snapshot volume size is set at creation; the settings form doesn't support expanding it.
 - If you can't find a database engine, check its operator in **Components**. If the page explicitly says you don't have permission to read it, ask an administrator for the required permission.
 - If a database stays **Unknown** or isn't ready after creation, check **Events** and **Logs** to confirm that the operator, volumes, node resources, and image are available.
 - If you can't set up PostgreSQL backups, first check that the Barman Cloud plugin is installed and you can read it. The plugin comes with the CloudNativePG component, and **How to install** on the **Backups** tab lists the commands.

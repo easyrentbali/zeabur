@@ -1,9 +1,12 @@
 //! The way traffic travels to a service, hop by hop, and where it stops.
 
+use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::diagnosis::Message;
-use crate::source::Origin;
+use crate::health::Health;
+use crate::readiness::{Condition, Readiness};
+use crate::source::{Evidence, ObjectReference};
 
 /// What kind of address a trace follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -73,7 +76,7 @@ pub struct Hop {
     pub message: Message,
     /// The objects and fields it rests on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence: Vec<Origin>,
+    pub evidence: Vec<Evidence>,
 }
 
 /// The way to one address of a service.
@@ -86,7 +89,7 @@ pub struct RouteTrace {
     /// The domain (`*` for a rule without a host) or the Service's DNS name, with its port.
     pub address: String,
     /// The object that makes the address: the Ingress, `HTTPRoute` or Service.
-    pub via: Origin,
+    pub via: ObjectReference,
     /// The hops, in the order traffic takes them.
     pub hops: Vec<Hop>,
     /// `failed` when a hop failed, `unknown` when none failed and one is unknown, else `ok`.
@@ -112,31 +115,24 @@ pub enum DnsState {
     Unknown,
 }
 
-/// How a domain's certificate stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub enum CertificateState {
-    /// cert-manager's `Certificate` is `Ready`.
-    Ready,
-    /// cert-manager is issuing it, or has not said yet.
-    Issuing,
-    /// cert-manager tried and failed; it retries on its own.
-    Failed,
-    /// No `Certificate` manages it, or it could not be read.
-    NotChecked,
-}
-
 /// A domain's certificate, as cert-manager reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct CertificateCheck {
-    /// How it stands.
-    pub state: CertificateState,
+    /// How it stands, with its ACME challenge: `Ok` issued, `Progress` issuing, `Fail` failed
+    /// (cert-manager retries on its own), `Idle` when no `Certificate` manages it or it could not
+    /// be read.
+    pub health: Health,
     /// The `Certificate`, when one manages it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The `Certificate`'s kstatus readiness, when one manages it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<Readiness>,
+    /// The `Certificate`'s `status.conditions`, as cert-manager writes them.
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
     /// cert-manager's reason (`Failed`, `DoesNotExist`) or the ACME challenge's state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -145,7 +141,53 @@ pub struct CertificateCheck {
     pub message: Option<String>,
     /// When it expires (`status.notAfter`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub not_after: Option<String>,
+    pub not_after: Option<Timestamp>,
+    /// It failed because Let's Encrypt refused for its rate limit, in cert-manager's words.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub rate_limited: bool,
+}
+
+impl CertificateCheck {
+    /// Whether cert-manager's `message` says that Let's Encrypt refused for its rate limit.
+    #[must_use]
+    pub fn says_rate_limited(message: &str) -> bool {
+        let message = message.to_ascii_lowercase();
+        message.contains("ratelimited")
+            || ["certificates", "new certificates", "orders", "new orders"]
+                .iter()
+                .any(|what| message.contains(&format!("too many {what}")))
+    }
+}
+
+/// How far setting up a domain is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub enum DomainSetup {
+    /// DNS points here, and the certificate, if any, is issued or not cert-manager's.
+    Valid,
+    /// A record is missing, or issuing the certificate failed.
+    Invalid,
+    /// cert-manager issues the certificate.
+    Pending,
+    /// DNS points at other addresses: a CDN in front, or a record to change.
+    Elsewhere,
+    /// DNS could not be checked.
+    Unknown,
+}
+
+impl DomainSetup {
+    /// The setup of a domain whose DNS is `dns` and whose certificate is `certificate`.
+    #[must_use]
+    pub const fn of(dns: DnsState, certificate: Option<Health>) -> Self {
+        match (dns, certificate) {
+            (DnsState::Missing, _) | (_, Some(Health::Fail)) => Self::Invalid,
+            (_, Some(Health::Progress)) => Self::Pending,
+            (DnsState::PointsHere, _) => Self::Valid,
+            (DnsState::Elsewhere, _) => Self::Elsewhere,
+            (DnsState::Unknown, _) => Self::Unknown,
+        }
+    }
 }
 
 /// What setting up a domain needs and how far it is.
@@ -153,9 +195,10 @@ pub struct CertificateCheck {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct DomainCheck {
-    /// The addresses the domain's DNS should point to: the route's `status.loadBalancer`, or
-    /// another route's of the same class while it has none. Empty when none is known.
-    pub target: Vec<String>,
+    /// The records the domain's DNS should have: the ones the cluster's admin set, else made from
+    /// the route's `status.loadBalancer`, or another route's of the same class while it has none.
+    /// Empty when none is known.
+    pub records: Vec<DnsRecord>,
     /// Whether it points there.
     pub dns: DnsState,
     /// The addresses it resolved to.
@@ -164,6 +207,107 @@ pub struct DomainCheck {
     /// Its certificate, when the route lists the host for HTTPS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<CertificateCheck>,
+    /// How far its setup is, from `dns` and `certificate`.
+    pub setup: DomainSetup,
+    /// An sslip.io or nip.io name, which resolves to the address it carries and needs no record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    /// A name whose last label ends in a digit right before the dotted address, which reads as
+    /// part of the address.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_as_address: bool,
+}
+
+/// A DNS record a domain should have, for the name the page shows it with.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DnsRecord {
+    /// The record type, such as `A`, `AAAA` or `CNAME`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The value, as written.
+    pub value: String,
+}
+
+impl DnsRecord {
+    /// A record of `kind` with `value`.
+    #[must_use]
+    pub fn new(kind: &str, value: &str) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    /// The records that send a name to `addresses`: an A or AAAA record per IP address, else one
+    /// CNAME to the first host name, since a name with a CNAME can have no other record.
+    #[must_use]
+    pub fn for_addresses(addresses: &[String]) -> Vec<Self> {
+        let ips: Vec<Self> = addresses
+            .iter()
+            .filter_map(|a| {
+                let kind = match a.parse::<std::net::IpAddr>().ok()? {
+                    std::net::IpAddr::V4(_) => "A",
+                    std::net::IpAddr::V6(_) => "AAAA",
+                };
+                Some(Self::new(kind, a))
+            })
+            .collect();
+        if !ips.is_empty() {
+            return ips;
+        }
+        addresses
+            .first()
+            .map(|host| Self::new("CNAME", host))
+            .into_iter()
+            .collect()
+    }
+
+    /// The value as an IP address, written the way a resolver writes it.
+    #[must_use]
+    pub fn address(&self) -> Option<String> {
+        self.value
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|ip| ip.to_string())
+    }
+
+    /// The value as a host name to look up, when it is one.
+    #[must_use]
+    pub fn host(&self) -> Option<String> {
+        let host = self.value.trim().trim_end_matches('.').to_ascii_lowercase();
+        (self.address().is_none() && host.contains('.') && crate::kernel::dns::is_hostname(&host))
+            .then_some(host)
+    }
+}
+
+/// Whether `host` is an sslip.io or nip.io name.
+#[must_use]
+pub fn is_sslip(host: &str) -> bool {
+    host.ends_with(".sslip.io") || host.ends_with(".nip.io")
+}
+
+/// Whether `host` is an sslip.io or nip.io name with a digit right before its dotted address
+/// (`web-5.203.0.113.7.sslip.io`), which reads as part of the address.
+#[must_use]
+pub fn reads_as_address(host: &str) -> bool {
+    let Some(rest) = host
+        .strip_suffix(".sslip.io")
+        .or_else(|| host.strip_suffix(".nip.io"))
+    else {
+        return false;
+    };
+    let labels: Vec<&str> = rest.split('.').collect();
+    let Some((before, address)) = labels.len().checked_sub(4).map(|at| labels.split_at(at)) else {
+        return false;
+    };
+    address
+        .iter()
+        .all(|n| (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+        && before
+            .last()
+            .is_some_and(|l| l.ends_with(|c: char| c.is_ascii_digit()))
 }
 
 impl RouteTrace {
@@ -171,5 +315,64 @@ impl RouteTrace {
     #[must_use]
     pub fn first_failure(&self) -> Option<&Hop> {
         self.hops.iter().find(|h| h.status == HopStatus::Failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_sslip_name_is_told_from_one_that_reads_as_part_of_its_address() {
+        assert!(is_sslip("web.203-0-113-7.sslip.io"));
+        assert!(is_sslip("a.nip.io"));
+        assert!(!is_sslip("sslip.io.example.com"));
+        assert!(reads_as_address("web-5.203.0.113.7.sslip.io"));
+        assert!(reads_as_address("5.203.0.113.7.nip.io"));
+        assert!(!reads_as_address("web.203.0.113.7.sslip.io"));
+        assert!(!reads_as_address("203.0.113.7.sslip.io"));
+        assert!(!reads_as_address("web-5.203-0-113-7.sslip.io"));
+        assert!(!reads_as_address("web-5.203.0.113.7.example.com"));
+    }
+
+    #[test]
+    fn a_domain_setup_names_a_missing_record_or_failed_certificate_first() {
+        assert_eq!(
+            DomainSetup::of(DnsState::Missing, Some(Health::Progress)),
+            DomainSetup::Invalid
+        );
+        assert_eq!(
+            DomainSetup::of(DnsState::PointsHere, Some(Health::Fail)),
+            DomainSetup::Invalid
+        );
+        assert_eq!(
+            DomainSetup::of(DnsState::Elsewhere, Some(Health::Progress)),
+            DomainSetup::Pending
+        );
+        assert_eq!(
+            DomainSetup::of(DnsState::PointsHere, Some(Health::Idle)),
+            DomainSetup::Valid
+        );
+        assert_eq!(
+            DomainSetup::of(DnsState::Elsewhere, None),
+            DomainSetup::Elsewhere
+        );
+        assert_eq!(
+            DomainSetup::of(DnsState::Unknown, None),
+            DomainSetup::Unknown
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_is_read_from_cert_managers_words() {
+        assert!(CertificateCheck::says_rate_limited(
+            "429 urn:ietf:params:acme:error:rateLimited: too many certificates already issued"
+        ));
+        assert!(CertificateCheck::says_rate_limited(
+            "Too many new orders recently"
+        ));
+        assert!(!CertificateCheck::says_rate_limited(
+            "DNS problem: NXDOMAIN"
+        ));
     }
 }

@@ -1,7 +1,6 @@
 ---
 title: 添加共享的 S3 备份目的地
 description: 添加 S3 存储位置，供数据库、K8up 和 Velero 备份选用，并了解密钥复制与轮换的影响。
-source: "93444605d69c"
 ---
 
 打开**集群** → **备份**，在上方的 **S3 目的地**点击**添加目的地**。添加一次后，数据库、卷和集群的备份表单都能直接选用，不用每次重新填写端点和密钥。
@@ -11,6 +10,8 @@ source: "93444605d69c"
 ## 获取 S3 存储桶
 
 还没有存储桶时，Cloudflare R2 和 Backblaze B2 都提供兼容 S3 的存储。创建私有的存储桶，备份放在集群外面，集群出问题也还在。
+
+只有一台服务器、又不想先注册外部账号时，可以在项目里创建[对象存储](../deploy/object-storage.mdx)，把内部 S3 端点、存储桶和密钥登记成目的地，先试试备份。这样的备份还在同一个集群里，集群丢失时，这些备份也会一起没了。
 
 ### Cloudflare R2
 
@@ -32,7 +33,7 @@ source: "93444605d69c"
 - 添加和编辑需要在 `zeabur-s3-destinations` Namespace 中写入 ConfigMap 和 Secret 的权限，管理员账号具备这些权限。
 - 在备份表单中选择目的地，需要能读取 `zeabur-s3-destinations` 的 Secret，并在备份所在的 Namespace 中创建 Secret。
 
-所有登录用户都能看到目的地的名称和位置，但 Zeabur Chart 没有授予任何人读取其中 Secret 的权限。没有这项权限的成员在备份表单中只能选择**手动输入**，自行填写密钥。
+所有登录用户都能看到目的地的名称和位置，但 Zeabur 开源版 Chart 没有授予任何人读取其中 Secret 的权限。没有这项权限的成员在备份表单中只能选择**手动输入**，自行填写密钥。
 
 ## 添加目的地
 
@@ -51,6 +52,7 @@ source: "93444605d69c"
 | **文件夹** | 选填，备份会存放在这个路径下，不能包含空格或 `..`。 |
 | **区域** | 存储服务需要时填写。 |
 | **访问密钥 ID**、**私密访问密钥** | 新增时两项都要填写。 |
+| **CA 证书** | 可选。端点的证书由私有 CA 签发时（例如自建的 MinIO），粘贴 PEM 格式的 CA 证书。由公共 CA 签发时留空。集群备份会信任这个 CA，数据库和卷备份暂时不会用到。 |
 
 ![新增 S3 目的地的表单，填写了 Backblaze B2 的端点、存储桶和密钥](../images/shots/s3-destination-add.avif)
 
@@ -76,7 +78,7 @@ source: "93444605d69c"
 
 新的备份表单会在 **S3 目的地**菜单中默认选中第一个添加的目的地，也可以选择其他名称或**手动输入**。选择目的地后，表单会自动填入端点、存储桶、区域和文件夹，并隐藏密钥字段。应用前检查最终的文件夹路径，有些备份会在目的地的文件夹下再加一层。
 
-应用时，Zeabur 会将目的地的密钥复制到备份自己的 Secret 中。数据库和 K8up 的 Secret 放在项目的 Namespace 中，Velero 的放在 Velero 的 Namespace 中。之后备份只读取复制过去的密钥，所以即使移除目的地或 Zeabur，备份也会照常运行。
+应用时，Zeabur 开源版会将目的地的密钥复制到备份自己的 Secret 中。数据库和 K8up 的 Secret 放在项目的 Namespace 中，Velero 的放在 Velero 的 Namespace 中。之后备份只读取复制过去的密钥，所以即使移除目的地或 Zeabur 开源版，备份也会照常运行。
 
 ## 更换密钥
 
@@ -98,7 +100,7 @@ source: "93444605d69c"
 
 ## 用 kubectl 完成相同操作
 
-一个目的地由 `zeabur-s3-destinations` Namespace 中两个同名的对象组成：ConfigMap 存放端点、存储桶、区域和文件夹，Secret 存放密钥。两个对象都要带有 label `zeabur.com/s3-destination: <名称>`，Zeabur 才会列入列表。`region` 和 `prefix` 没有值时可以省略。
+一个目的地由 `zeabur-s3-destinations` Namespace 中两个同名的对象组成：ConfigMap 存放端点、存储桶、区域和文件夹，Secret 存放密钥。两个对象都要带有 label `zeabur.com/s3-destination: <名称>`，Zeabur 开源版才会列入列表。`region` 和 `prefix` 没有值时可以省略。可选的 `caCert` 键存放 PEM 格式的 CA 证书。
 
 ```yaml
 apiVersion: v1

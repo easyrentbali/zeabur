@@ -2,7 +2,6 @@
 //! (`clusterTools`); see `zeabur_plan::terminal` and the `tools` module. A tools pod's plan is
 //! read and applied with Zeabur's own service account, in the terminal namespace.
 
-use serde_json::Value;
 use zeabur_core::problem::{Denied, Kind, Problem};
 use zeabur_kube::k8s_openapi::api::core::v1::Pod;
 use zeabur_kube::{Cluster, ClusterExt as _, ResourceRef};
@@ -11,7 +10,7 @@ use zeabur_plan::{Change, Plan, PlanRequest, Warning};
 
 use super::plan_problem;
 use crate::access::Handoff;
-use crate::error::{ApiError, get_read, read_problem};
+use crate::error::{ApiError, get_read, list_read, read_problem};
 use crate::settings::TerminalSettings;
 
 /// Who a terminal plan is for.
@@ -26,30 +25,21 @@ pub(crate) struct Planner<'a> {
 }
 
 impl<'a> Planner<'a> {
-    /// The namespace and the cluster a plan for `request` writes with: the terminal namespace and
-    /// Zeabur's service account for a tools pod, the project and `person` otherwise.
-    pub(crate) fn writer(
-        &self,
-        request: &PlanRequest,
-        project: &'a str,
-        person: &'a dyn Cluster,
-    ) -> Result<(&'a str, &'a dyn Cluster), ApiError> {
-        if request
-            .changes
-            .iter()
-            .any(|c| matches!(c, Change::ClusterTools))
-        {
-            Ok((
-                &self.settings.namespace,
-                self.zeabur.ok_or_else(local_mode)?,
-            ))
-        } else {
-            Ok((project, person))
-        }
+    /// The namespace and the cluster a tools pod's plan writes with: the terminal namespace and
+    /// Zeabur's service account.
+    pub(crate) fn tools_writer(&self) -> Result<(&'a str, &'a dyn Cluster), ApiError> {
+        Ok((
+            &self.settings.namespace,
+            self.zeabur.ok_or_else(local_mode)?,
+        ))
     }
 }
 
 /// The plan for a request with a terminal change, which must be its only change.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "a terminal plans its two changes and refuses every other"
+)]
 pub(crate) async fn compute(
     planner: &Planner<'_>,
     cluster: &dyn Cluster,
@@ -75,58 +65,8 @@ pub(crate) async fn compute(
             )
             .await
         }
-        Change::ClusterTools => tools(planner, cluster, project, made_at).await,
-        Change::Env { .. }
-        | Change::Data { .. }
-        | Change::AddDomain(_)
-        | Change::Certificate(_)
-        | Change::RenameDomain { .. }
-        | Change::RemoveDomain { .. }
-        | Change::Redirect(_)
-        | Change::EnvImport(_)
-        | Change::PublicPort(_)
-        | Change::BasicAuth(_)
-        | Change::ErrorPageHtml(_)
-        | Change::PageServer(_)
-        | Change::Template(_)
-        | Change::ErrorPages(_)
-        | Change::IpAllow(_)
-        | Change::EgressLimit(_)
-        | Change::Maintenance(_)
-        | Change::Restart { .. }
-        | Change::Rollback { .. }
-        | Change::ExpandVolume { .. }
-        | Change::LabelVolume(_)
-        | Change::AddVolume { .. }
-        | Change::EditMount { .. }
-        | Change::RemoveVolume { .. }
-        | Change::SwapClaim { .. }
-        | Change::Probe { .. }
-        | Change::Image { .. }
-        | Change::Rebuild { .. }
-        | Change::UploadToken { .. }
-        | Change::ArchiveDigest { .. }
-        | Change::BuildOptions(_)
-        | Change::AutoUpdate { .. }
-        | Change::Scale { .. }
-        | Change::ConfigReload { .. }
-        | Change::SecurityProfile { .. }
-        | Change::Resources { .. }
-        | Change::Edit { .. }
-        | Change::Create { .. }
-        | Change::CreateUploadService(_)
-        | Change::DeployKey { .. }
-        | Change::CopyS3Keys(_)
-        | Change::Delete { .. }
-        | Change::CreateProject { .. }
-        | Change::Adopt
-        | Change::Unadopt
-        | Change::DeleteProject
-        | Change::Details { .. }
-        | Change::BuildLimits { .. }
-        | Change::ScheduleTask { .. }
-        | Change::RunTask { .. }
-        | Change::EditTask { .. } => Err(ApiError::from(Problem::new(
+        Change::ClusterTools => tools(planner, cluster, project).await,
+        _ => Err(ApiError::from(Problem::new(
             Kind::BadRequest,
             "This change is not a terminal's.",
         ))),
@@ -137,7 +77,7 @@ pub(crate) async fn read_pod(
     cluster: &dyn Cluster,
     namespace: &str,
     pod: &str,
-) -> Result<Value, ApiError> {
+) -> Result<Pod, ApiError> {
     crate::pods::exec::outside_node_shells(namespace)?;
     let found = cluster
         .find_object(&ResourceRef::of::<Pod>(), Some(namespace), pod)
@@ -150,18 +90,9 @@ pub(crate) async fn read_pod(
             )
         })?
         .ok_or_else(|| Problem::new(Kind::NotFound, format!("There is no pod named {pod}.")))?;
-    serde_json::to_value(found)
+    found
+        .try_parse()
         .map_err(|e| ApiError::from(Problem::new(Kind::Internal, e.to_string())))
-}
-
-fn right(verb: &str, resource: &str, namespace: &str, name: Option<&str>) -> Denied {
-    Denied {
-        verb: verb.to_owned(),
-        group: String::new(),
-        resource: resource.to_owned(),
-        name: name.map(str::to_owned),
-        namespace: Some(namespace.to_owned()),
-    }
 }
 
 /// The rights of `wanted` the person lacks; none when all are granted or kube-apiserver would not
@@ -196,14 +127,21 @@ async fn debug_container(
             .map_err(plan_problem)?;
     let mut wanted = Vec::new();
     if !plan.objects.is_empty() {
-        wanted.push(right(
+        wanted.push(Denied::new(
             "patch",
+            "",
             "pods/ephemeralcontainers",
-            project,
+            Some(project),
             Some(pod),
         ));
     }
-    wanted.push(right("get", "pods/exec", project, Some(pod)));
+    wanted.push(Denied::new(
+        "get",
+        "",
+        "pods/exec",
+        Some(project),
+        Some(pod),
+    ));
     plan.warnings.extend(rights_missing(cluster, wanted).await);
     Ok(plan)
 }
@@ -223,27 +161,27 @@ pub(crate) fn local_mode() -> ApiError {
 
 /// The person's tools pod for `scope` that still runs or is starting, among `pods`.
 pub(crate) fn running_tools_pod(
-    pods: &[Value],
+    pods: &[Pod],
     person: &str,
     scope: ToolsScope<'_>,
 ) -> Option<String> {
     let key = plans::person_key(person);
     pods.iter()
         .filter(|p| plans::is_tools_pod_of(p, &key, scope))
-        .filter(|p| p.pointer("/metadata/deletionTimestamp").is_none())
+        .filter(|p| p.metadata.deletion_timestamp.is_none())
         .find(|p| {
             matches!(
-                p.pointer("/status/phase").and_then(Value::as_str),
+                p.status.as_ref().and_then(|s| s.phase.as_deref()),
                 None | Some("Pending" | "Running")
             )
         })
-        .and_then(|p| p.pointer("/metadata/name")?.as_str().map(str::to_owned))
+        .and_then(|p| p.metadata.name.clone())
 }
 
 pub(crate) async fn list_pods(
     cluster: &dyn Cluster,
     namespace: &str,
-) -> Result<Vec<Value>, ApiError> {
+) -> Result<Vec<Pod>, ApiError> {
     let pods = cluster
         .list_kind(&ResourceRef::of::<Pod>(), Some(namespace))
         .await
@@ -251,18 +189,12 @@ pub(crate) async fn list_pods(
             read_problem(
                 e,
                 &format!("the pods of {namespace}"),
-                Denied {
-                    verb: "list".to_owned(),
-                    group: String::new(),
-                    resource: "pods".to_owned(),
-                    name: None,
-                    namespace: Some(namespace.to_owned()),
-                },
+                list_read("", "pods", Some(namespace)),
             )
         })?;
     Ok(pods
         .into_iter()
-        .filter_map(|p| serde_json::to_value(p).ok())
+        .filter_map(|p| p.try_parse().ok())
         .collect())
 }
 
@@ -272,7 +204,6 @@ async fn tools(
     planner: &Planner<'_>,
     cluster: &dyn Cluster,
     project: &str,
-    made_at: &str,
 ) -> Result<Plan, ApiError> {
     let (Some(handoff), Some(zeabur)) = (planner.handoff, planner.zeabur) else {
         return Err(local_mode());
@@ -288,7 +219,6 @@ async fn tools(
         namespace,
         ToolsScope::Project(project),
         &pods,
-        made_at,
     ))
 }
 
@@ -299,8 +229,7 @@ pub(crate) fn tools_plan(
     handoff: &Handoff,
     namespace: &str,
     scope: ToolsScope<'_>,
-    pods: &[Value],
-    made_at: &str,
+    pods: &[Pod],
 ) -> Plan {
     if let Some(pod) = running_tools_pod(pods, planner.person, scope) {
         return plans::tools_pod_reused(namespace, &pod);
@@ -310,11 +239,10 @@ pub(crate) fn tools_plan(
         namespace,
         scope,
         person: planner.person,
-        credential_expires_at: Some(handoff.expires_at.to_string()),
+        credential_expires_at: Some(handoff.expires_at),
         image: &settings.tools_image,
         deadline_seconds: settings.tools_deadline_seconds,
         grace_seconds: i64::try_from(settings.tools_grace.as_secs()).unwrap_or(i64::MAX),
         resources: &settings.tools_resources,
-        made_at,
     })
 }

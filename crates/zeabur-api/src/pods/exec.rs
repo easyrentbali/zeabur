@@ -8,12 +8,11 @@
 //! `get` [k8s-verbs], and only from Kubernetes 1.31 does kube-apiserver also require `create`, as
 //! it always has for `kubectl exec` over SPDY [kep-4006]. Like every request, the terminal goes
 //! with the person's credential
-//! ([`ClusterAccess::for_request`](crate::access::ClusterAccess::for_request)).
-//! `command` may repeat, one argument each, as in the Kubernetes API; it
-//! defaults to `/bin/sh`. Images without a shell (distroless images [distroless]) end the session
-//! at once with `command-not-found`, which the interface explains; a `debugContainer` plan adds
-//! an ephemeral container with a shell to the pod, and `container` names it to open a terminal
-//! there ([`super::debug`]).
+//! ([`ClusterAccess::for_request`](crate::access::ClusterAccess::for_request)). `command` may
+//! repeat, one argument each, as in the Kubernetes API; it defaults to `/bin/sh`. Images without a
+//! shell (distroless images [distroless]) end the session at once with `command-not-found`, which
+//! the interface explains; a `debugContainer` plan adds an ephemeral container with a shell to the
+//! pod, and `container` names it to open a terminal there ([`super::debug`]).
 //!
 //! # Protocol
 //!
@@ -32,22 +31,23 @@
 //! closes with `1000`. It also closes on its own with **`4001` "idle, reconnect"** after [`IDLE`]
 //! without a byte either way. The kubelet has the same kind of limit
 //! (`--streaming-connection-idle-timeout`, four hours by default [kubelet]); a browser tab is left
-//! open more easily than a shell, so Zeabur's is shorter. When the person signs out, the server
-//! closes their terminals at once with **`4002` "signed out"**.
+//! open more easily than a shell, so Zeabur's is shorter. When the person's session ends (sign-out,
+//! its idle or absolute limit, a refused renewal), the server closes their terminals at once with
+//! **`4002` "signed out"**.
 //!
 //! Codes 4000–4999 are for private use [rfc6455] (§7.4.2).
 //!
 //! # Origin
 //!
 //! A WebSocket handshake is a `GET`, which the browser sends with the person's cookies from any
-//! page, and the same-origin policy does not cover a WebSocket: the server must check the
-//! `Origin` header itself [rfc6455] (§10.2). The upgrade is refused unless `Origin` names this
-//! server and, when the browser sends it, `Sec-Fetch-Site` is `same-origin` [fetch-metadata].
-//! "This server" is the configured public origin
+//! page, and the same-origin policy does not cover a WebSocket: the server must check the `Origin`
+//! header itself [rfc6455] (§10.2). The upgrade is refused unless `Origin` names this server and,
+//! when the browser sends it, `Sec-Fetch-Site` is `same-origin` [fetch-metadata]. "This server" is
+//! the configured public origin
 //! ([`ClusterAccess::public_origin`](crate::access::ClusterAccess::public_origin)) in the
 //! in-cluster server; locally, where no public URL is configured, it is scheme `http` or `https`
-//! with the authority equal to `Host`. A request without `Origin` is
-//! refused: browsers always send it on a WebSocket handshake [rfc6455] (§4.1).
+//! with the authority equal to `Host`. A request without `Origin` is refused: browsers always send
+//! it on a WebSocket handshake [rfc6455] (§4.1).
 //!
 //! # Privacy
 //!
@@ -80,22 +80,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRef, FromRequestParts, Path, RawQuery};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use axum::extract::{FromRef, FromRequestParts, RawQuery};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, header};
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use utoipa::{IntoParams, ToSchema};
 use zeabur_core::guard::{self, Origins};
 use zeabur_core::problem::{Denied, Kind, Problem};
+use zeabur_kube::k8s_openapi::api::core::v1::Pod;
 use zeabur_kube::{
     Cluster, ClusterExt as _, ExecRequest, ExecSession, ExitStatus, ResourceRef, TerminalSize,
 };
 
-use crate::error::{ApiError, get_read, read_problem, review_refusal};
+use crate::error::{ApiError, Problems, get_read, read_problem, review_refusal};
+use crate::extract::{Path, WebSocketUpgrade};
 use crate::handlers::AppState;
 
 /// How long a terminal may stay without a byte either way before the server closes it.
@@ -117,7 +118,7 @@ const DRAIN: Duration = Duration::from_secs(2);
 /// The close code after [`IDLE`].
 pub const CLOSE_IDLE: u16 = 4001;
 
-/// The close code when the person signs out.
+/// The close code when the person's session ends.
 pub const CLOSE_SIGNED_OUT: u16 = 4002;
 
 /// A control frame from the browser.
@@ -247,8 +248,10 @@ pub(crate) struct Terminal {
     pub(crate) idle: Duration,
     /// The person's token, for a tools pod (see the `tools` module).
     pub(crate) handoff: Option<crate::access::Handoff>,
-    /// Turns `true` when the person signs out.
+    /// Turns `true` or closes when the person's session ends.
     pub(crate) signed_out: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Receives [`Feature::TerminalOpened`](zeabur_telemetry::Feature) once a session is ready.
+    pub(crate) used: Option<crate::used::Used>,
 }
 
 impl<S> FromRequestParts<S> for Terminal
@@ -273,6 +276,7 @@ where
                     idle: state.terminal_idle,
                     handoff: state.access.handoff(parts),
                     signed_out: state.access.signed_out(parts),
+                    used: state.used.clone(),
                 })
         } else {
             Err(ApiError::from(Problem::new(
@@ -288,18 +292,17 @@ where
 ///
 /// Binary messages carry terminal bytes both ways; text messages are JSON control frames,
 /// `ClientFrame` to the server and `ServerFrame` to the browser. The handshake answers `101
-/// Switching Protocols`; every later failure (`403` with `denied` naming `create` on
-/// `pods/exec`; a pod or container that does not exist, a container that is not running) arrives
-/// as an `error` frame, which a browser can read where it cannot read a refused handshake. After
-/// `exit` or `error` the server closes with `1000`; it closes with `4001` after 15 minutes without
-/// a byte either way. A handshake
-/// from another origin is refused with `403`.
+/// Switching Protocols`; every later failure (`403` with `denied` naming `create` on `pods/exec`; a
+/// pod or container that does not exist, a container that is not running) arrives as an `error`
+/// frame, which a browser can read where it cannot read a refused handshake. After `exit` or
+/// `error` the server closes with `1000`; it closes with `4001` after 15 minutes without a byte
+/// either way. A handshake from another origin is refused with `403`.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/pods/{pod}/exec", tag = "pods",
     operation_id = "openPodTerminal",
-    params(("project" = String, Path), ("pod" = String, Path), ExecParams),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), ExecParams),
     responses((status = 101, description = "Switched to the terminal's WebSocket"),
-              (status = 401, body = Problem, content_type = "application/problem+json"),
-              (status = 403, body = Problem, content_type = "application/problem+json")))]
+              Problems<401>,
+              Problems<403>))]
 pub(crate) async fn exec(
     terminal: Terminal,
     Path((project, pod)): Path<(String, String)>,
@@ -308,6 +311,7 @@ pub(crate) async fn exec(
 ) -> Response {
     let query = ExecQuery::parse(query.as_deref());
     upgrade
+        .0
         .max_message_size(MAX_MESSAGE)
         .on_upgrade(move |socket| run(socket, terminal, project, pod, query))
 }
@@ -331,6 +335,9 @@ async fn run(
         }
     };
     if send_frame(&mut socket, &ServerFrame::Ready { container }).await {
+        if let Some(used) = &terminal.used {
+            used(zeabur_telemetry::Feature::TerminalOpened);
+        }
         relay(socket, session, terminal.idle, terminal.signed_out).await;
     }
 }
@@ -351,7 +358,10 @@ async fn open(
         .await
         .map_err(|e| read_problem(e, &what, get_read("", "pods", Some(project), pod)))?
         .ok_or_else(|| Problem::new(Kind::NotFound, format!("There is no pod named {pod}.")))?;
-    let container = pick_container(&object.data, pod, query.container)?;
+    let object: Pod = object
+        .try_parse()
+        .map_err(|e| ApiError::from(Problem::new(Kind::Internal, e.to_string())))?;
+    let container = pick_container(&object, pod, query.container)?;
     let right = exec_right(project, pod);
     if matches!(cluster.review_access(&right).await, Ok(false)) {
         return Err(exec_refusal(review_refusal(
@@ -385,13 +395,7 @@ pub(crate) fn outside_node_shells(namespace: &str) -> Result<(), ApiError> {
 
 /// `create` on `pods/exec`, which a terminal takes.
 pub(crate) fn exec_right(namespace: &str, pod: &str) -> Denied {
-    Denied {
-        verb: "create".to_owned(),
-        group: String::new(),
-        resource: "pods/exec".to_owned(),
-        name: Some(pod.to_owned()),
-        namespace: Some(namespace.to_owned()),
-    }
+    Denied::new("create", "", "pods/exec", Some(namespace), Some(pod))
 }
 
 /// R8: the one right a terminal needs, which an administrator can grant in this project alone;
@@ -407,36 +411,66 @@ pub(crate) fn exec_refusal(mut refusal: ApiError) -> ApiError {
     refusal
 }
 
-fn names<'a>(pod: &'a Value, path: &str) -> Vec<&'a str> {
-    pod.pointer(path)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c.get("name")?.as_str())
-        .collect()
+/// A container that is not running.
+pub(crate) struct NotRunning {
+    /// Why, from its status (`CrashLoopBackOff`, `CreateContainerConfigError`), if it says.
+    pub reason: Option<String>,
+}
+
+/// Whether `container` of `pod` is not running; `None` when it runs.
+pub(crate) fn not_running(pod: &Pod, container: &str) -> Option<NotRunning> {
+    let state = pod
+        .status
+        .iter()
+        .flat_map(|s| {
+            s.container_statuses
+                .iter()
+                .chain(&s.ephemeral_container_statuses)
+                .flatten()
+        })
+        .find(|s| s.name == container)
+        .and_then(|s| s.state.as_ref());
+    if state.is_some_and(|s| s.running.is_some()) {
+        return None;
+    }
+    let reason = state.and_then(|s| {
+        s.waiting
+            .as_ref()
+            .and_then(|w| w.reason.clone())
+            .or_else(|| s.terminated.as_ref().and_then(|t| t.reason.clone()))
+    });
+    Some(NotRunning { reason })
 }
 
 /// The container asked for, or the pod's default; refused when the pod has no such container or
 /// it is not running. An ephemeral container (a debug container) is one only when asked for by
 /// name.
 pub(crate) fn pick_container(
-    pod: &Value,
+    pod: &Pod,
     name: &str,
     asked: Option<String>,
 ) -> Result<String, ApiError> {
-    let containers = names(pod, "/spec/containers");
-    let ephemeral = names(pod, "/spec/ephemeralContainers");
+    let spec = pod.spec.as_ref();
+    let containers: Vec<&str> = spec
+        .iter()
+        .flat_map(|s| &s.containers)
+        .map(|c| c.name.as_str())
+        .collect();
+    let is_ephemeral = |name: &str| {
+        spec.iter()
+            .flat_map(|s| s.ephemeral_containers.iter().flatten())
+            .any(|c| c.name == name)
+    };
     let default = pod
-        .pointer("/metadata/annotations/kubectl.kubernetes.io~1default-container")
-        .and_then(Value::as_str)
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("kubectl.kubernetes.io/default-container"))
+        .map(String::as_str)
         .filter(|d| containers.contains(d))
         .or_else(|| containers.first().copied());
     let container = match asked {
-        Some(asked)
-            if containers.contains(&asked.as_str()) || ephemeral.contains(&asked.as_str()) =>
-        {
-            asked
-        }
+        Some(asked) if containers.contains(&asked.as_str()) || is_ephemeral(&asked) => asked,
         Some(asked) => {
             return Err(Problem::new(
                 Kind::NotFound,
@@ -448,24 +482,11 @@ pub(crate) fn pick_container(
             .ok_or_else(|| Problem::new(Kind::NotFound, format!("Pod {name} has no containers.")))?
             .to_owned(),
     };
-    let state = [
-        "/status/containerStatuses",
-        "/status/ephemeralContainerStatuses",
-    ]
-    .into_iter()
-    .filter_map(|path| pod.pointer(path).and_then(Value::as_array))
-    .flatten()
-    .find(|s| s.get("name").and_then(Value::as_str) == Some(container.as_str()))
-    .and_then(|s| s.get("state"));
-    if state.and_then(|s| s.get("running")).is_some() {
+    let Some(stopped) = not_running(pod, &container) else {
         return Ok(container);
-    }
-    let why = state
-        .and_then(|s| {
-            s.pointer("/waiting/reason")
-                .or_else(|| s.pointer("/terminated/reason"))
-        })
-        .and_then(Value::as_str)
+    };
+    let why = stopped
+        .reason
         .map_or_else(String::new, |reason| format!(" ({reason})"));
     let mut problem = Problem::new(
         Kind::Conflict,
@@ -478,8 +499,8 @@ pub(crate) fn pick_container(
     Err(problem.into())
 }
 
-/// Copies bytes both ways until the process ends, the browser leaves, the person signs out or
-/// the terminal idles.
+/// Copies bytes both ways until the process ends, the browser leaves, the person's session ends
+/// or the terminal idles.
 /// Standard input is written as the process takes it, so a process that is busy writing output
 /// never blocks the reading of more input, nor the other way round.
 pub(crate) async fn relay(
@@ -552,13 +573,12 @@ pub(crate) async fn relay(
     }
 }
 
-/// Completes when the person signs out; never when nobody can.
+/// Completes when the session ends: the channel turns `true` at sign-out and closes when the
+/// session ends any other way. Never completes when nobody signs in.
 async fn signed_out_signal(signed_out: &mut Option<tokio::sync::watch::Receiver<bool>>) {
     match signed_out {
         Some(receiver) => {
-            if receiver.wait_for(|ended| *ended).await.is_err() {
-                std::future::pending::<()>().await;
-            }
+            drop(receiver.wait_for(|ended| *ended).await);
         }
         None => std::future::pending().await,
     }

@@ -4,7 +4,7 @@ import { useId, useState } from "react"
 import CaretDownIcon from "~icons/ph/caret-down"
 import MagnifyingGlassIcon from "~icons/ph/magnifying-glass"
 
-import { isStatus, toProblem } from "@/api/client"
+import { isStatus, toProblem, type Schemas } from "@/api/client"
 import { projectsQuery } from "@/api/queries"
 import { AdoptMenu } from "@/components/adopt"
 import { NewProjectButton } from "@/components/new-project"
@@ -13,8 +13,7 @@ import { ProjectCollection, ProjectViewSwitch } from "@/components/project-card"
 import { ProjectIcon } from "@/components/project-icon"
 import { useT } from "@/i18n"
 import { projectsAsList } from "@/lib/stores"
-import { otherNamespaces } from "@/model/project"
-import { countsHealth, healthRank } from "@/model/service"
+import { mayAdoptNone, otherNamespaces, projectRank, readable } from "@/model/project"
 import {
   Empty,
   EmptyDescription,
@@ -86,7 +85,7 @@ export function OtherNamespaces({
               <Link
                 to="/projects/$project"
                 params={{ project: p.name }}
-                className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-sm outline-none hover:bg-v2-surface-hover"
+                className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-sm focus-inset hover:bg-v2-surface-hover"
               >
                 <ProjectIcon icon={p.icon} />
                 <span className="truncate font-medium" translate="no">
@@ -110,21 +109,63 @@ export function OtherNamespaces({
   )
 }
 
+/** No project to show; one who may not create projects is sent to an admin. */
+function NoProjects({ denied }: { denied: boolean }) {
+  const t = useT()
+  return (
+    <Empty size="sm">
+      <EmptyHeader>
+        <EmptyMedia>
+          <Illustration kind="empty" seed="projects" />
+        </EmptyMedia>
+        <EmptyTitle>{t("cluster.noProjects")}</EmptyTitle>
+        <EmptyDescription>
+          {denied ? t("projects.noneDenied") : t("projects.noneBody")}
+        </EmptyDescription>
+      </EmptyHeader>
+    </Empty>
+  )
+}
+
+function HiddenProjects({ count }: { count: number }) {
+  const t = useT()
+  if (count === 0) return null
+  return <p className="type-meta text-muted-foreground">{t("projects.hidden", count)}</p>
+}
+
+/** Namespaces that are not projects yet. Nothing for a person who may not create projects:
+ * adopting a namespace creates one. */
+export function OtherNamespacesSection({ items }: { items: Schemas.ProjectSummary[] }) {
+  const t = useT()
+  const [showSystem, setShowSystem] = useState(false)
+  const switchId = useId()
+  if (mayAdoptNone(items)) return null
+  return (
+    <details className="group flex flex-col gap-3">
+      <summary className="cursor-pointer type-heading">{t("projects.other")}</summary>
+      <div className="flex flex-wrap items-end justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Switch id={switchId} checked={showSystem} onCheckedChange={setShowSystem} />
+          <Label htmlFor={switchId}>{t("projects.showSystem")}</Label>
+        </div>
+      </div>
+      <OtherNamespaces namespaces={otherNamespaces(items, showSystem)} />
+    </details>
+  )
+}
+
 export function ProjectsPage() {
   const t = useT()
   const search = route.useSearch()
   const navigate = useNavigate({ from: "/projects" })
   const projects = useQuery(projectsQuery)
   const list = projectsAsList.useValue()
-  const [showSystem, setShowSystem] = useState(false)
-  const switchId = useId()
-  const items = projects.data?.items ?? []
-  const rank = (p: (typeof items)[number]) =>
-    p.health ? healthRank[countsHealth(p.health)] : healthRank.ok
+  const all = projects.data?.items ?? []
+  const items = readable(all)
+  const hidden = all.length - items.length
   const adopted = items
     .filter((p) => p.adopted)
-    .toSorted((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
-  const other = otherNamespaces(items, showSystem)
+    .toSorted((a, b) => projectRank(a) - projectRank(b) || a.name.localeCompare(b.name))
 
   return (
     <PageColumn gap="lg" className="mt-6 mb-12 md:mt-10">
@@ -136,7 +177,7 @@ export function ProjectsPage() {
             {projects.data ? (
               <NewProjectButton
                 canCreate={projects.data.canCreate}
-                taken={items.map((p) => p.name)}
+                taken={all.map((p) => p.name)}
               />
             ) : null}
           </span>
@@ -179,26 +220,10 @@ export function ProjectsPage() {
               }
             />
           ) : (
-            <Empty size="sm">
-              <EmptyHeader>
-                <EmptyMedia>
-                  <Illustration kind="empty" seed="projects" />
-                </EmptyMedia>
-                <EmptyTitle>{t("cluster.noProjects")}</EmptyTitle>
-                <EmptyDescription>{t("projects.noneBody")}</EmptyDescription>
-              </EmptyHeader>
-            </Empty>
+            <NoProjects denied={projects.data.canCreate.denied === true} />
           )}
-          <section className="flex flex-col gap-3">
-            <div className="flex flex-wrap items-end justify-between gap-2">
-              <h2 className="type-heading">{t("projects.other")}</h2>
-              <div className="flex items-center gap-2">
-                <Switch id={switchId} checked={showSystem} onCheckedChange={setShowSystem} />
-                <Label htmlFor={switchId}>{t("projects.showSystem")}</Label>
-              </div>
-            </div>
-            <OtherNamespaces namespaces={other} />
-          </section>
+          <HiddenProjects count={hidden} />
+          <OtherNamespacesSection items={items} />
         </>
       )}
     </PageColumn>

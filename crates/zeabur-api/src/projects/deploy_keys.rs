@@ -1,39 +1,33 @@
-//! Deploy keys for Zeabur Builder: `POST /projects/{p}/deploy-keys`.
+//! Deploy keys for Zeabur Builder.
 //!
-//! It makes an SSH key pair whose public half the person adds to the repository on its Git host;
-//! the private half never leaves the server in the clear.
-//!
-//! The answer carries the private key sealed (AES-256-GCM under the plan key, as plan tokens
-//! are), bound to the person, the project and the Git host. A plan's
-//! [`Change::DeployKey`] hands it back; `open` turns it into
-//! the `create` of a `kubernetes.io/ssh-auth` Secret with the private key and the host's
-//! `known_hosts`, which Zeabur Builder requires. The plan shows the Secret with its values hidden,
-//! like every Secret it writes.
+//! A plan's [`Change::CreateBuiltService`] or [`Change::SetBuild`] from Git with a deploy key names
+//! the Git host. The plan checks the host's `known_hosts` lines (`host_lines`), which Zeabur
+//! Builder requires, and shows the `create` of a `kubernetes.io/ssh-auth` Secret with its values
+//! hidden, like every Secret it writes; the apply makes the SSH key pair (`private_key`) and writes
+//! the private key into that Secret. The private key never leaves the server. The person then reads
+//! the public key from the Secret (`POST /projects/{p}/builds/{build}/deploy-key`) and adds it to
+//! the repository on its Git host.
 //!
 //! GitHub's and GitLab's host keys are pinned here. For any other host the person gives its
 //! `known_hosts` lines, from `ssh-keyscan` and checked against the fingerprints the host
-//! publishes; the answer repeats each key's fingerprint. Zeabur does not fetch a host key over the
-//! network, since a first connection cannot tell a real host from one in between.
+//! publishes (`POST /projects/{p}/deploy-keys/host-keys` repeats each key's fingerprint). Zeabur
+//! does not fetch a host key over the network, since a first connection cannot tell a real host
+//! from one in between.
 
 use std::collections::BTreeMap;
 
-use axum::Json;
-use axum::extract::{Path, State};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use utoipa::ToSchema;
-use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem};
-use zeabur_plan::{Change, PlanRequest};
+use zeabur_core::problem::{Kind, Problem};
+use zeabur_modules::zeabur_builder;
+use zeabur_plan::builds::{BUILDER_GROUP, BUILDER_VERSION};
+use zeabur_plan::{
+    BuildSource, BuiltServiceChange, Change, GitAccess, PlanRequest, SetBuildChange,
+};
 
-use crate::error::{ApiError, get_read, read_problem};
-use crate::handlers::{AppState, Person};
-use crate::plan_token::{self as token, PlanKey, TokenError};
-
-const PREFIX: &str = "k1.";
-/// How long a sealed key may wait for its plan: long enough to add the key on the Git host.
-const LIFETIME_SECONDS: i64 = 24 * 60 * 60;
-/// The label Zeabur Builder reads credentials by.
-pub const GIT_CREDENTIALS_LABEL: &str = "builder.zeabur.com/git-credentials";
+use crate::error::{ApiError, Problems, get_read, read_problem};
+use crate::extract::{Json, Path};
+use crate::handlers::Person;
 
 /// The Git hosts a deploy key is made for, with their published Ed25519 host keys.
 ///
@@ -73,17 +67,11 @@ pub struct TrustedHostKey {
     pub fingerprint: String,
 }
 
-/// A new deploy key.
+/// The host keys a deploy key's Secret will trust.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct DeployKeyResponse {
-    /// The public key, one `ssh-ed25519 …` line, to add on the Git host.
-    pub public_key: String,
-    /// The private key, sealed: give it back in a plan's `deployKey` change.
-    pub key: String,
-    /// When the sealed key stops working, RFC 3339.
-    pub expires_at: String,
-    /// The host keys the Secret will trust.
+pub struct DeployKeyHost {
+    /// Each host key, to compare with the fingerprints the host publishes.
     pub host_keys: Vec<TrustedHostKey>,
 }
 
@@ -95,18 +83,6 @@ pub struct DeployKeyPublic {
     pub public_key: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct Claims {
-    person: String,
-    project: String,
-    host: String,
-    private: String,
-    expires_at: i64,
-    /// The person's `known_hosts` lines, for a host whose keys are not pinned.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    known_hosts: Option<String>,
-}
-
 fn known_hosts(host: &str) -> Option<&'static str> {
     KNOWN_HOSTS
         .iter()
@@ -114,8 +90,14 @@ fn known_hosts(host: &str) -> Option<&'static str> {
         .map(|(_, line)| *line)
 }
 
+/// Whether Zeabur pins the host keys of `host` (`name` or `name:port`), so the person need not
+/// give them: GitHub's and GitLab's, on the SSH port 22.
+pub(crate) fn pinned(host: &str) -> bool {
+    split_port(host).is_some_and(|(name, port)| port == 22 && known_hosts(name).is_some())
+}
+
 /// The name and port of `host:port`, `[v6]:port` or a bare name.
-fn split_port(host: &str) -> Option<(&str, u16)> {
+pub(crate) fn split_port(host: &str) -> Option<(&str, u16)> {
     if let Some(rest) = host.strip_prefix('[') {
         let (name, after) = rest.split_once(']')?;
         let port = match after.strip_prefix(':') {
@@ -180,74 +162,64 @@ fn trusted(host: &str, given: Option<&str>) -> Result<(String, Vec<TrustedHostKe
     Ok((lines, shown))
 }
 
-fn key_of(state: &AppState) -> Result<std::sync::Arc<PlanKey>, ApiError> {
-    state.plan_key.clone().ok_or_else(|| {
-        ApiError::from(Problem::new(
-            Kind::Internal,
-            "Zeabur could not make a token key when it started, so it cannot seal a deploy key.",
-        ))
-    })
-}
-
-/// Makes an SSH deploy key for a repository on `host`: the public key to add there, and the
-/// private key sealed for the plan that creates its Secret.
-#[utoipa::path(post, path = "/api/v1/projects/{project}/deploy-keys", tag = "projects",
-    operation_id = "createDeployKey",
-    params(("project" = String, Path, description = "The project's namespace")),
+/// The host keys a deploy key for `host` will trust: the pinned ones for GitHub and GitLab, else
+/// those of the `known_hosts` lines given. Makes no key.
+#[utoipa::path(post, path = "/api/v1/projects/{project}/deploy-keys/host-keys", tag = "projects",
+    operation_id = "inspectDeployKeyHost",
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
     request_body = DeployKeyRequest,
-    responses((status = 200, body = DeployKeyResponse),
-              (status = 400, body = Problem, content_type = PROBLEM)))]
-pub(crate) async fn create(
-    State(state): State<AppState>,
-    Person(cluster): Person,
-    Path(project): Path<String>,
+    responses((status = 200, body = DeployKeyHost),
+              Problems<400>))]
+pub(crate) async fn host_keys(
+    Person(_): Person,
+    Path(_project): Path<String>,
     Json(request): Json<DeployKeyRequest>,
-) -> Result<Json<DeployKeyResponse>, ApiError> {
+) -> Result<Json<DeployKeyHost>, ApiError> {
     let host = request.host.trim().to_ascii_lowercase();
-    let (lines, host_keys) = trusted(&host, request.known_hosts.as_deref())?;
-    let pinned =
-        split_port(&host).is_some_and(|(name, port)| port == 22 && known_hosts(name).is_some());
-    let sealing = key_of(&state)?;
-    let identity = cluster
-        .whoami()
-        .await
-        .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
-    let pair = zeabur_core::ssh::deploy_key(&format!("zeabur {project}")).map_err(random)?;
-    let now = (state.clock)().as_second();
-    let expires_at = now.saturating_add(LIFETIME_SECONDS);
-    let claims = Claims {
-        person: identity.username,
-        project,
-        host,
-        private: pair.private,
-        expires_at,
-        known_hosts: (!pinned).then_some(lines),
-    };
-    let key = token::sign_as(&sealing, PREFIX, &claims).map_err(random)?;
-    Ok(Json(DeployKeyResponse {
-        public_key: pair.public,
-        key,
-        expires_at: zeabur_kube::k8s_openapi::jiff::Timestamp::from_second(expires_at)
-            .unwrap_or(zeabur_kube::k8s_openapi::jiff::Timestamp::UNIX_EPOCH)
-            .to_string(),
-        host_keys,
-    }))
+    let (_, host_keys) = trusted(&host, request.known_hosts.as_deref())?;
+    Ok(Json(DeployKeyHost { host_keys }))
 }
 
-/// The public key of the deploy key in Secret `name`, read as the person, for adding it to the
-/// Git host again. Only on the person's request: the Secret holds the private key too.
-#[utoipa::path(post, path = "/api/v1/projects/{project}/deploy-keys/{name}/public", tag = "projects",
+/// The public key of the deploy key `Build` `build` reads its repository with, read as the
+/// person, for adding it to the Git host. Only on the person's request: the Secret holds the
+/// private key too.
+#[utoipa::path(post, path = "/api/v1/projects/{project}/builds/{build}/deploy-key", tag = "projects",
     operation_id = "revealDeployKey",
-    params(("project" = String, Path, description = "The project's namespace"),
-           ("name" = String, Path, description = "The Secret holding the key")),
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace"),
+           ("build" = String, Path, description = "The `Build`")),
     responses((status = 200, body = DeployKeyPublic),
-              (status = 400, body = Problem, content_type = PROBLEM),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM)))]
+              Problems<400>,
+              Problems<403>,
+              Problems<404>))]
 pub(crate) async fn public(
     Person(cluster): Person,
-    Path((project, name)): Path<(String, String)>,
+    Path((project, build)): Path<(String, String)>,
 ) -> Result<Json<DeployKeyPublic>, ApiError> {
+    let resource = zeabur_kube::ResourceRef::new(BUILDER_GROUP, BUILDER_VERSION, "builds", "Build");
+    let found = cluster
+        .get_object(&resource, Some(&project), &build)
+        .await
+        .map_err(|e| {
+            read_problem(
+                e,
+                &format!("Build {build}"),
+                get_read(BUILDER_GROUP, "builds", Some(&project), &build),
+            )
+        })?;
+    let parsed = found
+        .as_ref()
+        .map(|object| zeabur_modules::try_parsed_all(std::slice::from_ref(object)))
+        .transpose()
+        .map_err(|e| ApiError::from(e.into_problem(&format!("Build {build}"))))?;
+    let name = parsed
+        .and_then(|builds| zeabur_builder::builds(&builds, None).pop())
+        .and_then(|b| b.credentials)
+        .map(|c| c.name)
+        .ok_or_else(|| {
+            refused(&format!(
+                "Build {build} reads its repository without a key."
+            ))
+        })?;
     let values = cluster.reveal_secret(&project, &name).await.map_err(|e| {
         read_problem(
             e,
@@ -274,78 +246,57 @@ fn refused(detail: &str) -> ApiError {
     ApiError::from(Problem::new(Kind::BadRequest, detail))
 }
 
-/// `request` with each `deployKey` change opened into the `create` of its Secret; the request
-/// as it is when it has none.
+/// The checked `known_hosts` lines of each host a deploy key of `request` reads from, by host as
+/// [`zeabur_plan::deploy_key_host`] names it.
 ///
 /// # Errors
 ///
-/// `400` for a key that does not open, has expired, or was made for another person or project.
-pub(crate) fn open(
-    state: &AppState,
-    person: &str,
-    project: &str,
-    request: &PlanRequest,
-) -> Result<PlanRequest, ApiError> {
-    if !request
-        .changes
-        .iter()
-        .any(|c| matches!(c, Change::DeployKey { .. }))
-    {
-        return Ok(request.clone());
+/// `400` for a host that is not pinned and has no valid `known_hosts` lines, or for two deploy
+/// keys that give one host different lines.
+pub(crate) fn host_lines(request: &PlanRequest) -> Result<BTreeMap<String, String>, ApiError> {
+    let mut lines = BTreeMap::new();
+    for change in &request.changes {
+        let (Change::CreateBuiltService(BuiltServiceChange { build, .. })
+        | Change::SetBuild(SetBuildChange { build, .. })) = change
+        else {
+            continue;
+        };
+        let BuildSource::Git {
+            url,
+            access: GitAccess::DeployKey { known_hosts },
+            ..
+        } = &build.source
+        else {
+            continue;
+        };
+        let host = zeabur_plan::deploy_key_host(url)
+            .ok_or_else(|| refused("Use a repository URL like git@github.com:acme/web.git."))?;
+        let (trusted, _) = trusted(&host, known_hosts.as_deref())?;
+        if lines.get(&host).is_some_and(|other| *other != trusted) {
+            return Err(refused(&format!(
+                "Two deploy keys for {host} give different known_hosts lines."
+            )));
+        }
+        lines.insert(host, trusted);
     }
-    let sealing = key_of(state)?;
-    let now = (state.clock)().as_second();
-    let changes = request
-        .changes
-        .iter()
-        .map(|change| {
-            let Change::DeployKey { name, key } = change else {
-                return Ok(change.clone());
-            };
-            let claims: Claims = token::open_as(&sealing, PREFIX, key).map_err(|e| match e {
-                TokenError::Expired | TokenError::Malformed => {
-                    refused("The deploy key is not one Zeabur made. Make a new one.")
-                }
-                TokenError::Altered => refused(
-                    "The deploy key was altered, or is not from this server. Make a new one.",
-                ),
-            })?;
-            if now >= claims.expires_at {
-                return Err(refused(
-                    "The deploy key expired before it was used. Make a new one and add it again.",
-                ));
-            }
-            if claims.person != person || claims.project != project {
-                return Err(refused(
-                    "This deploy key was made for someone else or another project.",
-                ));
-            }
-            let hosts = match claims.known_hosts {
-                Some(lines) => lines,
-                None => trusted(&claims.host, None)?.0,
-            };
-            Ok(Change::Create {
-                object: secret(name, &claims.private, &hosts),
-                yaml: None,
-            })
-        })
-        .collect::<Result<Vec<_>, ApiError>>()?;
-    Ok(PlanRequest { changes })
+    Ok(lines)
 }
 
-fn secret(name: &str, private: &str, known_hosts: &str) -> serde_json::Value {
-    let labels = BTreeMap::from([(GIT_CREDENTIALS_LABEL, "true")]);
-    json!({
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "metadata": {"name": name, "labels": labels},
-        "type": "kubernetes.io/ssh-auth",
-        "stringData": {"ssh-privatekey": private, "known_hosts": known_hosts},
-    })
+/// A new private key for a deploy key of `project`.
+///
+/// # Errors
+///
+/// `500` when the random number generator fails.
+pub(crate) fn private_key(project: &str) -> Result<String, ApiError> {
+    Ok(zeabur_core::ssh::deploy_key(&format!("zeabur {project}"))
+        .map_err(random)?
+        .private)
 }
 
 #[cfg(test)]
 mod tests {
+    use zeabur_plan::{BuildInput, BuiltServiceChange};
+
     use super::*;
 
     #[test]
@@ -372,14 +323,34 @@ mod tests {
     }
 
     #[test]
-    fn the_secret_is_one_zeabur_builder_reads() {
-        let object = secret("web-git", "PRIVATE", "github.com ssh-ed25519 AAAA\n");
-        assert_eq!(object["type"], "kubernetes.io/ssh-auth");
-        assert_eq!(object["metadata"]["labels"][GIT_CREDENTIALS_LABEL], "true");
-        assert_eq!(object["stringData"]["ssh-privatekey"], "PRIVATE");
-        assert_eq!(
-            object["stringData"]["known_hosts"],
-            "github.com ssh-ed25519 AAAA\n"
-        );
+    fn a_deploy_key_trusts_the_pinned_lines_of_its_host() {
+        let build = |known_hosts: Option<&str>| {
+            Change::CreateBuiltService(BuiltServiceChange {
+                name: "web".to_owned(),
+                port: None,
+                host: None,
+                variables: Vec::new(),
+                security: None,
+                build: BuildInput {
+                    source: BuildSource::Git {
+                        url: "git@github.com:acme/web.git".to_owned(),
+                        branch: None,
+                        access: GitAccess::DeployKey {
+                            known_hosts: known_hosts.map(str::to_owned),
+                        },
+                    },
+                    method: zeabur_plan::BuildMethod::Railpack,
+                    directory: None,
+                    dockerfile: None,
+                    build_variables: Vec::new(),
+                },
+            })
+        };
+        let lines = host_lines(&PlanRequest {
+            changes: vec![build(None), build(Some("ignored for a pinned host"))],
+        })
+        .unwrap();
+        assert_eq!(lines.keys().collect::<Vec<_>>(), ["github.com"]);
+        assert!(lines["github.com"].starts_with("github.com ssh-ed25519 "));
     }
 }

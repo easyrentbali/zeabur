@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use secrecy::SecretString;
 use secrecy::zeroize::Zeroizing;
-use zeabur_api::plan_token::PlanKey;
+use zeabur_api::sealing::PlanKey;
 use zeabur_auth::client::ExtraRoots;
 use zeabur_auth::session::Limits;
 use zeabur_auth::url::BaseUrl;
@@ -16,8 +16,11 @@ use zeabur_auth::url::BaseUrl;
 ///
 /// People sign in through Zeabur Identity; register Zeabur there as a confidential client with the
 /// redirect URI `<public URL>/auth/callback` and the audience kube-apiserver accepts.
+///
+/// To install Zeabur Catalog components from the command line, run `zeabur components --help`.
 #[derive(Debug, clap::Parser)]
 #[command(version)]
+#[expect(clippy::struct_excessive_bools, reason = "each is a flag of its own")]
 pub(crate) struct Args {
     /// Address to listen on. The default takes IPv4 and IPv6 connections where the node has both
     /// (see `listen` in `main.rs`).
@@ -43,8 +46,8 @@ pub(crate) struct Args {
     /// A file holding the client secret (a mounted Secret).
     #[arg(long, env = "ZEABUR_CLIENT_SECRET_FILE")]
     pub(crate) client_secret_file: PathBuf,
-    /// A file holding the 32-byte key plan tokens are sealed with (a mounted Secret): 32 raw
-    /// bytes, or 64 hexadecimal digits.
+    /// A file holding the 32-byte key values a plan carries are sealed with (a mounted Secret): 32
+    /// raw bytes, or 64 hexadecimal digits.
     #[arg(long, env = "ZEABUR_PLAN_KEY_FILE")]
     pub(crate) plan_key_file: PathBuf,
     /// The chart installed the member roles (`zeabur-member`, `zeabur-project-developer`,
@@ -52,18 +55,16 @@ pub(crate) struct Args {
     /// environment variable, `true` or `false`.
     #[arg(long, env = "ZEABUR_MEMBER_ROLES")]
     pub(crate) member_roles: bool,
-    /// Minutes a session may go unused before it ends. Zeabur Identity's idle limit for the
-    /// account, when shorter, applies instead.
-    #[arg(long, env = "ZEABUR_SESSION_IDLE_MINUTES", default_value_t = 60)]
-    pub(crate) session_idle_minutes: u32,
-    /// Hours a session lasts at most, used or not.
-    #[arg(long, env = "ZEABUR_SESSION_MAX_HOURS", default_value_t = 12)]
-    pub(crate) session_max_hours: u32,
     /// The metrics store history is read from, until someone chooses another in the settings: a
     /// Service port serving the Prometheus HTTP API, as `namespace/name:port`. Empty: where
     /// Zeabur Catalog installs VictoriaMetrics.
     #[arg(long, env = "ZEABUR_METRICS_SERVICE", default_value = "")]
     pub(crate) metrics_service: String,
+    /// The log store log history is read from when Zeabur has no Zeabur Proxy: a Service port
+    /// serving VictoriaLogs' HTTP API, as `namespace/name:port`. Empty: where Zeabur Catalog
+    /// installs VictoriaLogs.
+    #[arg(long, env = "ZEABUR_LOGS_SERVICE", default_value = "")]
+    pub(crate) logs_service: String,
     /// What the interface calls the cluster, until someone renames it in the settings, such as
     /// `shop-prod`. Empty: a name read from the nodes, else the public URL's host.
     #[arg(long, env = "ZEABUR_CLUSTER_NAME", default_value = "")]
@@ -83,10 +84,6 @@ pub(crate) struct Args {
     /// deployed from Git.
     #[arg(long, env = "ZEABUR_BUILD_REGISTRY", default_value = "")]
     pub(crate) build_registry: String,
-    /// A PEM file of the certificate authorities that sign the build registry's certificate, on
-    /// top of the platform's roots. Needs `--build-registry`.
-    #[arg(long, env = "ZEABUR_BUILD_REGISTRY_CA_FILE")]
-    pub(crate) build_registry_ca_file: Option<PathBuf>,
     /// A PEM file of certificate authorities Zeabur trusts, on top of the platform's roots, for
     /// every HTTPS connection it makes: the issuer, registries, object stores and GitHub.
     #[arg(long, env = "ZEABUR_EXTRA_CA_FILE")]
@@ -141,6 +138,13 @@ pub(crate) struct Args {
     /// (docs/reference/telemetry.mdx). `true` or `false`. `DO_NOT_TRACK` turns it off.
     #[arg(long, env = "ZEABUR_UPDATE_CHECK", default_value_t = true, action = clap::ArgAction::Set)]
     pub(crate) update_check: bool,
+    /// Where Zeabur reads Zeabur Catalog's API: an `https://` URL, such as a mirror.
+    #[arg(long, env = "ZEABUR_CATALOG_URL", default_value = zeabur_api::CATALOG_URL)]
+    pub(crate) catalog_url: String,
+    /// Fetch newer templates from Zeabur Catalog (docs/reference/telemetry.mdx). `true` or
+    /// `false`. `DO_NOT_TRACK` does not turn it off.
+    #[arg(long, env = "ZEABUR_TEMPLATE_FETCH", default_value_t = true, action = clap::ArgAction::Set)]
+    pub(crate) template_fetch: bool,
     /// Zeabur's own Deployment in `--namespace`, read as the person to tell how Zeabur was
     /// installed. Empty: not known.
     #[arg(long, env = "ZEABUR_DEPLOYMENT", default_value = "")]
@@ -163,7 +167,6 @@ pub(crate) struct Config {
 
 impl Args {
     /// Checks every value and reads the files.
-    #[expect(clippy::too_many_lines, reason = "one step per flag")]
     pub(crate) fn check(&self) -> Result<Config, String> {
         let public_url =
             BaseUrl::parse_root(&self.public_url).map_err(|e| format!("--public-url: {e}"))?;
@@ -203,8 +206,12 @@ impl Args {
                 zeabur_api::settings::parse_service_port(&self.metrics_service)
                     .map_err(|e| format!("--metrics-service: {e}"))?;
         }
+        if !self.logs_service.is_empty() {
+            settings.logs_store = zeabur_api::settings::parse_service_port(&self.logs_service)
+                .map_err(|e| format!("--logs-service: {e}"))?;
+        }
         if !self.namespace.is_empty() {
-            if !zeabur_plan::checks::is_dns_label(&self.namespace) {
+            if !zeabur_core::dns::is_dns_label(&self.namespace) {
                 return Err(format!(
                     "--namespace: {:?} is not a namespace's name",
                     self.namespace
@@ -219,21 +226,14 @@ impl Args {
             );
         }
         (settings.domains, settings.builds) = (domains(self)?, builds(self)?);
-        settings.trusted_ca = self.trusted_ca(&settings.builds)?;
-        let authority = public_url.authority();
-        settings.public_host = Some(
-            authority
-                .strip_prefix('[')
-                .and_then(|rest| rest.split_once(']'))
-                .map_or_else(
-                    || authority.split(':').next().unwrap_or(authority),
-                    |(host, _)| host,
-                )
-                .to_owned(),
-        );
+        settings.trusted_ca = bundle(&[(&self.extra_ca_file, "--extra-ca-file")])?;
+        settings.public_host = Some(host(public_url.authority()).to_owned());
+        settings.public_url = Some(public_url.as_str().to_owned());
         settings.identity.issuer = Some(issuer.to_string());
         settings.identity.project_roles = self.member_roles;
         settings.update_check = self.update_check && !zeabur_telemetry::do_not_track();
+        settings.catalog_url = catalog_url(&self.catalog_url)?;
+        settings.template_fetch = self.template_fetch;
         if !self.deployment.is_empty() {
             settings.deployment = Some(self.deployment.clone());
         }
@@ -253,11 +253,6 @@ impl Args {
                     .map_err(|e| format!("--proxy-url, --proxy-ca-file: {e}"))?,
             ),
         };
-        if self.session_idle_minutes == 0 || self.session_max_hours == 0 {
-            return Err(
-                "--session-idle-minutes and --session-max-hours must be at least 1".to_owned(),
-            );
-        }
         Ok(Config {
             public_url,
             issuer,
@@ -265,33 +260,15 @@ impl Args {
             client_id: self.client_id.clone(),
             client_secret: SecretString::from(secret),
             plan_key,
-            limits: Limits {
-                idle: i64::from(self.session_idle_minutes) * 60,
-                absolute: i64::from(self.session_max_hours) * 3600,
-                ..Limits::default()
-            },
+            limits: Limits::default(),
             settings,
             proxy,
         })
     }
-
-    /// One PEM bundle of the extra CAs and the build registry's CA.
-    fn trusted_ca(
-        &self,
-        builds: &zeabur_api::settings::BuildSettings,
-    ) -> Result<Option<Vec<u8>>, String> {
-        if self.build_registry_ca_file.is_some() && builds.registry.is_none() {
-            return Err("--build-registry-ca-file needs --build-registry".to_owned());
-        }
-        bundle(&[
-            (&self.extra_ca_file, "--extra-ca-file"),
-            (&self.build_registry_ca_file, "--build-registry-ca-file"),
-        ])
-    }
 }
 
 /// The PEM files given, each checked, joined into one bundle; `None` when none is given.
-fn bundle(files: &[(&Option<PathBuf>, &str)]) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn bundle(files: &[(&Option<PathBuf>, &str)]) -> Result<Option<Vec<u8>>, String> {
     let mut bundle: Option<Vec<u8>> = None;
     for &(path, flag) in files {
         let Some(path) = path else { continue };
@@ -313,7 +290,7 @@ fn domains(args: &Args) -> Result<zeabur_api::settings::DomainSettings, String> 
         .map_err(|e| format!("--domain-suffixes: {e}"))?;
     let issuer = args.cluster_issuer.trim();
     if !issuer.is_empty() {
-        if !zeabur_plan::checks::is_dns_subdomain(issuer) {
+        if !zeabur_core::dns::is_dns_subdomain(issuer) {
             return Err(format!(
                 "--cluster-issuer: {:?} is not a ClusterIssuer's name",
                 args.cluster_issuer
@@ -334,7 +311,7 @@ fn builds(args: &Args) -> Result<zeabur_api::settings::BuildSettings, String> {
         .split_once(':')
         .map_or((registry, None), |(host, port)| (host, Some(port)));
     let port_ok = port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p > 0));
-    if !(zeabur_plan::checks::is_dns_subdomain(host) && port_ok) {
+    if !(zeabur_core::dns::is_dns_subdomain(host) && port_ok) {
         return Err(format!(
             "--build-registry: {:?} is not a registry such as zot.zot.svc:5000",
             args.build_registry
@@ -369,7 +346,7 @@ fn terminal(
             image.clone_into(setting);
         }
     }
-    if !zeabur_plan::checks::is_dns_label(&args.terminal_namespace) {
+    if !zeabur_core::dns::is_dns_label(&args.terminal_namespace) {
         return Err(format!(
             "--terminal-namespace: {:?} is not a namespace's name",
             args.terminal_namespace
@@ -450,6 +427,30 @@ fn plan_key(bytes: &[u8]) -> Option<PlanKey> {
         *byte = u8::from_str_radix(pair, 16).ok()?;
     }
     Some(PlanKey::from_bytes(key))
+}
+
+/// The host of an authority: without its port, and an IPv6 address without brackets.
+fn host(authority: &str) -> &str {
+    authority
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .map_or_else(
+            || authority.split(':').next().unwrap_or(authority),
+            |(host, _)| host,
+        )
+}
+
+/// `--catalog-url` as Zeabur reads it: `https://`, ending in `/`.
+pub(crate) fn catalog_url(text: &str) -> Result<String, String> {
+    let url: axum::http::Uri = text.parse().map_err(|e| format!("--catalog-url: {e}"))?;
+    if url.scheme_str() != Some("https") || url.host().is_none() {
+        return Err("--catalog-url: must be an https:// URL".to_owned());
+    }
+    Ok(if text.ends_with('/') {
+        text.to_owned()
+    } else {
+        format!("{text}/")
+    })
 }
 
 #[cfg(test)]
@@ -537,10 +538,10 @@ mod tests {
         assert!(error.starts_with("--plan-key-file:"), "{error}");
         let error = args(&files, &["--plan-key-file", "/nonexistent/key"]).unwrap_err();
         assert!(error.contains("cannot read"), "{error}");
-        let error = args(&files, &["--session-idle-minutes", "0"]).unwrap_err();
-        assert!(error.contains("at least 1"), "{error}");
         let error = args(&files, &["--metrics-service", "prometheus:9090"]).unwrap_err();
         assert!(error.starts_with("--metrics-service:"), "{error}");
+        let error = args(&files, &["--logs-service", "victoria-logs:9428"]).unwrap_err();
+        assert!(error.starts_with("--logs-service:"), "{error}");
         let error = args(&files, &["--namespace", "Default"]).unwrap_err();
         assert!(error.starts_with("--namespace:"), "{error}");
         let error = args(&files, &["--terminal-namespace", "Tools"]).unwrap_err();
@@ -589,6 +590,22 @@ mod tests {
     }
 
     #[test]
+    fn the_catalog_is_read_over_https_only_and_template_updates_can_be_turned_off() {
+        let files = Files::new("catalog-url");
+        let config = args(&files, &["--template-fetch", "false"]).unwrap();
+        assert!(!config.settings.template_fetch);
+        let config = args(&files, &["--catalog-url", "https://catalog.mirror.svc/v1"]).unwrap();
+        assert_eq!(
+            config.settings.catalog_url,
+            "https://catalog.mirror.svc/v1/"
+        );
+        for url in ["catalog.example.com", "http://catalog.mirror.svc/v1/"] {
+            let error = args(&files, &["--catalog-url", url]).unwrap_err();
+            assert!(error.starts_with("--catalog-url:"), "{error}");
+        }
+    }
+
+    #[test]
     fn the_metrics_store_and_the_settings_namespace_are_optional() {
         let files = Files::new("settings");
         let config = args(&files, &[]).unwrap();
@@ -596,11 +613,13 @@ mod tests {
             config.settings,
             zeabur_api::Settings {
                 public_host: Some("zeabur.example.com".to_owned()),
+                public_url: Some("https://zeabur.example.com".to_owned()),
                 identity: zeabur_api::settings::IdentitySettings {
                     issuer: Some("https://identity.example.com".to_owned()),
                     ..zeabur_api::settings::IdentitySettings::default()
                 },
                 update_check: !zeabur_telemetry::do_not_track(),
+                template_fetch: true,
                 ..zeabur_api::Settings::default()
             }
         );
@@ -666,6 +685,8 @@ mod tests {
             &[
                 "--metrics-service",
                 "monitoring/prometheus-operated:9090",
+                "--logs-service",
+                "monitoring/victoria-logs:9428",
                 "--namespace",
                 "zeabur",
             ],
@@ -674,6 +695,10 @@ mod tests {
         assert_eq!(
             config.settings.metrics_store.to_string(),
             "monitoring/prometheus-operated:9090"
+        );
+        assert_eq!(
+            config.settings.logs_store.to_string(),
+            "monitoring/victoria-logs:9428"
         );
         assert_eq!(config.settings.namespace.as_deref(), Some("zeabur"));
     }
@@ -712,63 +737,12 @@ qkDcEXA7cf4S+NsEneg=
     }
 
     #[test]
-    fn a_build_registry_ca_file_is_checked_and_needs_a_registry() {
-        let files = Files::new("registry-ca");
+    fn an_extra_ca_file_is_checked_and_trusted() {
+        let files = Files::new("extra-ca");
         assert_eq!(args(&files, &[]).unwrap().settings.trusted_ca, None);
         let ca = files.write("ca.crt", CA.as_bytes());
-        let config = args(
-            &files,
-            &[
-                "--build-registry",
-                "zot.zot.svc:5000",
-                "--build-registry-ca-file",
-                &ca,
-            ],
-        )
-        .unwrap();
+        let config = args(&files, &["--extra-ca-file", &ca]).unwrap();
         assert_eq!(config.settings.trusted_ca.as_deref(), Some(CA.as_bytes()));
-        let error = args(&files, &["--build-registry-ca-file", &ca]).unwrap_err();
-        assert!(
-            error.starts_with("--build-registry-ca-file needs"),
-            "{error}"
-        );
-        let none = files.write("none.crt", b"not a certificate\n");
-        let error = args(
-            &files,
-            &[
-                "--build-registry",
-                "zot.zot.svc:5000",
-                "--build-registry-ca-file",
-                &none,
-            ],
-        )
-        .unwrap_err();
-        assert!(error.starts_with("--build-registry-ca-file:"), "{error}");
-    }
-
-    #[test]
-    fn an_extra_ca_file_is_trusted_with_the_build_registry_ca() {
-        let files = Files::new("extra-ca");
-        let ca = files.write("ca.crt", CA.as_bytes());
-        let alone = args(&files, &["--extra-ca-file", &ca]).unwrap();
-        assert_eq!(alone.settings.trusted_ca.as_deref(), Some(CA.as_bytes()));
-        let both = args(
-            &files,
-            &[
-                "--extra-ca-file",
-                &ca,
-                "--build-registry",
-                "zot.zot.svc:5000",
-                "--build-registry-ca-file",
-                &ca,
-            ],
-        )
-        .unwrap();
-        let bundle = String::from_utf8(both.settings.trusted_ca.unwrap()).unwrap();
-        assert_eq!(
-            bundle.trim_end(),
-            format!("{}\n{}", CA.trim_end(), CA.trim_end())
-        );
         let none = files.write("none.crt", b"not a certificate\n");
         let error = args(&files, &["--extra-ca-file", &none]).unwrap_err();
         assert!(error.starts_with("--extra-ca-file:"), "{error}");

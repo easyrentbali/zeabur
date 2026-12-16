@@ -1,24 +1,26 @@
-import { queryOptions, useQuery } from "@tanstack/react-query"
+import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
 import { useEffect, useRef, type ReactNode } from "react"
 
-import * as zeabur from "@/api/zeabur"
+import { s3DestinationsQuery } from "@/api/queries"
 import { FormField } from "@/components/form-field"
-import { useT } from "@/i18n"
-import type { Frequency, TargetProblem } from "@/model/databases"
+import { useI18n, useT } from "@/i18n"
+import {
+  type BackupTime,
+  browserOffset,
+  clock,
+  clockMinute,
+  shiftTime,
+  utcWords,
+} from "@/lib/backup-time"
+import type { TargetProblem } from "@/model/databases"
+import { dayName } from "@/model/image-updates"
 import { type Destination, fromDestination, manual, type S3Target } from "@/model/s3-destinations"
 import { Input } from "@zeabur-oss/design-system/components/input"
 import { Select } from "@zeabur-oss/design-system/components/select"
 
 type S3 = S3Target
 type Field = Exclude<keyof S3, "destination">
-
-/** The cluster's S3 destinations, without their keys. */
-export const s3DestinationsQuery = queryOptions({
-  queryKey: ["cluster", "s3-destinations"],
-  queryFn: async ({ signal }) => await zeabur.getS3Destinations({ signal }),
-  retryOnMount: false,
-})
 
 const MANUAL = "\u0000manual"
 
@@ -37,13 +39,13 @@ export function DestinationPicker({
   const t = useT()
   const found = useQuery(s3DestinationsQuery).data
   const items = found?.items ?? []
-  const usable = found !== undefined && found.canUseKeys !== "denied"
+  const usable = found !== undefined && !found.canUseKeys.denied
   const started = useFirstPick(
     usable && blank && value === undefined ? items[0] : undefined,
     onPick,
   )
   if (items.length === 0 && value === undefined)
-    return found?.canChange === "allowed" ? <NoDestinations /> : null
+    return found?.canChange.allowed ? <NoDestinations /> : null
   if (!usable)
     return (
       <FormField label={t("s3d.pick")} hint={found && t("s3d.denied", found.namespace)}>
@@ -108,13 +110,16 @@ function NoDestinations() {
 }
 
 /** Where backups go in S3-compatible storage, and its keys. `folder` is the folder's placeholder;
- * without it there is no folder field. `children` are more fields in the same grid. */
+ * without it there is no folder field. `children` are more fields in the same grid. The hints
+ * replace the key and region fields' own. */
 export function S3Fields({
   target,
   set,
   errors,
   folder,
   folderHint,
+  keysHint,
+  regionHint,
   children,
 }: {
   target: S3
@@ -122,6 +127,8 @@ export function S3Fields({
   errors: (problem: TargetProblem) => string[]
   folder?: string
   folderHint?: string
+  keysHint?: string
+  regionHint?: string
   children?: ReactNode
 }) {
   const t = useT()
@@ -156,8 +163,10 @@ export function S3Fields({
             {text("path", folder)}
           </FormField>
         )}
-        {copied ? null : <KeyFields target={target} set={set} errors={errors} text={text} />}
-        <FormField label={t("db.backup.region")} hint={t("db.backup.regionHint")}>
+        {copied ? null : (
+          <KeyFields target={target} set={set} errors={errors} text={text} hint={keysHint} />
+        )}
+        <FormField label={t("db.backup.region")} hint={regionHint ?? t("db.backup.regionHint")}>
           {text("region", "")}
         </FormField>
         {children}
@@ -171,16 +180,18 @@ function KeyFields({
   set,
   errors,
   text,
+  hint,
 }: {
   target: S3
   set: (patch: Partial<S3>) => void
   errors: (problem: TargetProblem) => string[]
   text: (key: Field, value: string) => ReactNode
+  hint?: string
 }) {
   const t = useT()
   return (
     <>
-      <FormField label={t("db.backup.accessKey")} errors={errors("keys")}>
+      <FormField label={t("db.backup.accessKey")} hint={hint} errors={errors("keys")}>
         {text("accessKey", "")}
       </FormField>
       <FormField label={t("db.backup.secretKey")}>
@@ -197,26 +208,60 @@ function KeyFields({
   )
 }
 
-/** How often backups run. */
-export function FrequencyField({
+/** When backups run, in the browser's time; the form keeps it in UTC. */
+export function BackupTimeField({
   value,
   onChange,
 }: {
-  value: Frequency
-  onChange: (frequency: Frequency) => void
+  value: BackupTime
+  onChange: (time: BackupTime) => void
 }) {
-  const t = useT()
+  const { t, locale } = useI18n()
+  const offset = browserOffset()
+  const local = shiftTime(value, offset)
+  const set = (change: Partial<BackupTime>) => onChange(shiftTime({ ...local, ...change }, -offset))
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
   return (
-    <FormField label={t("db.backup.frequency")}>
-      <Select
-        size="sm"
-        value={value}
-        onValueChange={(frequency) => onChange(frequency as Frequency)}
-        items={[
-          { value: "daily", label: t("db.backup.daily") },
-          { value: "weekly", label: t("db.backup.weekly") },
-        ]}
-      />
-    </FormField>
+    <>
+      <FormField label={t("db.backup.frequency")}>
+        <Select
+          size="sm"
+          value={value.weekly ? "weekly" : "daily"}
+          onValueChange={(often) => set({ weekly: often === "weekly" })}
+          items={[
+            { value: "daily", label: t("backupTime.everyDay") },
+            { value: "weekly", label: t("backupTime.everyWeek") },
+          ]}
+        />
+      </FormField>
+      {value.weekly ? (
+        <FormField label={t("imageUpdates.day")}>
+          <Select
+            size="sm"
+            value={String(local.day)}
+            onValueChange={(day) => set({ day: Number(day) })}
+            items={[0, 1, 2, 3, 4, 5, 6].map((d) => ({
+              value: String(d),
+              label: dayName(d, locale),
+            }))}
+          />
+        </FormField>
+      ) : null}
+      <FormField
+        label={t("clusterBackups.time")}
+        hint={t("backupTime.hint", zone, utcWords(t, value))}
+      >
+        <Input
+          size="sm"
+          type="time"
+          required
+          value={clock(local.minute)}
+          onChange={(event) => {
+            const minute = clockMinute(event.target.value)
+            if (minute !== undefined) set({ minute })
+          }}
+        />
+      </FormField>
+    </>
   )
 }

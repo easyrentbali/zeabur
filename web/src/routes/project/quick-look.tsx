@@ -13,15 +13,14 @@ import { ServiceStatus, StatusDot } from "@/components/status"
 import { Button, buttonVariants } from "@zeabur-oss/design-system/components/button"
 import type { usePresence } from "@zeabur-oss/design-system/components/presence"
 import { useT } from "@/i18n"
-import { podLogsLink, serviceLink } from "@/lib/place"
+import { podLogsLink, podObjectLink, serviceLink } from "@/lib/place"
 import { cn } from "@/lib/utils"
-import { neighboursOf, type Edge } from "@/model/connections"
+import { neighboursOf, otherEnd, type Edge } from "@/model/connections"
 import { edgeText } from "@/model/evidence"
 import {
   eventsFor,
   podHealth,
   podReason,
-  serviceId,
   statusOf,
   type Event,
   type Service,
@@ -63,8 +62,7 @@ export function QuickLook({
   useEffect(() => presence.ref.current?.focus({ preventScroll: true }), [presence.ref])
 
   const row = (edge: Edge, direction: "in" | "out") => {
-    const otherId = direction === "out" ? edge.to : edge.from
-    const other = services.find((s) => serviceId(s) === otherId)
+    const { id: otherId, service: other } = otherEnd(edge, direction, services)
     const DirectionIcon = direction === "out" ? ArrowRightIcon : ArrowLeftIcon
     return (
       <li key={edge.id} className="flex items-center gap-2 py-1.5 text-sm">
@@ -73,7 +71,7 @@ export function QuickLook({
           <button
             type="button"
             onClick={() => onSelect(otherId)}
-            className="flex min-w-0 items-center gap-1.5 rounded font-medium outline-none hover:underline"
+            className="flex min-w-0 items-center gap-1.5 rounded font-medium hover:underline"
             translate="no"
           >
             <StatusDot health={statusOf(other).health} />
@@ -110,7 +108,7 @@ export function QuickLook({
           <ServiceIcon service={service} size="lg" />
           <div className="flex min-w-0 flex-1 flex-col gap-1">
             <h2 className="truncate text-lg font-semibold" translate="no">
-              {service.displayName ?? service.name}
+              {service.name}
             </h2>
             <span className="flex flex-wrap items-center gap-2">
               <ServiceStatus status={statusOf(service)} size="sm" counts swap />
@@ -154,6 +152,12 @@ export function QuickLook({
                     {t("tab.logs")}
                   </Link>
                 ) : null}
+                <Link
+                  {...podObjectLink(project, pod.name)}
+                  className="shrink-0 rounded px-1.5 py-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+                >
+                  {t("pod.yaml")}
+                </Link>
               </li>
             ))}
           </ul>

@@ -11,6 +11,7 @@ on:
         default: ""
   push:
     branches: [main]
+    paths: [CHANGELOG.md, .github/workflows/release-pr.yml]
 
 permissions:
   contents: read
@@ -21,9 +22,12 @@ concurrency:
 
 jobs:
   release-pr:
-    uses: zeabur-oss/.github/.github/workflows/release-pr.yml@6ab106525ce16169ab0ecfebe4b0248e096797fa # main
+    uses: zeabur-oss/.github/.github/workflows/release-pr.yml@d0a0da9d56dee86beba7b02f933b47f80def9555 # main
     with:
       version: ${{ inputs.version }}
       prerelease: ${{ inputs.prerelease }}
+      # knope.toml takes the docs screenshots: about 16 minutes, on the runner shots.yml used.
+      timeout: 45
+      runner: ubuntu-26.04-arm
     secrets:
       private-key: ${{ secrets.ZEABUR_OSS_BOT_PRIVATE_KEY }}

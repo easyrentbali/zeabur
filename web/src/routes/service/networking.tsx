@@ -6,13 +6,13 @@ import ArrowBendUpRightIcon from "~icons/ph/arrow-bend-up-right"
 import ArrowRightIcon from "~icons/ph/arrow-right"
 import ArrowSquareOutIcon from "~icons/ph/arrow-square-out"
 import CaretDownIcon from "~icons/ph/caret-down"
-import CaretRightIcon from "~icons/ph/caret-right"
 import ClockIcon from "~icons/ph/clock"
 import CertificateIcon from "~icons/ph/certificate"
 import GlobeIcon from "~icons/ph/globe"
 import HardHatIcon from "~icons/ph/hard-hat"
 import HourglassMediumIcon from "~icons/ph/hourglass-medium-bold"
 import LockKeyIcon from "~icons/ph/lock-key"
+import ShieldCheckIcon from "~icons/ph/shield-check"
 import LockSimpleBoldIcon from "~icons/ph/lock-simple-bold"
 import PencilSimpleIcon from "~icons/ph/pencil-simple"
 import PlugsIcon from "~icons/ph/plugs"
@@ -28,22 +28,19 @@ import {
   projectGatewaysQuery,
   traceQuery,
 } from "@/api/queries"
+import * as zeabur from "@/api/zeabur"
 import { DnsHint, DomainSetup, DomainState } from "@/components/domain-setup"
-import { GateTip, useGate, useHintGate } from "@/components/gate"
+import { GateTip, useGate, gateOf } from "@/components/gate"
 import { ReviewWord, useDraft } from "@/components/plan/draft"
 import type { Schemas } from "@/api/client"
 import { CopyButton } from "@/components/bits"
 import { usePlanner, type PlanAsk } from "@/components/plan/planner"
 import { refusedAmong, RefusedKinds } from "@/components/refused"
 import { FilterField } from "@/components/filter-field"
-import { FormField } from "@/components/form-field"
+import { FormField, TrimmedInput } from "@/components/form-field"
+import { Problem } from "@/components/problem"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Checkbox } from "@zeabur-oss/design-system/components/checkbox"
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@zeabur-oss/design-system/components/collapsible"
 import {
   Empty,
   EmptyContent,
@@ -60,9 +57,16 @@ import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
 import { useT } from "@/i18n"
 import { createdKey, entrance } from "@/lib/created"
 import { cn } from "@/lib/utils"
-import { domainsLead, filterRoutes, needsSetup, plainFirst } from "@/model/domains"
+import {
+  domainsLead,
+  filterRoutes,
+  isGateway,
+  plainFirst,
+  servedByTraefik,
+  withAccess,
+} from "@/model/domains"
 import { stagedDomains, stagedSettings } from "@/model/draft"
-import type { Gate } from "@/model/rights"
+import type { Gate } from "@/components/gate"
 import { canIssue } from "@/model/cluster-issuers"
 import { offered, parentOf } from "@/model/gateways"
 import { isLongList } from "@/model/lists"
@@ -76,24 +80,15 @@ import {
   type PublicRoute,
   type Service,
 } from "@/model/service"
-import {
-  declaredPorts,
-  exposeCommand,
-  exposureOf,
-  imagePorts,
-  isPort,
-  likelyPort,
-  PORT_PLACEHOLDER,
-  privateAddress,
-  privateService,
-} from "@/model/private-address"
-import { rightsOf } from "@/model/image-service"
+import { exposureOf, imagePorts, isPort, likelyPort } from "@/model/private-address"
+import { generatedHost, rightsOf } from "@/model/image-service"
 import { refusedPlaces } from "@/routes/project/data"
-import { IpLimits } from "@/routes/service/ip-limits"
-import { PublicPorts } from "@/routes/service/public-ports"
+import { hasNodePort } from "@/model/port-addresses"
+import { ServiceAddresses } from "@/routes/service/service-addresses"
 import { Reachability } from "@/routes/service/reachability"
 
 const DomainAccess = lazy(() => import("@/routes/service/domain-access"))
+const IngressAccess = lazy(() => import("@/routes/service/ingress-access"))
 const DomainPages = lazy(() => import("@/routes/service/domain-pages"))
 const DomainCertificate = lazy(() => import("@/routes/service/domain-certificate"))
 
@@ -125,7 +120,7 @@ export function NetworkingTab({
   network: Network
   /** Absent when it was not read. */
   reachability?: Schemas.NetworkPolicyReachability
-  unreadable: Schemas.UnreadableView[]
+  unreadable: Schemas.Status[]
 }) {
   const t = useT()
   const routes = publicRoutesOf(network, service)
@@ -169,18 +164,24 @@ export function NetworkingTab({
   const domainGate = useGate(project, "changeDomains")
   const refusedRoutes = refusedAmong(unreadable, refusedPlaces.routes)
   const refusedEndpoints = refusedAmong(unreadable, refusedPlaces.endpoints)
+  // A refused node read only matters to a service with a node port.
+  const refusedNodes = hasNodePort(endpoints) ? refusedAmong(unreadable, refusedPlaces.nodes) : []
   const trace = useQuery({
     ...traceQuery(project, service.kind, service.name),
     enabled: routes.length > 0 || adding !== undefined,
   })
   const suffixes = useQuery(clusterQuery).data?.domains?.suffixes
+  const generated = generatedHost(service.name, project, suffixes, [
+    ...routes.map((r) => r.host),
+    ...staged.added.map((c) => c.hostname),
+  ])
   const checkOf = (host?: string) =>
     host
       ? (trace.data?.routes.find((r) => r.kind === "domain" && r.address === host)?.domain ??
         undefined)
       : undefined
   const hint = (host: string) => (
-    <DnsHint host={host} addresses={trace.data?.ingressAddresses ?? []} suffixes={suffixes} />
+    <DnsHint host={host} records={trace.data?.ingressRecords ?? []} suffixes={suffixes} />
   )
 
   const scheduled = service.kind === "CronJob" || service.kind === "Job"
@@ -211,7 +212,7 @@ export function NetworkingTab({
                 service={service}
                 managed={managed}
                 offerDomain
-                onDomain={() => setAdding("")}
+                onDomain={() => setAdding(generated)}
               />
             )}
           </EmptyHeader>
@@ -242,7 +243,7 @@ export function NetworkingTab({
                       variant="outline"
                       size="sm"
                       disabled={!canWrite || adding !== undefined}
-                      onClick={() => setAdding("")}
+                      onClick={() => setAdding(generated)}
                     >
                       <PlusIcon aria-hidden="true" data-icon="inline-start" />
                       {t("net.addDomain")}
@@ -266,7 +267,7 @@ export function NetworkingTab({
                 }}
               />
             ) : null}
-            <RefusedKinds unreadable={refusedRoutes} />
+            <RefusedKinds errors={refusedRoutes} />
             {listed === 0 ? (
               adding === undefined && refusedRoutes.length === 0 ? (
                 <Empty variant="outline" size="inline">
@@ -288,7 +289,7 @@ export function NetworkingTab({
                           variant="outline"
                           size="sm"
                           disabled={!canWrite}
-                          onClick={() => setAdding("")}
+                          onClick={() => setAdding(generated)}
                         >
                           <PlusIcon aria-hidden="true" data-icon="inline-start" />
                           {t("net.addDomain")}
@@ -346,7 +347,7 @@ export function NetworkingTab({
                             className={cn(
                               row,
                               route.host && entrance(createdKey.domain(route.host)),
-                              check && firstOfHost && needsSetup(check) && "border-b-0",
+                              check && firstOfHost && check.setup !== "valid" && "border-b-0",
                             )}
                           >
                             <td className={`${cell} max-w-72 pl-4 max-sm:w-full max-sm:max-w-none`}>
@@ -507,7 +508,7 @@ export function NetworkingTab({
                               ) : null}
                             </td>
                           </tr>
-                          {check && firstOfHost && route.host && needsSetup(check) ? (
+                          {check && firstOfHost && route.host && check.setup !== "valid" ? (
                             <tr className="max-sm:block">
                               <td colSpan={4} className="px-4 pt-1 pb-3 max-sm:block">
                                 <DomainSetup
@@ -539,23 +540,25 @@ export function NetworkingTab({
                 </Table>
               </>
             )}
+            <IngressAccessList
+              ingresses={routesOf(network, service).filter(
+                (route) => !isGateway(route) && servedByTraefik(route),
+              )}
+              managed={managed}
+              gate={domainGate}
+              project={project}
+              service={service}
+              plan={planner.plan}
+            />
           </section>
 
-          <PublicPorts
+          <ServiceAddresses
             project={project}
             service={service}
             endpoints={endpoints}
             plan={planner.plan}
-          />
-
-          <section className="flex min-w-0 flex-col gap-3" aria-labelledby="net-private">
-            <SectionHeader
-              id="net-private"
-              title={t("net.privateTitle")}
-              description={t("net.privateAbout")}
-            />
-            <RefusedKinds unreadable={refusedEndpoints} />
-            {endpoints.length === 0 ? (
+            refused={<RefusedKinds errors={[...refusedEndpoints, ...refusedNodes]} />}
+            empty={
               refusedEndpoints.length > 0 ? null : (
                 <Empty variant="outline" size="inline">
                   <EmptyMedia variant="glyph">
@@ -569,28 +572,15 @@ export function NetworkingTab({
                       service={service}
                       managed={managed}
                       offerDomain={nothingYet(listed, adding)}
-                      onDomain={() => setAdding("")}
+                      onDomain={() => setAdding(generated)}
                     />
                   </EmptyHeader>
                 </Empty>
               )
-            ) : (
-              <ul className="flex flex-col divide-y divide-v2-border overflow-hidden rounded-xl border border-v2-border bg-card">
-                {endpoints.map((e) => (
-                  <PrivateAddress key={e.name} endpoint={e} namespace={service.namespace} />
-                ))}
-              </ul>
-            )}
-          </section>
+            }
+          />
         </>
       )}
-      <IpLimits
-        project={project}
-        service={service}
-        ingresses={ingressesOf(network, service)}
-        gateway={routesOf(network, service).some(isGateway)}
-        reachability={reachability?.services.find((s) => s.service === service.id)}
-      />
       {reachability ? (
         <ReachabilityFor
           project={project}
@@ -600,61 +590,9 @@ export function NetworkingTab({
           plan={planner.plan}
         />
       ) : null}
-      <RefusedKinds unreadable={refusedAmong(unreadable, refusedPlaces.policies)} />
+      <RefusedKinds errors={refusedAmong(unreadable, refusedPlaces.policies)} />
       {planner.dialog}
     </div>
-  )
-}
-
-function PrivateAddress({ endpoint: e, namespace }: { endpoint: Endpoint; namespace: string }) {
-  const t = useT()
-  const fqdn = `${e.name}.${namespace}.svc.cluster.local`
-  const ports = e.ports.length > 0 ? e.ports : [undefined]
-  const only = e.ports.length === 1 ? e.ports[0]?.port : undefined
-  const full = only === undefined ? fqdn : `${fqdn}:${only}`
-  return (
-    <li className="flex flex-col gap-1.5 px-4 py-3">
-      <ul className="flex flex-col gap-1">
-        {ports.map((p) => {
-          const address = p ? `${e.name}:${p.port}` : e.name
-          return (
-            <li
-              key={p ? `${p.port}/${p.protocol}` : "none"}
-              className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5"
-            >
-              <span className="flex min-w-0 items-center gap-1">
-                <span className="truncate font-mono text-sm font-medium" translate="no">
-                  {address}
-                </span>
-                <CopyButton value={address} />
-              </span>
-              {p ? (
-                <span
-                  className="flex items-center gap-1.5 type-meta text-muted-foreground"
-                  translate="no"
-                >
-                  {p.targetPort && /^\d+$/.test(p.targetPort) && p.targetPort !== String(p.port) ? (
-                    <Tooltip content={t("net.forwardsTo", p.targetPort)}>
-                      <span className="font-mono">→ {p.targetPort}</span>
-                    </Tooltip>
-                  ) : null}
-                  <span>{p.protocol}</span>
-                </span>
-              ) : null}
-            </li>
-          )
-        })}
-      </ul>
-      <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 type-meta text-muted-foreground">
-        {t("net.fullForm")}
-        <span className="flex min-w-0 items-center gap-1">
-          <code className="truncate font-mono text-foreground" translate="no" title={full}>
-            {full}
-          </code>
-          <CopyButton value={full} />
-        </span>
-      </p>
-    </li>
   )
 }
 
@@ -679,44 +617,15 @@ function DomainOffer({ checked, onChange }: { checked: boolean; onChange: (on: b
   )
 }
 
-function KubectlInstead({ command }: { command: string }) {
-  const t = useT()
-  return (
-    <Collapsible>
-      <CollapsibleTrigger variant="disclosure">
-        <CaretRightIcon aria-hidden="true" />
-        {t("net.kubectlInstead")}
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        <div className="relative mt-2 min-w-0 rounded-lg border bg-muted/30">
-          <CopyButton value={command} className="absolute top-2 right-2" />
-          <pre
-            className="overflow-x-auto py-3 pr-12 pl-3 font-mono text-xs leading-5 whitespace-pre-wrap"
-            translate="no"
-          >
-            {command}
-          </pre>
-        </div>
-        {command.includes(PORT_PLACEHOLDER) ? (
-          <p className="mt-1.5 type-meta text-muted-foreground">
-            {t("net.exposePort", PORT_PLACEHOLDER)}
-          </p>
-        ) : null}
-      </CollapsibleContent>
-    </Collapsible>
-  )
-}
-
 function nothingYet(listed: number, adding: string | undefined) {
   return listed === 0 && adding === undefined
 }
 
-/** A Service for a workload with none, planned as a Create; the kubectl command behind a
- * disclosure. */
+/** A Service for a workload with none, planned as a Create. */
 function PrivateAddressForm(props: PrivateAddressProps) {
   const t = useT()
   const exposure = exposureOf(props.service)
-  if (exposure.can) return <PrivateAddressFields {...props} selector={exposure.selector} />
+  if (exposure.can) return <PrivateAddressFields {...props} />
   return exposure.why === "expressions" ? (
     <p className="mt-2 type-meta text-muted-foreground">{t("net.privateExpressions")}</p>
   ) : null
@@ -732,22 +641,21 @@ type PrivateAddressProps = {
   onDomain: () => void
 }
 
-function privateAsk(
-  t: ReturnType<typeof useT>,
-  service: Service,
-  selector: Record<string, string>,
-  port: number,
-): PlanAsk {
+function privateNote(t: ReturnType<typeof useT>, note: Schemas.DraftNote): string {
+  switch (note.type) {
+    case "privateAddress":
+      return t("net.privateWillBe", note.address)
+    case "otherPorts":
+      return t("net.privateAlso", t("common.list", note.ports))
+  }
+}
+
+function privateAsk(t: ReturnType<typeof useT>, service: Service, draft: Schemas.Draft): PlanAsk {
   return {
     title: t("title.addPrivate", service.name),
     service: { kind: service.kind, name: service.name },
-    changes: [
-      {
-        op: "create",
-        object: privateService(service, selector, port) as unknown as Record<string, never>,
-      },
-    ],
-    notes: [t("net.privateWillBe", privateAddress(service, port))],
+    changes: draft.changes,
+    notes: draft.notes.map((note) => privateNote(t, note)),
   }
 }
 
@@ -795,8 +703,7 @@ function PrivateAddressFields({
   managed,
   offerDomain,
   onDomain,
-  selector,
-}: PrivateAddressProps & { selector: Record<string, string> }) {
+}: PrivateAddressProps) {
   const t = useT()
   const [port, setPort] = useState(() => String(likelyPort(service) ?? ""))
   const [domain, setDomain] = useState(false)
@@ -804,14 +711,17 @@ function PrivateAddressFields({
     if (offerDomain && domain) onDomain()
   })
   const creatable = useQuery(creatableQuery(project)).data
-  const gate = useHintGate("createServices", rightsOf(creatable)("", "services"))
+  const gate = gateOf("createServices", rightsOf(creatable)("", "services"), "project")
   const number = Number(port)
   const valid = port.trim() !== "" && isPort(number)
-  const others = declaredPorts(service)
-    .filter((p) => p.port !== number || p.protocol)
-    .map((p) => (p.protocol ? `${p.port}/${p.protocol}` : String(p.port)))
-  const command = exposeCommand(service, selector, valid ? number : undefined)
-  const review = (chosen: number) => planner.plan(privateAsk(t, service, selector, chosen))
+  const [failure, setFailure] = useState<unknown>(undefined)
+  const review = (chosen: number) => {
+    setFailure(undefined)
+    void zeabur
+      .getPrivateAddress(project, service.kind, service.name, { port: chosen })
+      .then((answer) => planner.plan(privateAsk(t, service, answer)))
+      .catch(setFailure)
+  }
   return (
     <>
       <ImagePortOffer
@@ -830,13 +740,13 @@ function PrivateAddressFields({
       >
         <div className="flex flex-wrap items-end gap-2">
           <FormField label={t("net.privatePort")} className="w-28">
-            <Input
+            <TrimmedInput
               size="sm"
               mono
               inputMode="numeric"
               placeholder="8080"
               value={port}
-              onChange={(event) => setPort(event.target.value.trim())}
+              onValue={setPort}
             />
           </FormField>
           <Managed tool={managed} gate={gate}>
@@ -845,35 +755,14 @@ function PrivateAddressFields({
             </Button>
           </Managed>
         </div>
-        <p className="type-meta text-muted-foreground">
-          {valid
-            ? t("common.sentences", [
-                t("net.privateWillBe", privateAddress(service, number)),
-                others.length > 0 ? t("net.privateAlso", t("common.list", others)) : undefined,
-              ])
-            : t("net.privatePortHint")}
-        </p>
+        <p className="type-meta text-muted-foreground">{t("net.privatePortHint")}</p>
+        {failure ? <Problem error={failure} /> : null}
         {offerDomain ? <DomainOffer checked={domain} onChange={setDomain} /> : null}
-        <KubectlInstead command={command} />
       </form>
       {planner.dialog}
     </>
   )
 }
-
-// On an Ingress, redirects and passwords are Traefik middlewares, which only an Ingress that
-// Traefik serves can list. An HTTPRoute redirects with a filter.
-function withAccess(route?: Schemas.Route): Schemas.Route | undefined {
-  return route && (isGateway(route) || servedByTraefik(route)) ? route : undefined
-}
-
-/** The Ingresses of a service that Traefik serves, which an IP limit can list a middleware on. */
-const ingressesOf = (network: Network, service: Service) =>
-  routesOf(network, service).filter((r) => !isGateway(r) && servedByTraefik(r))
-
-const isGateway = (route: Schemas.Route) => route.origin.kind === "HTTPRoute"
-
-const servedByTraefik = (route: Schemas.Route) => !route.class || route.class.includes("traefik")
 
 function routeFor(
   network: Network,
@@ -924,25 +813,89 @@ function AccessMarks({ route, host }: { route?: Schemas.Route; host?: string | n
           {t("domainAccess.redirects")}
         </span>
       ) : null}
+    </>
+  )
+}
+
+/** The Ingresses that Traefik serves, each with its password and allow list: they cover every
+ * domain of the Ingress, and its rules without a host. */
+function IngressAccessList({
+  ingresses,
+  ...rest
+}: Omit<RowDrawerProps, "route" | "host"> & { ingresses: Schemas.Route[] }) {
+  const t = useT()
+  if (ingresses.length === 0) return null
+  return (
+    <div className="flex flex-col gap-2">
+      <h3 className="text-sm font-medium">{t("ingressAccess.heading")}</h3>
+      <ul className="divide-y rounded-xl border">
+        {ingresses.map((route) => (
+          <li key={route.name} className="flex min-w-0 items-center gap-3 px-4 py-2.5">
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="truncate font-mono text-xs" translate="no">
+                {route.name}
+              </span>
+              <span className="truncate type-meta text-muted-foreground" translate="no">
+                {route.hostnames.length > 0 ? t("common.list", route.hostnames) : t("net.anyHost")}
+              </span>
+            </span>
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1 type-meta text-muted-foreground">
+              <IngressMarks route={route} />
+            </span>
+            <RowDrawer
+              {...rest}
+              label={t("ingressAccess.open", route.name)}
+              icon={<SlidersHorizontalIcon aria-hidden="true" />}
+              testid="ingress-access"
+            >
+              {(onClose) => (
+                <IngressAccess
+                  project={rest.project}
+                  service={rest.service}
+                  route={route}
+                  plan={rest.plan}
+                  onClose={onClose}
+                />
+              )}
+            </RowDrawer>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+/** The password and allow list of an Ingress, which cover all of its domains. */
+function IngressMarks({ route }: { route: Schemas.Route }) {
+  const t = useT()
+  return (
+    <>
       {route.basicAuth ? (
-        <span className="flex shrink-0 items-center gap-1 type-meta text-muted-foreground">
+        <span className="flex shrink-0 items-center gap-1">
           <LockKeyIcon aria-hidden="true" />
           {t("domainAccess.protected")}
+        </span>
+      ) : null}
+      {route.ipAllow ? (
+        <span className="flex shrink-0 items-center gap-1">
+          <ShieldCheckIcon aria-hidden="true" />
+          {t("domainAccess.allowed")}
         </span>
       ) : null}
     </>
   )
 }
 
-/** Opens the redirect and password drawer of one domain. */
+/** Opens the redirect drawer of one domain. */
 function AccessButton({ route, host, ...rest }: RowDrawerProps) {
   const t = useT()
   if (!route || !host) return null
   return (
     <RowDrawer
       {...rest}
-      label={t("domainAccess.open", host)}
+      label={t("domainAccess.open", host ?? route.name)}
       icon={<SlidersHorizontalIcon aria-hidden="true" />}
+      testid="domain-access"
     >
       {(onClose) => (
         <DomainAccess
@@ -995,6 +948,7 @@ function CertificateButton({ route, host, ...rest }: RowDrawerProps) {
       label={t("domainCert.open", host)}
       off={route ? undefined : t("domainCert.gateway")}
       icon={<CertificateIcon aria-hidden="true" />}
+      testid="domain-cert"
     >
       {(onClose) =>
         route ? (
@@ -1124,6 +1078,7 @@ function HostForm({
               value={f.state.value}
               // oxlint-disable-next-line jsx-a11y/no-autofocus -- the field opens on request, to be typed in
               autoFocus
+              onFocus={(event) => event.currentTarget.select()}
               onChange={(event) => f.handleChange(event.target.value)}
               onBlur={f.handleBlur}
             />
@@ -1169,7 +1124,7 @@ function HostForm({
 }
 
 const issuerChoice = (issuer: string): Pick<Choice, "certificate"> =>
-  issuer ? { certificate: { from: "issuer", name: issuer } } : {}
+  issuer ? { certificate: { type: "issuer", name: issuer } } : {}
 
 /** Ingress, or one of `listeners`. Shown only when there is one. */
 function GatewayChoice({
@@ -1217,7 +1172,7 @@ function IssuerChoice({
 }) {
   const t = useT()
   const data = useQuery(clusterIssuersQuery).data
-  const issuers = data?.state === "installed" ? data.issuers : []
+  const issuers = data && !data.error ? data.issuers : []
   const others = issuers.filter((i) => i.name !== data?.default)
   if (others.length === 0) return null
   const chosen = issuers.find((i) => i.name === (value || data?.default))
@@ -1261,7 +1216,6 @@ function Table({
   )
 }
 
-/** A domain the draft adds, renames or removes, before it is applied. */
 /** A host the draft changes: renamed, removed, or with changed settings. */
 function PendingEdit({ edit, host }: { edit: Schemas.Change; host: string }) {
   if (edit.op === "renameDomain")
@@ -1321,8 +1275,8 @@ function Host({
   certificate?: Schemas.DomainCheck["certificate"]
 }) {
   const t = useT()
-  const issuing = route.https && certificate?.state === "issuing"
-  const failed = route.https && certificate?.state === "failed"
+  const issuing = route.https && certificate?.health === "progress"
+  const failed = route.https && certificate?.health === "fail"
   const Icon = issuing ? HourglassMediumIcon : route.https ? LockSimpleBoldIcon : GlobeIcon
   const tone = issuing
     ? "text-progress"

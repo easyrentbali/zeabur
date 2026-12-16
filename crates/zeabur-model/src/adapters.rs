@@ -11,10 +11,10 @@ pub mod traefik;
 
 /// The label and annotation keys and the field manager, Zeabur's by default.
 pub use crate::kernel::names::Conventions;
-/// The field manager (`fieldManager`) Zeabur's writes are recorded under in `managedFields`.
-pub use crate::kernel::names::FIELD_MANAGER;
 /// The label that names the service a scheduled task was made from.
-pub use crate::kernel::names::{LABEL_SHARED_VARIABLES, LABEL_TASK_OF};
+pub use crate::kernel::names::LABEL_TASK_OF;
+/// The field manager (`fieldManager`) Zeabur's writes are recorded under in `managedFields`.
+pub use crate::kernel::names::{CATALOG_FIELD_MANAGER, FIELD_MANAGER};
 
 /// The object's controller: the owner reference with `controller: true`, of which there is at
 /// most one [k8s-owners]. Other owners only keep the object from garbage collection.
@@ -28,6 +28,27 @@ pub fn controller_of(
         .iter()
         .flatten()
         .find(|owner| owner.controller == Some(true))
+}
+
+/// The API group of an `apiVersion`: what precedes the `/`, or empty for the core group.
+#[must_use]
+pub fn api_group(api_version: &str) -> &str {
+    api_version
+        .split_once('/')
+        .map_or("", |(group, _version)| group)
+}
+
+/// The annotation that links an object to its documentation, the key the OCI image annotations
+/// define for it [oci-annotations].
+///
+/// [oci-annotations]: https://github.com/opencontainers/image-spec/blob/main/annotations.md
+pub const DOCUMENTATION_ANNOTATION: &str = "org.opencontainers.image.documentation";
+
+/// The documentation that `annotations` name: `org.opencontainers.image.documentation`, when it
+/// is an https URL.
+#[must_use]
+pub fn documentation(annotations: Option<&BTreeMap<String, String>>) -> Option<&str> {
+    label(annotations, DOCUMENTATION_ANNOTATION).filter(|url| url.starts_with("https://"))
 }
 
 /// The value of label `key`, when it is present and not empty.

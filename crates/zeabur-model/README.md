@@ -1,6 +1,6 @@
 # zeabur-model
 
-The data Zeabur shows: projects, services, the relations between them, and for every value the
+The data Zeabur OSS shows: projects, services, the relations between them, and for every value the
 Kubernetes object it came from (its *origin*). Each top-level node has an `id` in the shape of
 its API path (`projects/shop/services/deployment/api`).
 
@@ -15,10 +15,10 @@ Level 0: depends on no other workspace crate.
 
 ## Modules
 
-- `kernel`: the names Zeabur and Kubernetes must agree on (label keys under `zeabur.com/`, the
+- `kernel`: the names Zeabur OSS and Kubernetes must agree on (label keys under `zeabur.com/`, the
   field manager `zeabur`, and `Conventions`, which lets another tool use its own), Kubernetes
-  quantities, the subset of JSON Patch Zeabur sends, the SHA-256 that derives short names, and
-  the shared value types: `Message`, `Origin`, `Tool`, `DataStore`, `Denied`. The
+  quantities, the SHA-256 that derives short names, and
+  the shared value types: `Message`, `ObjectReference`, `Tool`, `DataStore`, `Denied`. The
   `NetworkPolicy` of a new project namespace (`isolation`). Nothing here performs I/O or holds a
   key.
 - `adapters`: the labels, annotations and owner conventions of Helm, Argo CD, Flux, and database
@@ -28,6 +28,10 @@ Level 0: depends on no other workspace crate.
   answer; an empty label is no label; only a controller reference hands a workload to an
   operator. It answers in its own terms (`adapters::provenance::Tool`, `Engine`,
   `DatabaseCluster`); `zeabur-graph` maps them to the types of this crate.
+- `readiness`: whether a Deployment, StatefulSet, DaemonSet, Pod or Job has reached its spec,
+  as kstatus computes it: `Current`, `InProgress` or `Failed`, with the reason. The status light
+  (`zeabur-graph`'s `phase`) and the rollout panel both start from it and add Zeabur OSS's own
+  states on top.
 
 ## Features
 
@@ -37,7 +41,8 @@ Level 0: depends on no other workspace crate.
 ## Design
 
 - **Plain data.** Serde types in camelCase, no logic beyond constructors: the rules live in
-  `zeabur-graph`, so the shape can be read without them.
+  `zeabur-graph`, so the shape can be read without them. `adapters` and `readiness` are the
+  exceptions: they read Kubernetes objects.
 - **Every value says where it comes from.** An environment variable's `source` is where its
   *value* is read from (`Literal`, `Secret`, `ConfigMap`, `PodField`, `ResourceField`, `File`).
   Every projected item also carries an `origin`: the Kubernetes object (kind and name) and the

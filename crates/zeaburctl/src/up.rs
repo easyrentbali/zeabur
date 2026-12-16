@@ -6,24 +6,28 @@
 //! the folder to the registry with it, and a second plan names the pushed digest in the `Build`.
 //! The writes are plans, applied at once because this command is the confirmation.
 //!
-//! The API is the Zeabur server of the cluster ([`Server`]) when the kubeconfig signs in with a
-//! token from Zeabur Identity. Otherwise it runs in this process ([`InProcess`]), as in
-//! `zeaburctl ui`: the credentials stay on this computer, and the folder goes to the registry
-//! from here, through a port-forward when only the cluster reaches it ([`forward`]).
+//! The API runs in this process ([`InProcess`]), as in `zeaburctl ui`, and acts with the
+//! kubeconfig through kube-apiserver: the credentials stay on this computer, and the folder goes
+//! to the registry from here, through a port-forward when only the cluster reaches it
+//! ([`forward`]).
 
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use secrecy::ExposeSecret as _;
-use serde_json::{Value, json};
-use zeabur_kube::k8s_openapi::api::core::v1::ConfigMap;
-use zeabur_kube::{Cluster, UserClient, UserToken, ZeaburInfo};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use zeabur_api::projects::builds::{ProjectBuild, ProjectBuilds};
+use zeabur_api::projects::source_upload::UploadedSource;
+use zeabur_api::projects::writes::{ApplyRequest, ApplyResponse, PlanResponse, reviewed};
+use zeabur_api::views::ProjectList;
+use zeabur_core::problem::{Problem, Status};
+use zeabur_kube::{Cluster, UserClient, ZeaburInfo};
+use zeabur_plan::{BuildInput, BuildMethod, BuildSource, BuiltServiceChange, Change, PlanRequest};
 
 use crate::forward::{self, ServiceAddress};
 use crate::in_process::InProcess;
-use crate::server::Server;
 use crate::{output, pack};
 
 /// How long the controller may take to answer an upload token request.
@@ -41,17 +45,23 @@ enum Method {
     Dockerfile,
 }
 
+impl Method {
+    const fn upload(self) -> BuildMethod {
+        match self {
+            Self::Railpack => BuildMethod::Railpack,
+            Self::Dockerfile => BuildMethod::Dockerfile,
+        }
+    }
+}
+
 /// Options of `zeaburctl up`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct UpArgs {
     /// The folder to upload (default: the current one).
     #[arg(default_value = ".")]
     folder: PathBuf,
-    /// The address of Zeabur, like `https://zeabur.example.com`. Default: the one Zeabur
-    /// publishes in the cluster (the ConfigMap `zeabur-info` in `kube-public`).
-    #[arg(long, env = "ZEABUR_SERVER")]
-    server: Option<String>,
-    /// The project the service is in. Asked for in a terminal when left out.
+    /// The project the service is in (default: the namespace of the kubeconfig context). Asked
+    /// for in a terminal when neither names one.
     #[arg(long)]
     project: Option<String>,
     /// The service, which has a Build of the same name. Asked for in a terminal when left out. It
@@ -73,18 +83,8 @@ pub(crate) struct UpArgs {
     yes: bool,
 }
 
-pub(crate) fn run(args: &UpArgs) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            output::error(&format!("cannot start: {error}"));
-            return ExitCode::FAILURE;
-        }
-    };
-    match runtime.block_on(up(args)) {
+pub(crate) async fn run(args: &UpArgs) -> ExitCode {
+    match up(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             output::error(&message);
@@ -126,32 +126,15 @@ async fn up(args: &UpArgs) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     // A cluster without Zeabur has no zeabur-info.
     let info = client.zeabur_info().await.unwrap_or_default();
-    let token = UserToken::from_kubeconfig(args.context.as_deref())
-        .await
-        .ok();
-    let api = match mode(token, info.issuer.as_deref()) {
-        Mode::Server(token) => {
-            let address = match (&args.server, &info.url) {
-                (Some(address), _) => address.clone(),
-                (None, Some(url)) => url.clone(),
-                (None, None) => {
-                    return Err("This cluster does not say where Zeabur is. Pass --server with the address you open Zeabur at.".to_owned());
-                }
-            };
-            output::info(&format!(
-                "Server mode: through Zeabur at {address}, signed in with Zeabur Identity."
-            ));
-            Zeabur::Server(Server::new(&address, token)?)
-        }
-        Mode::Local => {
-            output::info(
-                "Local mode: zeaburctl acts with your kubeconfig, and your credentials stay on this computer.",
-            );
-            local(client, &info).await?
-        }
-    };
+    let api = local(client, &info).await?;
     let target = Target {
-        project: args.project.clone(),
+        project: args.project.clone().or_else(|| {
+            let namespace = zeabur_kube::kubeconfig_namespace(args.context.as_deref())?;
+            output::info(&format!(
+                "Using project {namespace}, the namespace of the kubeconfig context."
+            ));
+            Some(namespace)
+        }),
         service: args.service.clone(),
         method: args.method,
         port: args.port,
@@ -180,29 +163,6 @@ async fn up(args: &UpArgs) -> Result<(), String> {
     Ok(())
 }
 
-/// Where the API runs.
-#[derive(Debug)]
-enum Mode {
-    /// On the Zeabur server, which gets the token.
-    Server(UserToken),
-    /// In this process.
-    Local,
-}
-
-/// The server gets the kubeconfig's token only when Zeabur Identity issued it, as `zeabur-info`
-/// names the issuer. Another credential (a client certificate, a cloud provider's token, a
-/// ServiceAccount's, a static one) is of no use to Zeabur, and Zeabur must not get it.
-fn mode(token: Option<UserToken>, issuer: Option<&str>) -> Mode {
-    match (token, issuer) {
-        (Some(token), Some(issuer))
-            if zeabur_kube::issued_by(token.secret().expose_secret(), issuer) =>
-        {
-            Mode::Server(token)
-        }
-        _ => Mode::Local,
-    }
-}
-
 /// The API in this process, acting with the kubeconfig. The registry Zeabur publishes is reached
 /// through a port-forward when it is a Service.
 async fn local(client: UserClient, info: &ZeaburInfo) -> Result<Zeabur, String> {
@@ -210,13 +170,12 @@ async fn local(client: UserClient, info: &ZeaburInfo) -> Result<Zeabur, String> 
     let mut settings = zeabur_api::Settings::default();
     settings.builds.registry.clone_from(&info.registry);
     if let Some(service) = info.registry.as_deref().and_then(ServiceAddress::parse) {
-        if let Some(reference) = info.registry_ca.as_deref() {
-            settings.trusted_ca = Some(registry_ca(client.kube(), reference).await?);
-        }
-        let port = forward::start(client.kube().clone(), &service).await?;
+        let port = forward::start(client.clone(), &service, 0)
+            .await
+            .map_err(|e| format!("{e} A Developer of any project has these rights. If you are one, ask an admin to save your access again."))?;
         settings.upload_address = Some(format!("https://127.0.0.1:{port}"));
     }
-    Ok(Zeabur::Local(InProcess::with_client(client, settings)))
+    Ok(Zeabur(InProcess::with_client(client, settings)))
 }
 
 async fn builder_installed(cluster: &dyn Cluster) -> Result<(), String> {
@@ -234,56 +193,33 @@ async fn builder_installed(cluster: &dyn Cluster) -> Result<(), String> {
     }
 }
 
-/// The PEM at `reference`, `<namespace>/<ConfigMap>/<key>`.
-async fn registry_ca(client: &kube::Client, reference: &str) -> Result<Vec<u8>, String> {
-    let cannot = |why: &str| format!("Cannot read the registry's CA ({reference}): {why}.");
-    let mut parts = reference.splitn(3, '/');
-    let (Some(namespace), Some(name), Some(key)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return Err(cannot("not namespace/name/key"));
-    };
-    let map = kube::Api::<ConfigMap>::namespaced(client.clone(), namespace)
-        .get(name)
-        .await
-        .map_err(|e| cannot(&e.to_string()))?;
-    map.data
-        .and_then(|mut data| data.remove(key))
-        .map(String::into_bytes)
-        .ok_or_else(|| cannot("the key is missing"))
-}
-
-/// Zeabur's API, on the server or in this process.
+/// Zeabur's API in this process, with its problems as the terminal shows them.
 #[derive(Debug)]
-enum Zeabur {
-    Server(Server),
-    Local(InProcess),
-}
+struct Zeabur(InProcess);
 
 impl Zeabur {
-    async fn get(&self, path_and_query: &str) -> Result<Value, Value> {
-        match self {
-            Self::Server(server) => server.get(path_and_query).await,
-            Self::Local(api) => api.get(path_and_query).await,
-        }
+    async fn get<T: DeserializeOwned>(&self, path_and_query: &str) -> Result<T, String> {
+        self.0.get(path_and_query).await.map_err(said)
     }
 
-    async fn post(&self, path_and_query: &str, body: &Value) -> Result<Value, Value> {
-        match self {
-            Self::Server(server) => server.post(path_and_query, body).await,
-            Self::Local(api) => api.post(path_and_query, body).await,
-        }
+    async fn post<B: Serialize + Sync, T: DeserializeOwned>(
+        &self,
+        path_and_query: &str,
+        body: &B,
+    ) -> Result<T, String> {
+        self.0.post(path_and_query, body).await.map_err(said)
     }
 
-    async fn post_bytes(
+    async fn post_bytes<T: DeserializeOwned>(
         &self,
         path_and_query: &str,
         content_type: &str,
         bytes: Vec<u8>,
-    ) -> Result<Value, Value> {
-        match self {
-            Self::Server(server) => server.post_bytes(path_and_query, content_type, bytes).await,
-            Self::Local(api) => api.post_bytes(path_and_query, content_type, bytes).await,
-        }
+    ) -> Result<T, String> {
+        self.0
+            .post_bytes(path_and_query, content_type, bytes)
+            .await
+            .map_err(said)
     }
 }
 
@@ -324,52 +260,47 @@ fn folder_name(path: &Path) -> String {
 }
 
 /// What a problem says, for the terminal.
-fn said(problem: &Value) -> String {
-    problem
-        .get("detail")
-        .and_then(Value::as_str)
-        .unwrap_or("Zeabur gave no reason")
-        .to_owned()
+fn said(problem: Box<Problem>) -> String {
+    if problem.detail.is_empty() {
+        "Zeabur gave no reason".to_owned()
+    } else {
+        problem.detail
+    }
 }
 
-fn named<'a>(builds: &'a Value, name: &str) -> Option<&'a Value> {
-    builds
-        .get("builds")?
-        .as_array()?
-        .iter()
-        .find(|b| b.get("name").and_then(Value::as_str) == Some(name))
+fn named<'a>(builds: &'a ProjectBuilds, name: &str) -> Option<&'a ProjectBuild> {
+    builds.builds.iter().find(|b| b.build.name == name)
 }
 
-async fn plan_and_apply(api: &Zeabur, project: &str, changes: Vec<Value>) -> Result<(), String> {
-    let planned = api
+async fn plan_and_apply(api: &Zeabur, project: &str, changes: Vec<Change>) -> Result<(), String> {
+    let planned: PlanResponse = api
         .post(
             &format!("/api/v1/projects/{project}/plan"),
-            &json!({"changes": changes}),
+            &PlanRequest {
+                changes: changes.clone(),
+            },
         )
-        .await
-        .map_err(|p| said(&p))?;
-    api.post(
+        .await?;
+    api.post::<_, ApplyResponse>(
         &format!("/api/v1/projects/{project}/apply"),
-        &json!({"token": planned.get("token")}),
+        &ApplyRequest {
+            changes,
+            writes: reviewed(&planned.plan),
+            via: None,
+        },
     )
-    .await
-    .map_err(|p| said(&p))?;
+    .await?;
     Ok(())
 }
 
 /// The projects the person may put a service in.
 async fn projects(api: &Zeabur) -> Result<Vec<String>, String> {
-    let list = api.get("/api/v1/projects").await.map_err(|p| said(&p))?;
-    let items = list
-        .get("items")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    Ok(items
-        .iter()
-        .filter(|p| {
-            p.get("adopted") == Some(&json!(true)) && p.get("deleting") != Some(&json!(true))
-        })
-        .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_owned))
+    let list: ProjectList = api.get("/api/v1/projects").await?;
+    Ok(list
+        .items
+        .into_iter()
+        .filter(|p| p.adopted && !p.deleting)
+        .map(|p| p.name)
         .collect())
 }
 
@@ -442,19 +373,23 @@ async fn create_service(
     target: &Target,
     request: &str,
 ) -> Result<(), String> {
-    let mut change = json!({
-        "op": "createUploadService",
-        "name": name,
-        "request": request,
-        "method": match target.method {
-            Method::Railpack => "railpack",
-            Method::Dockerfile => "dockerfile",
+    let change = BuiltServiceChange {
+        name: name.to_owned(),
+        port: target.port,
+        host: None,
+        variables: Vec::new(),
+        security: None,
+        build: BuildInput {
+            source: BuildSource::Upload {
+                request: request.to_owned(),
+            },
+            method: target.method.upload(),
+            directory: None,
+            dockerfile: None,
+            build_variables: Vec::new(),
         },
-    });
-    if let (Some(port), Some(change)) = (target.port, change.as_object_mut()) {
-        change.insert("port".to_owned(), json!(port));
-    }
-    plan_and_apply(api, project, vec![change]).await
+    };
+    plan_and_apply(api, project, vec![Change::CreateBuiltService(change)]).await
 }
 
 /// Chooses the project and the service, makes the service when it is missing, then pushes the
@@ -469,17 +404,16 @@ async fn deploy(
 ) -> Result<String, String> {
     let project = choose_project(api, target.project.as_deref(), &mut ask).await?;
     let project = project.as_str();
-    let builds = api
+    let builds: ProjectBuilds = api
         .get(&format!("/api/v1/projects/{project}/builds"))
-        .await
-        .map_err(|p| said(&p))?;
-    if builds.get("state").and_then(Value::as_str) == Some("not-installed") {
+        .await?;
+    if builds.error.as_ref().is_some_and(Status::is_not_found) {
         return Err(NO_BUILDER.to_owned());
     }
     let service = choose_service(target, &mut ask)?;
     let service = service.as_str();
     match named(&builds, service) {
-        Some(build) if build.get("archive") != Some(&json!(true)) => {
+        Some(build) if !build.build.archive => {
             return Err(format!(
                 "{service} builds from Git. Pick another name to make a service from a folder."
             ));
@@ -489,7 +423,10 @@ async fn deploy(
             plan_and_apply(
                 api,
                 project,
-                vec![json!({"op": "uploadToken", "build": service, "request": request})],
+                vec![Change::UploadToken {
+                    build: service.to_owned(),
+                    request: request.to_owned(),
+                }],
             )
             .await?;
         }
@@ -511,18 +448,20 @@ async fn deploy(
     }
     wait_for_token(api, project, service, request, timing).await?;
     output::info("Uploading.");
-    let uploaded = api
+    let uploaded: UploadedSource = api
         .post_bytes(
             &format!("/api/v1/projects/{project}/builds/{service}/source?request={request}"),
             "application/gzip",
             folder,
         )
-        .await
-        .map_err(|p| said(&p))?;
+        .await?;
     plan_and_apply(
         api,
         project,
-        vec![json!({"op": "archiveDigest", "build": service, "digest": uploaded.get("digest")})],
+        vec![Change::ArchiveDigest {
+            build: service.to_owned(),
+            digest: uploaded.digest,
+        }],
     )
     .await?;
     Ok(service.to_owned())
@@ -537,12 +476,11 @@ async fn wait_for_token(
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + timing.wait;
     loop {
-        let builds = api
+        let builds: ProjectBuilds = api
             .get(&format!("/api/v1/projects/{project}/builds"))
-            .await
-            .map_err(|p| said(&p))?;
+            .await?;
         let answered = named(&builds, service)
-            .and_then(|b| b.get("uploadRequest"))
+            .and_then(|b| b.build.upload_request.as_deref())
             .is_some_and(|asked| asked == request);
         if answered {
             return Ok(());
@@ -562,7 +500,7 @@ mod tests {
     use axum::Router;
     use axum::http::{StatusCode, header};
     use axum::response::IntoResponse as _;
-    use secrecy::SecretString;
+    use serde_json::{Value, json};
     use zeabur_api::access::SingleCluster;
     use zeabur_kube::k8s_openapi::api::core::v1::Namespace;
     use zeabur_kube::memory::{MemoryCluster, State};
@@ -605,6 +543,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: Vec::new(),
+                ..Identity::default()
             },
             namespaces: vec![namespace("shop"), namespace("blog")],
             objects: ["shop", "blog"]
@@ -689,56 +628,23 @@ mod tests {
             },
             ..zeabur_api::Settings::default()
         };
-        zeabur_api::router_with_settings(
+        zeabur_api::router_with(
             Arc::new(SingleCluster(Arc::new(cluster.clone()))),
-            settings,
+            zeabur_api::Options {
+                settings,
+                ..zeabur_api::Options::default()
+            },
         )
     }
 
-    /// The API of `cluster` on a loopback port, and a client for it.
-    async fn server(cluster: &MemoryCluster) -> Zeabur {
-        let router = router(cluster);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await });
-        let token = UserToken::new(SecretString::from("t".to_owned())).unwrap();
-        Zeabur::Server(Server::new(&format!("http://{address}"), token).unwrap())
-    }
-
-    /// The API of `cluster` in this process, as local mode runs it.
+    /// The API of `cluster` in this process, as `up` runs it.
     fn local(cluster: &MemoryCluster) -> Zeabur {
-        Zeabur::Local(InProcess::new(router(cluster)))
+        Zeabur(InProcess::new(router(cluster)))
     }
 
-    const ISSUER: &str = "https://identity.example.com";
-
-    fn token(value: &str) -> UserToken {
-        UserToken::new(SecretString::from(value.to_owned())).unwrap()
-    }
-
-    /// Only a token from the Zeabur Identity that `zeabur-info` names goes to the server. Any
-    /// other credential, or a cluster without `zeabur-info`, keeps it on this computer.
-    #[test]
-    fn only_a_zeabur_identity_token_goes_to_the_server() {
-        let identity = "e30.eyJpc3MiOiJodHRwczovL2lkZW50aXR5LmV4YW1wbGUuY29tIn0.sig";
-        let google = "e30.eyJpc3MiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20ifQ.sig";
-        assert!(matches!(
-            mode(Some(token(identity)), Some(ISSUER)),
-            Mode::Server(_)
-        ));
-        for (credential, issuer) in [
-            (Some(token(google)), Some(ISSUER)),
-            (Some(token("static-token")), Some(ISSUER)),
-            (None, Some(ISSUER)),
-            (Some(token(identity)), None),
-        ] {
-            assert!(matches!(mode(credential, issuer), Mode::Local));
-        }
-    }
-
-    /// Local mode stops before it uploads anything when the cluster has no Zeabur Builder.
+    /// `up` stops before it uploads anything when the cluster has no Zeabur Builder.
     #[tokio::test]
-    async fn local_mode_stops_without_zeabur_builder() {
+    async fn up_stops_without_zeabur_builder() {
         let bare = MemoryCluster::new(State::default());
         let error = builder_installed(&bare).await.unwrap_err();
         assert!(error.contains("Zeabur Builder") && error.contains("Nothing was uploaded"));
@@ -747,9 +653,9 @@ mod tests {
         builder_installed(&cluster(&address)).await.unwrap();
     }
 
-    /// Local mode runs the same plans and the same upload as the server, in this process.
+    /// A missing service is made, and the folder goes up, all through the API in this process.
     #[tokio::test]
-    async fn local_mode_makes_the_service_and_uploads_in_this_process() {
+    async fn the_service_is_made_and_the_folder_uploaded_in_this_process() {
         let address = registry().await;
         let cluster = cluster(&address);
         controller(&cluster);
@@ -793,9 +699,13 @@ mod tests {
             .iter()
             .filter_map(|w| match &w.body {
                 WriteBody::JsonPatch(operations) => Some(operations.to_string()),
-                WriteBody::Create(_) | WriteBody::EphemeralContainers(_) | WriteBody::Delete(_) => {
-                    None
-                }
+                WriteBody::Create(_)
+                | WriteBody::CreateAs { .. }
+                | WriteBody::MergePatch(_)
+                | WriteBody::Apply(_)
+                | WriteBody::ApplyAs { .. }
+                | WriteBody::EphemeralContainers(_)
+                | WriteBody::Delete(_) => None,
             })
             .collect()
     }
@@ -809,7 +719,11 @@ mod tests {
                     Some(object.to_string())
                 }
                 WriteBody::Create(_)
+                | WriteBody::CreateAs { .. }
                 | WriteBody::JsonPatch(_)
+                | WriteBody::MergePatch(_)
+                | WriteBody::Apply(_)
+                | WriteBody::ApplyAs { .. }
                 | WriteBody::EphemeralContainers(_)
                 | WriteBody::Delete(_) => None,
             })
@@ -822,10 +736,10 @@ mod tests {
     async fn the_folder_goes_up_in_the_order_the_server_expects() {
         let address = registry().await;
         let cluster = cluster(&address);
-        with_build(&cluster, &json!({"archive": {}}));
-        let server = server(&cluster).await;
+        with_build(&cluster, &json!({"type": "archive", "archive": {}}));
+        let api = local(&cluster);
         let service = deploy(
-            &server,
+            &api,
             &target(Some("shop"), Some("site")),
             vec![7; 100],
             "up-1",
@@ -850,11 +764,11 @@ mod tests {
         let cluster = cluster(&address);
         with_build(
             &cluster,
-            &json!({"git": {"url": "https://example.com/a/b"}}),
+            &json!({"type": "git", "git": {"url": "https://example.com/a/b"}}),
         );
-        let server = server(&cluster).await;
+        let api = local(&cluster);
         let error = deploy(
-            &server,
+            &api,
             &target(Some("shop"), Some("site")),
             vec![7; 10],
             "up-1",
@@ -874,10 +788,10 @@ mod tests {
         let address = registry().await;
         let cluster = cluster(&address);
         controller(&cluster);
-        let server = server(&cluster).await;
+        let api = local(&cluster);
         let mut wanted = target(Some("shop"), Some("site"));
         wanted.port = Some(8080);
-        deploy(&server, &wanted, vec![7; 100], "up-2", QUICK, None)
+        deploy(&api, &wanted, vec![7; 100], "up-2", QUICK, None)
             .await
             .unwrap();
         let builds = created(&cluster, "\"Build\"");
@@ -909,9 +823,9 @@ mod tests {
     async fn without_a_terminal_the_flags_name_the_project_and_the_service() {
         let address = registry().await;
         let cluster = cluster(&address);
-        let server = server(&cluster).await;
+        let api = local(&cluster);
         let error = deploy(
-            &server,
+            &api,
             &target(None, Some("site")),
             vec![7],
             "up-3",
@@ -925,7 +839,7 @@ mod tests {
             "{error}"
         );
         let error = deploy(
-            &server,
+            &api,
             &target(Some("shop"), None),
             vec![7],
             "up-3",
@@ -936,7 +850,7 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("--service"), "{error}");
         let error = deploy(
-            &server,
+            &api,
             &target(Some("nowhere"), Some("site")),
             vec![7],
             "up-3",
@@ -958,7 +872,7 @@ mod tests {
     async fn in_a_terminal_the_person_picks_the_project_and_may_decline() {
         let address = registry().await;
         let cluster = cluster(&address);
-        let server = server(&cluster).await;
+        let api = local(&cluster);
         let mut questions = Vec::new();
         let mut answers = vec!["n", "", "2"]
             .into_iter()
@@ -969,7 +883,7 @@ mod tests {
             answers.pop()
         };
         let error = deploy(
-            &server,
+            &api,
             &target(None, None),
             vec![7],
             "up-4",

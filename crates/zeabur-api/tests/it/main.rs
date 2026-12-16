@@ -2,24 +2,38 @@
 //! (<https://doc.rust-lang.org/cargo/reference/cargo-targets.html#integration-tests>); the
 //! cluster tests on k3s are their own binary, `kubernetes`.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "tests build JSON fixtures"
+)]
+
 mod account;
 mod api;
+mod api_tokens;
+mod autoscalers;
 mod backups;
+mod bucket_files;
 mod certificates;
+mod change_events;
 mod cluster_name;
 mod cluster_tools;
 #[cfg(test)]
 #[path = "../common/mod.rs"]
 mod common;
+mod components;
 mod creations;
+mod database_changes;
 mod databases;
 mod deploy_from_git;
 mod domains;
 mod durability;
 mod evidence;
 mod exec;
+mod feature_used;
 mod files;
 mod github_app;
+mod head;
 mod images;
 mod incidents;
 mod log_history;
@@ -29,6 +43,8 @@ mod metrics_history;
 mod namespace;
 mod node_shell;
 mod notifications;
+mod object_storage;
+mod placement;
 mod pod_security;
 mod preview;
 mod project_deletion;
@@ -36,13 +52,27 @@ mod releases;
 mod reloader;
 mod rollout;
 mod s3_destinations;
+mod scenes;
 mod source_upload;
 mod storage;
+mod store_fences;
+#[cfg(test)]
+mod support;
 mod templates;
 mod terminal;
 mod timeline;
 mod trace;
 mod usage;
+#[cfg(test)]
+mod velero;
+mod volume_backups;
 mod volume_restores;
 mod writes;
 mod zeabur_version;
+
+/// The `reason` of the Status an answer gives for its main read: `NotFound` when the component is
+/// not installed, `Forbidden` when the read was refused, empty when it read.
+#[cfg(test)]
+fn read_error(answer: &serde_json::Value) -> &str {
+    answer["error"]["reason"].as_str().unwrap_or_default()
+}

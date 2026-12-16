@@ -4,21 +4,20 @@
 //! from the cluster and writes nothing; the web interface plans the objects as the "Docker image"
 //! and database forms do.
 
-use axum::Json;
-use axum::extract::{Path, State};
-use zeabur_core::problem::MEDIA_TYPE as PROBLEM;
+use axum::extract::State;
 use zeabur_plan::compose::{ComposeRequest, Conversion, convert};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path};
 use crate::handlers::{AppState, Person};
 use crate::projects::writes::plan_problem;
 
 #[utoipa::path(post, path = "/api/v1/projects/{project}/compose", tag = "projects",
     operation_id = "convertCompose",
-    params(("project" = String, Path, description = "The project's namespace")),
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
     request_body = ComposeRequest,
     responses((status = 200, body = Conversion),
-              (status = 400, body = zeabur_core::problem::Problem, content_type = PROBLEM)))]
+              Problems<400>))]
 pub(crate) async fn convert_compose(
     State(state): State<AppState>,
     Person(_): Person,

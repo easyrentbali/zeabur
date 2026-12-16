@@ -3,12 +3,101 @@
 
 use std::collections::BTreeMap;
 
+use zeabur_core::problem::{Kind, Problem, ProblemAt, Status};
 use zeabur_kube::k8s_openapi::api::apps::v1::ReplicaSet;
+use zeabur_kube::k8s_openapi::api::core::v1::PersistentVolumeSpec;
 use zeabur_kube::{Cluster, ClusterExt as _};
 use zeabur_model::WorkloadRef;
+use zeabur_plan::json::read_at;
 use zeabur_plan::{Change, Fetched, PlanRequest};
 
 use crate::error::ApiError;
+
+/// The lists that say what uses an object: the pods and the workloads, whose templates and own
+/// specs read ConfigMaps, Secrets and claims and whose pods Services select.
+const USERS: [&str; 6] = [
+    "pods",
+    "deployments.apps",
+    "statefulsets.apps",
+    "daemonsets.apps",
+    "jobs.batch",
+    "cronjobs.batch",
+];
+
+/// `request` with each `delete` and `edit` that names its resource by kind, as an
+/// [`ObjectReference`] does, named by the resource's plural instead, from the cluster's discovery.
+/// A plural is lowercase [k8s-names], so a resource with an uppercase letter is a kind. A kind the
+/// cluster does not serve stays, and reading the object fails as for any unknown resource.
+///
+/// [`ObjectReference`]: zeabur_model::ObjectReference
+/// [k8s-names]: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#dns-label-names
+pub(super) async fn with_plurals(
+    cluster: &dyn Cluster,
+    mut request: PlanRequest,
+) -> Result<PlanRequest, ApiError> {
+    let by_kind = |c: &Change| {
+        matches!(c, Change::Delete { resource, .. } | Change::Edit { resource, .. }
+            if resource.resource.chars().any(|ch| ch.is_ascii_uppercase()))
+    };
+    if !request.changes.iter().any(by_kind) {
+        return Ok(request);
+    }
+    let served = cluster
+        .served_resources()
+        .await
+        .map_err(|e| ApiError::from(e.into_problem("the cluster's APIs")))?;
+    for change in &mut request.changes {
+        if let Change::Delete { resource, .. } | Change::Edit { resource, .. } = change
+            && let Some(found) = served.iter().find(|s| {
+                let (group, version, kind) =
+                    (&resource.group, &resource.version, &resource.resource);
+                s.group == *group && s.version == *version && s.kind == *kind
+            })
+        {
+            resource.resource.clone_from(&found.resource);
+        }
+    }
+    Ok(request)
+}
+
+/// Refuses deleting a workload with what only it uses (`owned`) when the person may not list
+/// what could use those objects (`unreadable`): an object a pod or workload they cannot see
+/// uses would look as if only the workload used it.
+pub(super) fn refuse_unread_users(
+    request: &PlanRequest,
+    unreadable: &[Status],
+) -> Result<(), ApiError> {
+    let unread: Vec<String> = unreadable
+        .iter()
+        .map(Status::resource)
+        .filter(|r| USERS.contains(&r.as_str()))
+        .collect();
+    if unread.is_empty() {
+        return Ok(());
+    }
+    let Some(at) = request.changes.iter().position(|c| {
+        matches!(c, Change::Delete { resource, name, owned: true, .. }
+            if zeabur_plan::workload_of(resource, name).is_some())
+    }) else {
+        return Ok(());
+    };
+    Err(ApiError::from(Problem {
+        at: Some(ProblemAt {
+            change: at,
+            line: None,
+            field: None,
+        }),
+        ..Problem::new(
+            Kind::Forbidden,
+            format!(
+                "You may not list {} in this project, so Zeabur cannot tell what else uses the \
+                 objects this service uses. Delete the service without them, or ask for the \
+                 right to list them.",
+                unread.join(", ")
+            ),
+        )
+    }))
+}
 
 /// The objects `request` deletes, as `(resource, name)`.
 pub(super) fn deleted(
@@ -23,15 +112,17 @@ pub(super) fn deleted(
     })
 }
 
-/// The project's ReplicaSets when `request` deletes a Deployment, so the plan can list them
-/// with its pods; empty when the person may not list them (the pods are still found by the
-/// Deployment's selector).
+/// The project's ReplicaSets when `wanted`: a request deletes a Deployment, so the plan can list
+/// them with its pods, or a workload with what only it uses, so the plan can tie each pod to its
+/// Deployment. Empty when the person may not list them: the deleted Deployment's pods are still
+/// found by its selector, but what only it uses is then not offered, as its pods' own uses no
+/// longer lead to it.
 pub(super) async fn replica_sets_of_deleted(
     cluster: &dyn Cluster,
     project: &str,
-    request: &PlanRequest,
+    wanted: bool,
 ) -> Result<Vec<ReplicaSet>, ApiError> {
-    if !deleted(request).any(|(r, _)| r.group == "apps" && r.resource == "deployments") {
+    if !wanted {
         return Ok(Vec::new());
     }
     match cluster.list::<ReplicaSet>(Some(project)).await {
@@ -51,7 +142,8 @@ pub(super) async fn reclaim_policies(
     cluster: &dyn Cluster,
     request: &PlanRequest,
     snapshot: &zeabur_graph::Snapshot,
-    http_routes: &[serde_json::Value],
+    http_routes: &[zeabur_model::http_route::HttpRoute],
+    replica_sets: &[ReplicaSet],
     objects: &[Fetched],
 ) -> Result<BTreeMap<String, String>, ApiError> {
     let volumes = zeabur_kube::ResourceRef::new("", "v1", "persistentvolumes", "PersistentVolume");
@@ -61,13 +153,15 @@ pub(super) async fn reclaim_policies(
             resource,
             name,
             owned: true,
+            with,
             ..
         } = change
             && let Some(workload) = zeabur_plan::workload_of(resource, name)
         {
+            let (chosen, _) = zeabur_plan::owned(snapshot, http_routes, replica_sets, &workload)
+                .choose(with.as_deref());
             claims.extend(
-                zeabur_plan::owned(snapshot, http_routes, &workload)
-                    .deleted
+                chosen
                     .into_iter()
                     .filter(|(r, _)| r.resource == "persistentvolumeclaims")
                     .map(|(_, claim)| claim),
@@ -95,12 +189,10 @@ pub(super) async fn reclaim_policies(
         };
         match cluster.get_object(&volumes, None, &volume).await {
             Ok(Some(found)) => {
-                if let Some(policy) = found
-                    .data
-                    .pointer("/spec/persistentVolumeReclaimPolicy")
-                    .and_then(serde_json::Value::as_str)
+                if let Some(policy) = read_at::<PersistentVolumeSpec>(&found.data, "/spec")
+                    .and_then(|spec| spec.persistent_volume_reclaim_policy)
                 {
-                    out.insert(volume, policy.to_owned());
+                    out.insert(volume, policy);
                 }
             }
             Ok(None) => {}
@@ -129,8 +221,13 @@ pub(super) async fn network_policies_opened(
     }
     let project = zeabur_graph::project(snapshot);
     let mut unreadable = Vec::new();
-    let Some(facts) =
-        crate::projects::network_policy::read(cluster, snapshot, &project, &mut unreadable).await?
+    let Some(facts) = crate::projects::network_policy::read(
+        cluster,
+        snapshot,
+        &project.connections,
+        &mut unreadable,
+    )
+    .await?
     else {
         return Ok(Vec::new());
     };
@@ -199,8 +296,13 @@ pub(super) async fn public_ports_blocked(
     }
     let project = zeabur_graph::project(snapshot);
     let mut unreadable = Vec::new();
-    let Some(facts) =
-        crate::projects::network_policy::read(cluster, snapshot, &project, &mut unreadable).await?
+    let Some(facts) = crate::projects::network_policy::read(
+        cluster,
+        snapshot,
+        &project.connections,
+        &mut unreadable,
+    )
+    .await?
     else {
         return Ok(Vec::new());
     };
@@ -220,4 +322,36 @@ pub(super) async fn public_ports_blocked(
             })
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn unreadable(resource: &str) -> Status {
+        let (kind, group) = resource.split_once('.').unwrap_or((resource, ""));
+        Status::forbidden(group, kind, "forbidden")
+    }
+
+    fn delete(owned: bool) -> PlanRequest {
+        serde_json::from_value(json!({"changes": [{
+            "op": "delete",
+            "resource": {"group": "apps", "version": "v1", "resource": "deployments"},
+            "name": "web",
+            "owned": owned
+        }]}))
+        .unwrap()
+    }
+
+    /// A pod the person cannot see may use what only the service seems to use.
+    #[test]
+    fn an_owned_deletion_needs_the_pods_and_workloads_listed() {
+        let pods = [unreadable("pods")];
+        assert!(refuse_unread_users(&delete(true), &pods).is_err());
+        assert!(refuse_unread_users(&delete(false), &pods).is_ok());
+        assert!(refuse_unread_users(&delete(true), &[unreadable("secrets")]).is_ok());
+        assert!(refuse_unread_users(&delete(true), &[]).is_ok());
+    }
 }

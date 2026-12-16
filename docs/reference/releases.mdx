@@ -1,24 +1,23 @@
 ---
 title: Release files and verification
-description: Choose Zeabur release files for your operating system, then verify checksums, signatures, and build provenance before running them.
+description: Choose Zeabur OSS release files for your operating system, then verify checksums, signatures, and build provenance before running them.
 ---
 
-Choose a version on [GitHub Releases](https://github.com/zeabur-oss/zeabur/releases), then download the matching archive, `SHA256SUMS`, and signature. When verifying, accept only the shared zeabur-oss release workflow as the signer, and only when it ran for this repository at that version's tag. Extract and run the files only after verification passes.
+Choose a version on [GitHub Releases](https://github.com/zeabur-oss/zeabur/releases), then download the matching archive, `SHA256SUMS`, and signature. When verifying, accept only Zeabur OSS's release workflow as the signer, and only when it ran for this repository at that version's tag. Extract and run the files only after verification passes.
 
 ## Files and platforms
 
 | Artifact | Location or filename | Platform |
 |---|---|---|
-| `zeaburctl` | `zeaburctl-v<version>-<os>-<arch>.tar.gz` | Linux `amd64` and `arm64`, macOS `arm64` |
+| `zeaburctl` | `zeaburctl-v<version>-<os>-<arch>.tar.gz`; `.zip` for Windows | Linux `amd64` and `arm64`, macOS `arm64`, Windows `amd64` |
 | `zeabur` server | `zeabur-v<version>-linux-<arch>.tar.gz` | Linux `amd64` and `arm64` |
-| `zeabur-installer` | `zeabur-installer-v<version>-linux-<arch>.tar.gz` | Linux `amd64` and `arm64` |
 | Multi-platform container image | `ghcr.io/zeabur-oss/zeabur:<version>` | Linux `amd64` and `arm64` |
 | Zeabur Proxy's container image | `ghcr.io/zeabur-oss/proxy:<version>` | Linux `amd64` and `arm64` |
 | Helm chart | `oci://ghcr.io/zeabur-oss/charts/zeabur`; also available as `zeabur-<version>.tgz` | Install on a Kubernetes cluster |
 | Artifact digests | `digests.txt` | Each image's index and platform images, and the chart |
 | File checksums and signature | `SHA256SUMS`, `SHA256SUMS.sigstore.json` | Assets from the same release |
 
-Every archive holds the binary and `LICENSE`. macOS builds are for Apple silicon (`arm64`) only; there's no Intel Mac build. `zeabur` and the installer run only on Linux. On macOS, you only need `zeaburctl`. On Windows, run the Linux `zeaburctl` in WSL.
+Every archive holds the binary and `LICENSE`. macOS builds are for Apple silicon (`arm64`) only; there's no Intel Mac build. `zeabur` runs only on Linux. On macOS and Windows, you only need `zeaburctl`. Releases before v0.3.4 have no Windows build; on Windows, run their Linux `zeaburctl` in WSL.
 
 At release time, the workflow pins the chart's `image.digest` and `proxy.image.digest` to that release's image indexes. Installing with the chart's defaults gives you the same images. Image tags and chart versions have no leading `v`; GitHub release tags and archive filenames do.
 
@@ -30,7 +29,7 @@ You'll need GitHub CLI `gh`, cosign 3, and GNU `sha256sum`. Set `version` to the
 version=0.1.1
 platform=darwin-arm64
 binary=zeaburctl
-signer='^https://github\.com/zeabur-oss/\.github/\.github/workflows/release\.yml@'
+signer='^https://github\.com/zeabur-oss/(zeabur|\.github)/\.github/workflows/release\.yml@'
 
 gh release download "v$version" --repo zeabur-oss/zeabur \
   --dir "zeabur-$version" \
@@ -39,9 +38,9 @@ gh release download "v$version" --repo zeabur-oss/zeabur \
   --pattern "$binary-v$version-$platform.tar.gz"
 ```
 
-You can set `platform` to `linux-amd64` or `linux-arm64`. To download the installer, set `binary` to `zeabur-installer` and choose a Linux platform.
+You can set `platform` to `linux-amd64` or `linux-arm64`. On Windows, run these steps in Git Bash with `platform=windows-amd64` and `.zip` in place of `.tar.gz`, then extract the archive in File Explorer.
 
-The shared release workflow in [zeabur-oss/.github](https://github.com/zeabur-oss/.github) builds and signs every zeabur-oss release, so that workflow is the signer (`signer` below). The certificate also names the repository and tag it ran for. Open the download directory, then verify the checksum list's signer, the file contents, and the build provenance in that order:
+This repository's release workflow, `.github/workflows/release.yml`, builds and signs every release, so that workflow is the signer (`signer` below). Releases up to v0.2.0 were signed by the shared release workflow in [zeabur-oss/.github](https://github.com/zeabur-oss/.github), so `signer` accepts that one too. The certificate also names the repository and tag it ran for. Open the download directory, then verify the checksum list's signer, the file contents, and the build provenance in that order:
 
 ```sh
 cd "zeabur-$version"
@@ -58,7 +57,7 @@ sha256sum --check --ignore-missing SHA256SUMS
 
 gh attestation verify "$binary-v$version-$platform.tar.gz" \
   --repo zeabur-oss/zeabur \
-  --signer-workflow zeabur-oss/.github/.github/workflows/release.yml \
+  --cert-identity-regex "$signer" \
   --source-ref "refs/tags/v$version"
 ```
 
@@ -71,17 +70,33 @@ tar -xzf "$binary-v$version-$platform.tar.gz" "$binary"
 
 If a checksum doesn't match, download that file again. If the signer, issuer, or attestation doesn't match, don't run the file. Check the release, filename, workflow identity, repository, and tag first. Don't relax the verification parameters to make it pass.
 
-Files downloaded in a browser on macOS carry a quarantine flag. After verification passes, run this command on the extracted file:
+The macOS build is signed with a Developer ID and notarized by Apple, so macOS opens it even when a browser added a quarantine flag. To check:
 
 ```sh
-xattr -d com.apple.quarantine zeaburctl
+spctl --assess -vvv --type open --context context:primary-signature ./zeaburctl
 ```
 
-`gh release download` doesn't add this flag. The macOS build has a Sigstore signature, but Apple hasn't notarized it.
+The output must be one of these two. If it isn't, don't open the file.
+
+From v0.2.0 on, signed with Zeabur OSS's certificate:
+
+```text
+./zeaburctl: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: ZEABUR PTE. LTD. (6T873K59LQ)
+```
+
+Before v0.2.0, signed with Yi-Jyun Pan's account:
+
+```text
+./zeaburctl: accepted
+source=Notarized Developer ID
+origin=Developer ID Application: Yi-Jyun Pan (SG37523V73)
+```
 
 ## Verify the image and chart
 
-The release notes say what changed; they don't list digests. `digests.txt` lists the full registry references for each image's platform images and index, and the chart, one per line. Zeabur Proxy's lines start with `proxy`:
+The release notes say what changed; they don't list digests. `digests.txt` lists the full registry references for each image's platform images and index, and the chart, one per line. Zeabur Proxy's lines start with `proxy`. The `debug` and `tools` lines are images from other projects that Zeabur OSS runs for debug containers and terminals; Zeabur OSS doesn't sign them, so cosign below checks only the others:
 
 ```text
 linux/amd64  ghcr.io/zeabur-oss/zeabur@sha256:...
@@ -90,6 +105,8 @@ index  ghcr.io/zeabur-oss/zeabur@sha256:...
 proxy linux/amd64  ghcr.io/zeabur-oss/proxy@sha256:...
 proxy linux/arm64  ghcr.io/zeabur-oss/proxy@sha256:...
 proxy index  ghcr.io/zeabur-oss/proxy@sha256:...
+debug index  docker.io/library/busybox:...@sha256:...
+tools index  docker.io/alpine/k8s:...@sha256:...
 chart  ghcr.io/zeabur-oss/charts/zeabur@sha256:...
 ```
 
@@ -116,12 +133,22 @@ cosign verify \
   'ghcr.io/zeabur-oss/charts/zeabur@sha256:<chart-digest>'
 ```
 
-Replace the placeholders in angle brackets with the values from `digests.txt`. For chart installation steps, see [Install on an existing cluster](../get-started/install.mdx).
+Replace the placeholders in angle brackets with the values from `digests.txt`. For chart installation steps, see [Install on an existing cluster](../install/existing-cluster.mdx).
+
+## Mirror the images
+
+To copy the images into a private registry, or to admit them by name, `digests.txt` is the list. It names the images Zeabur OSS and its chart run, including `debug` and `tools`. Print the image indexes:
+
+```sh
+awk '$(NF-1) == "index" { print $NF }' digests.txt
+```
+
+Copy each reference with the tool you mirror with, and keep its digest so the chart and the signatures still match. Components from the Zeabur Catalog are not in this file.
 
 ## Release process
 
-When a maintainer pushes a `v<version>` tag, the release workflow (this repository's `release.yml`, which calls the shared one in `zeabur-oss/.github`) builds the Linux and macOS binaries, runs smoke tests, and publishes the image and chart. It then signs the image, chart, and checksum list with Sigstore keyless signing and generates build provenance attestations for all three.
+When a maintainer pushes a `v<version>` tag, the release workflow (this repository's `release.yml`) builds the Linux, macOS and Windows binaries and Zeabur Desktop, runs smoke tests, and publishes the image and chart. It then signs the image, chart, and checksum list with Sigstore keyless signing and generates build provenance attestations for all three.
 
-The workflow finishes by creating a draft GitHub release. A maintainer checks the draft before publishing it. Downloadable files are available only for versions visible on the Releases page.
+The workflow finishes by adding the files to a draft GitHub release. A maintainer checks the draft before publishing it. Downloadable files are available only for versions visible on the Releases page.
 
-Downloading and verifying files don't change the cluster. You can delete the download directory when you're done. To remove an installed copy of Zeabur, see [Uninstall](../leave/uninstall.mdx).
+Downloading and verifying files don't change the cluster. You can delete the download directory when you're done. To remove an installed copy of Zeabur OSS, see [Uninstall](../leave/uninstall.mdx).

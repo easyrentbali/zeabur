@@ -3,29 +3,31 @@
 //!
 //! Which service a `Build` builds for is the page's to decide, by image repository; the answer
 //! gives each run the pod whose logs show it, when the pod is still there (its Job is deleted
-//! ten minutes after it finishes). It also names the workloads that ask Keel to update them
-//! (`keel.sh/policy`), for the automatic-update switch.
+//! ten minutes after it finishes). Whether Keel updates a service is the service's
+//! (`zeabur_model::ImageUpdates`).
 
-use axum::Json;
-use axum::extract::Path;
-use serde::Serialize;
+use axum::extract::State;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use zeabur_core::problem::{MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::{Kind, Problem, Status};
 use zeabur_kube::k8s_openapi::api::core::v1::Pod;
-use zeabur_kube::k8s_openapi::jiff::Timestamp;
-use zeabur_kube::{Cluster, ClusterError, ClusterExt as _, ResourceRef};
+use zeabur_kube::k8s_openapi::jiff::{SignedDuration, Timestamp};
+use zeabur_kube::{Cluster, ClusterError, ClusterExt as _, LogOptions, ResourceRef};
+use zeabur_model::{Health, ObjectReference};
 use zeabur_modules::Reading;
+use zeabur_modules::zeabur_builder::phases::{
+    self, BUILD_CONTAINER, BuildPhase, BuildRun, FETCH_CONTAINER, Logs, PLAN_CONTAINER,
+};
 use zeabur_modules::zeabur_builder::{
-    self, BUILD_RUNS, BUILDS, RUN_LABEL, ZeaburBuilderBuild, ZeaburBuilderRun,
+    self, BUILD_RUNS, BUILDS, CLUSTER_BUILDERS, RUN_LABEL, ZeaburBuilderBuild, ZeaburBuilderRun,
 };
 
-use crate::error::ApiError;
-use crate::handlers::Person;
-use crate::projects::backups::ProviderState;
-use crate::views::UnreadableView;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path};
+use crate::handlers::{AppState, Person};
 
 /// A run and the pod that ran it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectBuildRun {
     /// The run.
@@ -35,50 +37,178 @@ pub struct ProjectBuildRun {
     pub pod: Option<String>,
     /// The pod's containers, in the order they run (`fetch`, `plan`, `build`).
     pub containers: Vec<String>,
+    /// `ok` when it succeeded, `fail` when it failed, `progress` while it runs, else `idle`.
+    pub health: Health,
+    /// Its fetch, plan, build and push, without their output and steps
+    /// (`GET /projects/{p}/build-runs/{run}/phases` has them).
+    pub phases: Vec<BuildPhase>,
 }
 
-/// A workload's Keel policy.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+/// A `Build`, and what its problem and its newest run say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct KeelPolicy {
-    /// `Deployment`, `StatefulSet` or `DaemonSet`.
-    pub kind: String,
-    /// Its name.
-    pub name: String,
-    /// The `keel.sh/policy` annotation: `force`, `major`, `minor`, `patch`, `all`, `glob:…`.
-    pub policy: String,
+pub struct ProjectBuild {
+    /// The `Build`.
+    #[serde(flatten)]
+    pub build: ZeaburBuilderBuild,
+    /// The credentials the Git host rejected, when it rejected them and no run is under way.
+    pub rejected_credentials: Option<RejectedCredentials>,
+    /// Its newest build ran out of memory: a higher build memory fixes it.
+    pub out_of_memory: bool,
+    /// The Secret that holds the build variables the options form writes.
+    pub env_secret: String,
+}
+
+/// Which credentials a Git host rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum RejectedCredentials {
+    /// A deploy key, over SSH.
+    DeployKey,
+    /// A token, over HTTPS.
+    Token,
+}
+
+/// How long a request to build again may wait for its run.
+const REBUILD_WINDOW: SignedDuration = SignedDuration::from_mins(2);
+
+/// Whether `run` came to an end.
+fn finished(run: &ZeaburBuilderRun) -> bool {
+    matches!(
+        run.phase.as_deref(),
+        Some("Succeeded" | "Failed" | "Cancelled")
+    )
+}
+
+fn run_health(run: &ZeaburBuilderRun) -> Health {
+    match run.phase.as_deref() {
+        Some("Succeeded") => Health::Ok,
+        Some("Failed") => Health::Fail,
+        Some("Pending" | "Planning" | "Building") => Health::Progress,
+        _ => Health::Idle,
+    }
+}
+
+/// Whether Git reaches `url` over SSH: `ssh://…` or the scp-like `user@host:path`.
+fn over_ssh(url: &str) -> bool {
+    if url.starts_with("ssh://") {
+        return true;
+    }
+    let Some((user, rest)) = url.split_once('@') else {
+        return false;
+    };
+    let user_ok = !user.is_empty()
+        && user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    user_ok
+        && rest
+            .split_once(':')
+            .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/'))
+}
+
+/// `build` with what its problem and its newest run in `runs` (newest first) say.
+fn judged(build: ZeaburBuilderBuild, runs: &[ProjectBuildRun]) -> ProjectBuild {
+    let newest = runs.iter().map(|r| &r.run).find(|r| r.build == build.name);
+    // A run under way may clear the problem, so it does not count until the run ends.
+    let reason = build
+        .problem
+        .as_ref()
+        .filter(|_| newest.is_none_or(finished))
+        .and_then(|p| p.reason.as_deref());
+    let rejected_credentials =
+        (reason == Some("AuthFailed") && build.credentials.is_some()).then(|| {
+            if over_ssh(build.git_url.as_deref().unwrap_or_default()) {
+                RejectedCredentials::DeployKey
+            } else {
+                RejectedCredentials::Token
+            }
+        });
+    let out_of_memory = reason == Some("OutOfMemory")
+        || newest.is_some_and(|r| {
+            r.phase.as_deref() == Some("Failed") && r.reason.as_deref() == Some("OutOfMemory")
+        });
+    ProjectBuild {
+        env_secret: zeabur_plan::variables_name(&build.name),
+        build,
+        rejected_credentials,
+        out_of_memory,
+    }
+}
+
+/// Whether a build is under way or about to be at `now`: a run not finished, a `Build` with no
+/// image, run or problem yet, or a request to build again, at most [`REBUILD_WINDOW`] old, that no
+/// run has answered yet.
+fn building(builds: &[ProjectBuild], runs: &[ProjectBuildRun], now: Timestamp) -> bool {
+    if runs.iter().any(|r| !finished(&r.run)) {
+        return true;
+    }
+    builds.iter().map(|b| &b.build).any(|build| {
+        let newest = runs.iter().map(|r| &r.run).find(|r| r.build == build.name);
+        if build.latest_image.is_none() && build.problem.is_none() && newest.is_none() {
+            return true;
+        }
+        let Some(asked) = build
+            .rebuild_requested
+            .as_deref()
+            .and_then(|t| t.parse::<Timestamp>().ok())
+        else {
+            return false;
+        };
+        now.duration_since(asked) <= REBUILD_WINDOW
+            && newest
+                .and_then(|r| r.created_at)
+                .is_none_or(|created| created < asked)
+    })
 }
 
 /// A project's builds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectBuilds {
-    /// Whether Zeabur Builder could be read.
-    pub state: ProviderState,
+    /// Why the `Build`s could not be read: `404 NotFound` when Zeabur Builder is not installed,
+    /// the refusal when the person may not read them. Absent when they were read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Status>,
+    /// The catalogue component that installs Zeabur Builder.
+    pub component: Option<zeabur_catalog::ComponentRef>,
     /// The `Build`s, by name.
-    pub builds: Vec<ZeaburBuilderBuild>,
+    pub builds: Vec<ProjectBuild>,
     /// Their runs, newest first.
     pub runs: Vec<ProjectBuildRun>,
-    /// The workloads Keel updates; read only when there is a `Build`.
-    pub keel: Vec<KeelPolicy>,
+    /// A build is under way or about to be, so a client polls sooner.
+    pub building: bool,
+    /// The `agent` builder, whose model writes a Dockerfile: none when the cluster does not have
+    /// it or the person cannot read `ClusterBuilder`s. A service can build with it only while it
+    /// is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<zeabur_builder::AgentBuilder>,
+    /// Keel's webhook for new images, which a `newBuilds` update tells when a `Build` names none.
+    pub keel_webhook: String,
     /// What could not be read.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
 }
 
 /// The project's Zeabur Builder `Build`s and their runs, with the pod of each run, read as the
 /// person. `state` is `not-installed` when the cluster does not serve `builder.zeabur.com`.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/builds", tag = "projects",
     operation_id = "getProjectBuilds",
-    params(("project" = String, Path, description = "The project's namespace")),
-    responses((status = 200, body = ProjectBuilds), (status = 403, body = Problem, content_type = PROBLEM)))]
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
+    responses((status = 200, body = ProjectBuilds), Problems<403>))]
 pub(crate) async fn get(
+    State(state): State<AppState>,
     Person(cluster): Person,
     Path(project): Path<String>,
 ) -> Result<Json<ProjectBuilds>, ApiError> {
-    read(cluster.as_ref(), &project)
-        .await
-        .map(Json)
-        .map_err(|e| ApiError::from(e.into_problem(&format!("builds of {project}"))))
+    read(
+        cluster.as_ref(),
+        &crate::cluster::catalog::current(&state).await.components,
+        &project,
+        (state.clock)(),
+    )
+    .await
+    .map(Json)
+    .map_err(|e| ApiError::from(e.into_problem(&format!("builds of {project}"))))
 }
 
 /// Gives each service that runs a built image its build's status (see
@@ -88,21 +218,30 @@ pub(crate) async fn built_images(
     cluster: &dyn Cluster,
     project: &str,
     services: &mut [zeabur_model::Service],
+    now: Timestamp,
 ) {
     if services.is_empty() {
         return;
     }
-    let Ok(Reading::Objects(builds)) =
-        crate::cluster::modules::read_in(cluster, &BUILDS, Some(project)).await
-    else {
+    let (builds, runs) = futures_util::join!(
+        crate::cluster::modules::read_in(cluster, &BUILDS, Some(project)),
+        crate::cluster::modules::read_in(cluster, &BUILD_RUNS, Some(project)),
+    );
+    let Ok(Reading::Objects(builds)) = builds else {
         return;
     };
-    let builds = zeabur_builder::builds(&builds, Some(Timestamp::now()));
+    let Ok(builds) = zeabur_modules::try_parsed_all(&builds) else {
+        return;
+    };
+    let builds = zeabur_builder::builds(&builds, Some(now));
     if builds.is_empty() {
         return;
     }
-    let runs = match crate::cluster::modules::read_in(cluster, &BUILD_RUNS, Some(project)).await {
-        Ok(Reading::Objects(runs)) => zeabur_builder::runs(&runs),
+    let runs = match runs {
+        Ok(Reading::Objects(runs)) => match zeabur_modules::try_parsed_all(&runs) {
+            Ok(runs) => zeabur_builder::runs(&runs),
+            Err(_) => return,
+        },
         _ => Vec::new(),
     };
     for service in services {
@@ -110,27 +249,165 @@ pub(crate) async fn built_images(
     }
 }
 
-async fn read(cluster: &dyn Cluster, project: &str) -> Result<ProjectBuilds, ClusterError> {
+/// The last lines of a container's log a run's phases read.
+const PHASE_LOG_LINES: i64 = 5_000;
+
+/// A run's phases, with their output.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBuildPhases {
+    /// The `BuildRun`.
+    pub origin: ObjectReference,
+    /// Its fetch, plan, build and push.
+    pub phases: Vec<BuildPhase>,
+}
+
+/// A run's fetch, plan, build and push: their state and time from the run's
+/// status and its pod's containers, and their output from the containers' logs while the pod is
+/// there; else the build steps the run's status keeps.
+#[utoipa::path(get, path = "/api/v1/projects/{project}/build-runs/{run}/phases", tag = "projects",
+    operation_id = "getBuildRunPhases",
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace"),
+        ("run" = String, Path, description = "The `BuildRun`")),
+    responses((status = 200, body = ProjectBuildPhases), Problems<403>, Problems<404>))]
+pub(crate) async fn run_phases(
+    Person(cluster): Person,
+    Path((project, run)): Path<(String, String)>,
+) -> Result<Json<ProjectBuildPhases>, ApiError> {
+    let what = format!("build run {run}");
+    let object = cluster
+        .find_object(&BUILD_RUNS.resource(), Some(&project), &run)
+        .await
+        .map_err(|e| ApiError::from(e.into_problem(&what)))?
+        .ok_or_else(|| {
+            ApiError::from(Problem::new(
+                Kind::NotFound,
+                format!("{what} could not be found."),
+            ))
+        })?;
+    let build_run: BuildRun = zeabur_modules::try_parsed(&object)
+        .map_err(|e| ApiError::from(ClusterError::from(e).into_problem(&what)))?;
+    let pod = run_pod(cluster.as_ref(), &project, &run).await;
+    let log = |container: &'static str| {
+        let cluster = cluster.as_ref();
+        let (project, pod) = (&project, &pod);
+        async move {
+            let pod = pod.as_ref()?.metadata.name.as_deref()?;
+            let options = LogOptions {
+                container: Some(container.to_owned()),
+                tail_lines: Some(PHASE_LOG_LINES),
+                ..LogOptions::default()
+            };
+            cluster.pod_logs(project, pod, &options).await.ok()
+        }
+    };
+    let (fetch, plan, build) = futures_util::join!(
+        log(FETCH_CONTAINER),
+        log(PLAN_CONTAINER),
+        log(BUILD_CONTAINER)
+    );
+    let logs = Logs {
+        fetch: fetch.as_deref(),
+        plan: plan.as_deref(),
+        build: build.as_deref(),
+    };
+    Ok(Json(ProjectBuildPhases {
+        origin: ObjectReference::complete(
+            &BUILD_RUNS.resource().api_version(),
+            BUILD_RUNS.kind,
+            Some(&project),
+            &run,
+        ),
+        phases: phases::phases(&build_run, pod.as_ref(), logs),
+    }))
+}
+
+/// The newest pod of `run`; `None` when there is none or it cannot be read.
+async fn run_pod(cluster: &dyn Cluster, project: &str, run: &str) -> Option<Pod> {
+    let pods = cluster
+        .list_labelled(&ResourceRef::of::<Pod>(), Some(project), RUN_LABEL, run)
+        .await
+        .ok()?;
+    let name = pods
+        .iter()
+        .max_by(|a, b| a.creation_timestamp.cmp(&b.creation_timestamp))?
+        .name
+        .clone()?;
+    cluster.find::<Pod>(Some(project), &name).await.ok()?
+}
+
+/// `run` with its newest pod among `pods` and its phases, which `objects` holds.
+fn with_pod(run: ZeaburBuilderRun, objects: &[BuildRun], pods: &[Pod]) -> ProjectBuildRun {
+    let pod = pods
+        .iter()
+        .filter(|p| {
+            p.metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(RUN_LABEL))
+                .is_some_and(|name| *name == run.name)
+        })
+        .max_by(|a, b| {
+            a.metadata
+                .creation_timestamp
+                .cmp(&b.metadata.creation_timestamp)
+        });
+    let containers = pod.and_then(|p| p.spec.as_ref()).map_or_default(|spec| {
+        spec.init_containers
+            .iter()
+            .flatten()
+            .chain(&spec.containers)
+            .map(|c| c.name.clone())
+            .collect()
+    });
+    let phases = objects
+        .iter()
+        .find(|o| o.metadata.name.as_deref() == Some(&run.name))
+        .map_or_default(|object| {
+            phases::phases(object, pod, Logs::default())
+                .into_iter()
+                .map(BuildPhase::summary)
+                .collect()
+        });
+    ProjectBuildRun {
+        health: run_health(&run),
+        run,
+        pod: pod.and_then(|p| p.metadata.name.clone()),
+        containers,
+        phases,
+    }
+}
+
+async fn read(
+    cluster: &dyn Cluster,
+    catalogue: &[zeabur_catalog::Component],
+    project: &str,
+    now: Timestamp,
+) -> Result<ProjectBuilds, ClusterError> {
     let mut unreadable = Vec::new();
-    let answer = |state| ProjectBuilds {
-        state,
+    let component = || crate::cluster::modules::component(catalogue, &zeabur_builder::MODULE);
+    let answer = |error| ProjectBuilds {
+        error: Some(error),
+        component: component(),
         builds: Vec::new(),
         runs: Vec::new(),
-        keel: Vec::new(),
-        unreadable: Vec::new(),
+        building: false,
+        agent: None,
+        keel_webhook: zeabur_plan::KEEL_WEBHOOK.to_owned(),
+        errors: Vec::new(),
     };
     let builds = match crate::cluster::modules::read_in(cluster, &BUILDS, Some(project)).await? {
         Reading::Objects(objects) => objects,
-        Reading::NotInstalled => return Ok(answer(ProviderState::NotInstalled)),
+        Reading::NotInstalled(absent) => return Ok(answer(absent)),
         Reading::Refused(refusal) => {
-            let mut out = answer(ProviderState::Refused);
-            out.unreadable.push(refusal);
+            let mut out = answer(refusal.clone());
+            out.errors.push(refusal);
             return Ok(out);
         }
     };
     let runs = match crate::cluster::modules::read_in(cluster, &BUILD_RUNS, Some(project)).await? {
         Reading::Objects(objects) => objects,
-        Reading::NotInstalled => Vec::new(),
+        Reading::NotInstalled(_) => Vec::new(),
         Reading::Refused(refusal) => {
             unreadable.push(refusal);
             Vec::new()
@@ -144,79 +421,149 @@ async fn read(cluster: &dyn Cluster, project: &str) -> Result<ProjectBuilds, Clu
             Vec::new()
         }
     };
-    let runs = zeabur_builder::runs(&runs)
+    let objects: Vec<BuildRun> = zeabur_modules::try_parsed_all(&runs)?;
+    let runs = zeabur_builder::runs(&objects)
         .into_iter()
-        .map(|run| {
-            let pod = pods
-                .iter()
-                .filter(|p| {
-                    p.metadata
-                        .labels
-                        .as_ref()
-                        .and_then(|l| l.get(RUN_LABEL))
-                        .is_some_and(|name| *name == run.name)
-                })
-                .max_by(|a, b| {
-                    a.metadata
-                        .creation_timestamp
-                        .cmp(&b.metadata.creation_timestamp)
-                });
-            let containers = pod.and_then(|p| p.spec.as_ref()).map_or_default(|spec| {
-                spec.init_containers
-                    .iter()
-                    .flatten()
-                    .chain(&spec.containers)
-                    .map(|c| c.name.clone())
-                    .collect()
-            });
-            ProjectBuildRun {
-                run,
-                pod: pod.and_then(|p| p.metadata.name.clone()),
-                containers,
-            }
-        })
-        .collect();
-    let keel = if builds.is_empty() {
-        Vec::new()
-    } else {
-        keel_policies(cluster, project, &mut unreadable).await?
+        .map(|run| with_pod(run, &objects, &pods))
+        .collect::<Vec<_>>();
+    let builds: Vec<ProjectBuild> =
+        zeabur_builder::builds(&zeabur_modules::try_parsed_all(&builds)?, Some(now))
+            .into_iter()
+            .map(|build| judged(build, &runs))
+            .collect();
+    // Every member may read `ClusterBuilder`s (`zeabur-member`); a person who cannot is not
+    // offered the agent, and the form says nothing more.
+    let agent = match crate::cluster::modules::read_in(cluster, &CLUSTER_BUILDERS, None).await? {
+        Reading::Objects(objects) => {
+            zeabur_builder::agent_builder(&zeabur_modules::try_parsed_all(&objects)?)
+        }
+        Reading::NotInstalled(_) | Reading::Refused(_) => None,
     };
     Ok(ProjectBuilds {
-        state: ProviderState::Installed,
-        builds: zeabur_builder::builds(&builds, Some(Timestamp::now())),
+        error: None,
+        agent,
+        component: component(),
+        building: building(&builds, &runs, now),
+        builds,
         runs,
-        keel,
-        unreadable,
+        keel_webhook: zeabur_plan::KEEL_WEBHOOK.to_owned(),
+        errors: unreadable,
     })
 }
 
-async fn keel_policies(
-    cluster: &dyn Cluster,
-    project: &str,
-    unreadable: &mut Vec<UnreadableView>,
-) -> Result<Vec<KeelPolicy>, ClusterError> {
-    let mut out = Vec::new();
-    for (resource, kind) in [
-        ("deployments", "Deployment"),
-        ("statefulsets", "StatefulSet"),
-        ("daemonsets", "DaemonSet"),
-    ] {
-        let reference = ResourceRef::new("apps", "v1", resource, kind);
-        let listed = match cluster.list_metadata(&reference, Some(project)).await {
-            Ok(listed) => listed.unwrap_or_default(),
-            Err(error) => {
-                unreadable.push(error.into_unreadable(&reference.key())?.into());
-                continue;
-            }
-        };
-        out.extend(listed.into_iter().filter_map(|meta| {
-            let policy = meta.annotations?.remove("keel.sh/policy")?;
-            Some(KeelPolicy {
-                kind: kind.to_owned(),
-                name: meta.name?,
-                policy,
-            })
-        }));
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn build(extra: &Value) -> ZeaburBuilderBuild {
+        let mut value = json!({
+            "name": "web", "archive": false, "awaitingUpload": false, "env": [],
+            "suspended": false, "keelWebhooks": [],
+            "readiness": {"status": "current", "reason": "ready"}, "conditions": [],
+        });
+        if let (Some(fields), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+            fields.extend(extra.clone());
+        }
+        serde_json::from_value(value).unwrap()
     }
-    Ok(out)
+
+    fn run(phase: Option<&str>, reason: Option<&str>, created: Option<&str>) -> ProjectBuildRun {
+        let run: ZeaburBuilderRun = serde_json::from_value(json!({
+            "name": "web-1", "build": "web", "phase": phase, "reason": reason,
+            "createdAt": created, "tags": [],
+        }))
+        .unwrap();
+        ProjectBuildRun {
+            health: run_health(&run),
+            run,
+            pod: None,
+            containers: Vec::new(),
+            phases: Vec::new(),
+        }
+    }
+
+    fn problem(reason: &str) -> Value {
+        json!({"condition": "SourceReady", "reason": reason, "lasting": true})
+    }
+
+    #[test]
+    fn a_run_says_its_health_by_its_phase() {
+        assert_eq!(run(Some("Succeeded"), None, None).health, Health::Ok);
+        assert_eq!(run(Some("Failed"), None, None).health, Health::Fail);
+        assert_eq!(run(Some("Building"), None, None).health, Health::Progress);
+        assert_eq!(run(Some("Cancelled"), None, None).health, Health::Idle);
+    }
+
+    #[test]
+    fn rejected_credentials_say_which_by_the_url() {
+        let refused = |url: &str| {
+            let b = build(&json!({
+                "gitUrl": url, "credentials": {"name": "web-git", "own": true},
+                "problem": problem("AuthFailed"),
+            }));
+            judged(b, &[]).rejected_credentials
+        };
+        assert_eq!(
+            refused("git@github.com:a/b.git"),
+            Some(RejectedCredentials::DeployKey)
+        );
+        assert_eq!(
+            refused("ssh://git@host/a/b"),
+            Some(RejectedCredentials::DeployKey)
+        );
+        assert_eq!(
+            refused("https://github.com/a/b"),
+            Some(RejectedCredentials::Token)
+        );
+        let anonymous = build(&json!({"gitUrl": "git@h:a", "problem": problem("AuthFailed")}));
+        assert_eq!(judged(anonymous, &[]).rejected_credentials, None);
+    }
+
+    #[test]
+    fn a_run_under_way_holds_back_the_problem() {
+        let b = build(&json!({
+            "gitUrl": "https://h/a", "credentials": {"name": "web-git", "own": true},
+            "problem": problem("AuthFailed"),
+        }));
+        assert_eq!(
+            judged(b, &[run(Some("Building"), None, None)]).rejected_credentials,
+            None
+        );
+    }
+
+    #[test]
+    fn out_of_memory_comes_from_the_problem_or_the_failed_run() {
+        let failed = run(Some("Failed"), Some("OutOfMemory"), None);
+        assert!(judged(build(&json!({})), &[failed]).out_of_memory);
+        let other = run(Some("Failed"), Some("BuildFailed"), None);
+        assert!(!judged(build(&json!({})), &[other]).out_of_memory);
+        let problem = build(&json!({"problem": problem("OutOfMemory")}));
+        assert!(judged(problem, &[]).out_of_memory);
+    }
+
+    #[test]
+    fn building_covers_runs_new_builds_and_fresh_rebuild_requests() {
+        let now: Timestamp = "2026-10-23T08:01:00Z".parse().unwrap();
+        let built = |extra: &Value| vec![judged(build(extra), &[])];
+        let done = run(Some("Succeeded"), None, Some("2026-10-23T07:00:00Z"));
+        let image = json!({"latestImage": "r/web:1"});
+        assert!(!building(&built(&image), std::slice::from_ref(&done), now));
+        assert!(building(&built(&image), &[run(None, None, None)], now));
+        assert!(building(&built(&json!({})), &[], now));
+        let failing = json!({"problem": problem("RefNotFound")});
+        assert!(!building(&built(&failing), &[], now));
+        let asked = |at: &str| {
+            let mut extra = image.clone();
+            extra["rebuildRequested"] = json!(at);
+            built(&extra)
+        };
+        let fresh = asked("2026-10-23T08:00:30Z");
+        assert!(building(&fresh, std::slice::from_ref(&done), now));
+        let stale = asked("2026-10-23T07:30:00Z");
+        assert!(!building(&stale, std::slice::from_ref(&done), now));
+        let answered = run(Some("Succeeded"), None, Some("2026-10-23T08:00:40Z"));
+        assert!(!building(&fresh, &[answered], now));
+    }
 }

@@ -1,6 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { cloneElement, Fragment, useState } from "react"
+import { cloneElement, Fragment } from "react"
 import CaretDownIcon from "~icons/ph/caret-down"
 import PlusIcon from "~icons/ph/plus"
 
@@ -13,14 +13,13 @@ import {
   databasesQuery,
   objectStorageQuery,
 } from "@/api/queries"
+import { useOpenComponent } from "@/components/component-installs"
 import { GatedMenuItem, GateTip, useGates } from "@/components/gate"
-import { LazyInstallerSheet } from "@/components/lazy-installer-sheet"
 import { useT, type Translate } from "@/i18n"
 import { openAdd, type AddWhat } from "@/lib/adding"
-import { engineName, engineOperator, engines, type Engine } from "@/model/databases"
+import { creatable, engineName, engines, type Engine } from "@/model/databases"
 import { gitNeeds } from "@/model/git-service"
-import { needed, type Needed } from "@/model/installer"
-import type { Gate } from "@/model/rights"
+import type { Gate } from "@/components/gate"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import {
   Menu,
@@ -30,16 +29,23 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "@zeabur-oss/design-system/components/menu"
+import { isNotInstalled } from "@/lib/status"
 
 export interface AddChoices {
   image: boolean
   /** Offered engines; `installed` false offers the operator's install steps instead. */
-  databases: { engine: Engine; installed: boolean; operator: Needed }[]
+  databases: { engine: Engine; installed: boolean; operator?: Component }[]
   /** Object storage, when the person may create it and whether its operator is installed is
    * known. */
-  objectStorage?: { installed: boolean; operator: Needed }
+  objectStorage?: { installed: boolean; operator?: Component }
   /** "Deploy from Git": open, or closed by the person's role or by what the cluster lacks. */
-  git: { open: boolean; gate: Gate; install: Needed[]; registrySetting: boolean }
+  git: {
+    open: boolean
+    gate: Gate
+    install: Component[]
+    keelUnavailable: boolean
+    registrySetting: boolean
+  }
   yaml: boolean
   /** Nothing to offer: the person may only look. */
   none: boolean
@@ -47,22 +53,21 @@ export interface AddChoices {
   gates: { image: Gate; database: Gate }
 }
 
-type Capabilities = Schemas.Capability[] | undefined
+type Component = Schemas.ComponentRef
+
+const known = (error: Schemas.Status | null | undefined) => !error || isNotInstalled(error)
 
 /** Engines whose operator is known to be installed or not. An operator whose databases can't be
  * read is left out. */
-function knownEngines(
-  operators: { engine: Engine; state: string }[] = [],
-  capabilities: Capabilities,
-) {
+function knownEngines(operators: Schemas.DatabaseOperator[] = []) {
   return engines.flatMap((engine) => {
-    const state = operators.find((o) => o.engine === engine)?.state
-    return state === "installed" || state === "not-installed"
+    const operator = creatable(operators).find((o) => o.engine === engine)
+    return operator && known(operator.error)
       ? [
           {
             engine,
-            installed: state === "installed",
-            operator: needed(engineOperator[engine], capabilities),
+            installed: !operator.error,
+            operator: operator.component ?? undefined,
           },
         ]
       : []
@@ -70,42 +75,36 @@ function knownEngines(
 }
 
 /** Object storage, when the role allows it and whether the operator is installed is known. */
-function useObjectStorageChoice(project: string | undefined, capabilities: Capabilities) {
+function useObjectStorageChoice(project: string | undefined) {
   const gate = useGates(project)("changeObjectStorage")
-  const state = useQuery({ ...objectStorageQuery(project ?? ""), enabled: !!project }).data?.state
-  if (!gate.open || (state !== "installed" && state !== "not-installed")) return undefined
-  return { installed: state === "installed", operator: needed("object-storage", capabilities) }
+  const data = useQuery({ ...objectStorageQuery(project ?? ""), enabled: !!project }).data
+  if (!gate.open || !data || !known(data.error)) return undefined
+  return { installed: !data.error, operator: data.component ?? undefined }
 }
 
 /** "Deploy from Git": open, or closed by the person's role or by what the cluster lacks. */
-function useGitChoice(project: string | undefined, capabilities: Capabilities): AddChoices["git"] {
+export function useGitChoice(project: string | undefined): AddChoices["git"] {
   const builds = useQuery({
     ...buildsQuery(project ?? ""),
     enabled: !!project,
     refetchInterval: false,
   })
+  // Readable by cluster administrators only; for anyone else whether Keel is there stays unknown.
+  const capabilities = useQuery({ ...capabilitiesQuery, retry: false }).data?.items
   const cluster = useQuery(clusterQuery).data
   const gate = useGates(project)("deployFromGit")
   const needs = gitNeeds({
-    builds: builds.data?.state,
+    builds: builds.data,
     capabilities,
     registry: cluster && (cluster.builds.registry ?? ""),
   })
-  return gitChoice(gate, needs, capabilities)
+  return gitChoice(gate, needs)
 }
 
-function gitChoice(
-  gate: Gate,
-  needs: ReturnType<typeof gitNeeds>,
-  capabilities: Capabilities,
-): AddChoices["git"] {
-  if (!needs) return { open: gate.open, gate, install: [], registrySetting: false }
-  return {
-    open: false,
-    gate,
-    install: needs.install.map((id) => needed(id, capabilities)),
-    registrySetting: needs.registrySetting,
-  }
+function gitChoice(gate: Gate, needs: ReturnType<typeof gitNeeds>): AddChoices["git"] {
+  if (!needs)
+    return { open: gate.open, gate, install: [], keelUnavailable: false, registrySetting: false }
+  return { open: false, gate, ...needs }
 }
 
 /** What "New" offers in the project: a kind the person's role cannot add is closed, one unknown
@@ -113,16 +112,14 @@ function gitChoice(
 export function useAddChoices(project: string | undefined): AddChoices | undefined {
   const creatable = useQuery({ ...creatableQuery(project ?? ""), enabled: !!project })
   const databases = useQuery({ ...databasesQuery(project ?? ""), enabled: !!project })
-  // Readable by cluster administrators only; for anyone else what is installed stays unknown.
-  const capabilities = useQuery({ ...capabilitiesQuery, retry: false }).data?.items
   const gates = useGates(project)
-  const store = useObjectStorageChoice(project, capabilities)
-  const git = useGitChoice(project, capabilities)
+  const store = useObjectStorageChoice(project)
+  const git = useGitChoice(project)
   if (!project || creatable.isPending) return undefined
   const imageGate = gates("deploy")
   const databaseGate = gates("changeDatabases")
-  const offered = databaseGate.open ? knownEngines(databases.data?.operators, capabilities) : []
-  const yaml = (creatable.data?.items ?? []).some((k) => k.access !== "denied")
+  const offered = databaseGate.open ? knownEngines(databases.data?.operators) : []
+  const yaml = (creatable.data?.items ?? []).some((k) => !k.access.denied)
   return {
     image: imageGate.open,
     git,
@@ -134,13 +131,6 @@ export function useAddChoices(project: string | undefined): AddChoices | undefin
   }
 }
 
-/** The install steps a closed item opens. */
-export interface Steps {
-  components: Needed[]
-  reason?: string
-  note?: string
-}
-
 /** One thing "New" offers, shared by the menu and the empty project's tiles. */
 export interface AddEntry {
   what: AddWhat
@@ -150,16 +140,17 @@ export interface AddEntry {
   gate: Gate
   /** Set when the cluster lacks something: what, said under the label. */
   why?: string
-  /** The install steps that open it, when Zeabur knows them. */
-  steps?: Steps
+  /** The component to install first, whose install dialog the entry opens, when Zeabur knows it. */
+  install?: Component
 }
 
 export const entryTestid = (what: AddWhat) =>
   `add-${what === "objectStorage" ? "object-storage" : what}`
 
-function gitEntry(git: AddChoices["git"], what: "git" | "upload", t: Translate): AddEntry {
+export function gitEntry(git: AddChoices["git"], what: "git" | "upload", t: Translate): AddEntry {
   const entry: AddEntry = { what, group: "service", label: t(`add.${what}`), gate: git.gate }
   if (git.open || !git.gate.open) return entry
+  if (git.keelUnavailable) return { ...entry, why: t("add.gitMissing.keel") }
   const note = git.registrySetting ? t("add.gitMissing.registrySetting") : undefined
   if (git.install.length === 0) return { ...entry, why: note ?? "" }
   const names = t(
@@ -169,7 +160,7 @@ function gitEntry(git: AddChoices["git"], what: "git" | "upload", t: Translate):
   return {
     ...entry,
     why: t("add.installFirst", names),
-    steps: { components: git.install, reason: t("add.gitNeedsWhy"), note },
+    install: git.install[0],
   }
 }
 
@@ -177,12 +168,12 @@ function operatorEntry(
   what: AddWhat,
   group: AddEntry["group"],
   label: string,
-  { installed, operator }: { installed: boolean; operator: Needed },
+  { installed, operator }: { installed: boolean; operator?: Component },
   t: Translate,
 ): AddEntry {
   const entry: AddEntry = { what, group, label, gate: { open: true } }
-  if (installed) return entry
-  return { ...entry, why: t("add.installFirst", operator.name), steps: { components: [operator] } }
+  if (installed || !operator) return entry
+  return { ...entry, why: t("add.installFirst", operator.name), install: operator }
 }
 
 /** Everything "New" offers, in the menu's order. */
@@ -206,7 +197,6 @@ export function addEntries(choices: AddChoices, t: Translate): AddEntry[] {
 export function AddMenu({ project, compact = false }: { project: string; compact?: boolean }) {
   const t = useT()
   const choices = useAddChoices(project)
-  const [steps, setSteps] = useState<Steps>()
   if (!choices) return null
   const trigger = compact ? (
     <Button variant="ghost" size="icon-xs" aria-label={t("add.inProject", project)} />
@@ -229,53 +219,39 @@ export function AddMenu({ project, compact = false }: { project: string; compact
     return <GateTip gate={choices.gates.image}>{cloneElement(trigger, {}, face)}</GateTip>
   const entries = addEntries(choices, t)
   return (
-    <>
-      <Menu>
-        <MenuTrigger render={trigger}>{face}</MenuTrigger>
-        <MenuContent align={compact ? "start" : "end"} className="w-60">
-          {entries.map((entry, i) => (
-            <Fragment key={entry.what}>
-              {i > 0 && entries[i - 1]?.group !== entry.group ? <MenuSeparator /> : null}
-              <EntryItem
-                entry={entry}
-                onOpen={() => openAdd(project, entry.what)}
-                onSteps={setSteps}
-              />
-            </Fragment>
-          ))}
-          {!choices.gates.database.open ? (
-            <>
-              <MenuSeparator />
-              <GatedMenuItem gate={choices.gates.database}>{t("add.database")}</GatedMenuItem>
-            </>
-          ) : null}
-          {choices.yaml ? (
-            <>
-              <MenuSeparator />
-              <MenuLabel>{t("add.advanced")}</MenuLabel>
-              <MenuItem render={<Link to="/projects/$project/create" params={{ project }} />}>
-                {t("add.yaml")}
-              </MenuItem>
-            </>
-          ) : null}
-        </MenuContent>
-      </Menu>
-      {steps ? <LazyInstallerSheet {...steps} onClose={() => setSteps(undefined)} /> : null}
-    </>
+    <Menu>
+      <MenuTrigger render={trigger}>{face}</MenuTrigger>
+      <MenuContent align={compact ? "start" : "end"} className="w-60">
+        {entries.map((entry, i) => (
+          <Fragment key={entry.what}>
+            {i > 0 && entries[i - 1]?.group !== entry.group ? <MenuSeparator /> : null}
+            <EntryItem entry={entry} onOpen={() => openAdd(project, entry.what)} />
+          </Fragment>
+        ))}
+        {!choices.gates.database.open ? (
+          <>
+            <MenuSeparator />
+            <GatedMenuItem gate={choices.gates.database}>{t("add.database")}</GatedMenuItem>
+          </>
+        ) : null}
+        {choices.yaml ? (
+          <>
+            <MenuSeparator />
+            <MenuLabel>{t("add.advanced")}</MenuLabel>
+            <MenuItem render={<Link to="/projects/$project/create" params={{ project }} />}>
+              {t("add.yaml")}
+            </MenuItem>
+          </>
+        ) : null}
+      </MenuContent>
+    </Menu>
   )
 }
 
-/** An entry: open, closed by the role, or what the cluster lacks with its install steps. */
-function EntryItem({
-  entry,
-  onOpen,
-  onSteps,
-}: {
-  entry: AddEntry
-  onOpen: () => void
-  onSteps: (steps: Steps) => void
-}) {
-  const { steps } = entry
+/** An entry: open, closed by the role, or what the cluster lacks with a link to install it. */
+function EntryItem({ entry, onOpen }: { entry: AddEntry; onOpen: () => void }) {
+  const open = useOpenComponent()
+  const { install } = entry
   if (entry.why === undefined)
     return (
       <GatedMenuItem gate={entry.gate} testid={entryTestid(entry.what)} onClick={onOpen}>
@@ -285,11 +261,11 @@ function EntryItem({
   return (
     <MenuItem
       data-testid={entryTestid(entry.what)}
-      disabled={!steps}
-      onClick={steps ? () => onSteps(steps) : undefined}
+      disabled={!install}
+      onClick={install ? () => open(install.id) : undefined}
     >
       <span className="flex min-w-0 flex-col gap-0.5">
-        <span className="text-muted-foreground">{entry.label}</span>
+        <span className={install ? undefined : "text-muted-foreground"}>{entry.label}</span>
         <span className="type-meta text-muted-foreground">{entry.why}</span>
       </span>
     </MenuItem>

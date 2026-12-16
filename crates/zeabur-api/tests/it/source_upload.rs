@@ -22,6 +22,7 @@ mod tests {
     use zeabur_kube::{Identity, NamespaceObjects, ServedResource};
 
     use crate::common::{app, plan_and_apply};
+    use crate::support::{RegistryCatalog, TestApi};
 
     const TOKEN: &str = "registry-token-1";
 
@@ -131,6 +132,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: Vec::new(),
+                ..Identity::default()
             },
             namespaces: vec![namespace],
             objects: BTreeMap::from([(
@@ -156,7 +158,7 @@ mod tests {
                     "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
                     "metadata": {"name": "site", "namespace": "shop", "resourceVersion": "7",
                         "generation": 1},
-                    "spec": {"builderRef": "railpack", "source": {"archive": {}}},
+                    "spec": {"builderRef": "railpack", "source": {"type": "archive", "archive": {}}},
                     "status": {"uploadToken": {"request": answered, "secretName": "site-upload",
                         "expiresAt": "2099-01-01T00:00:00Z"}}
                 }))
@@ -310,6 +312,56 @@ mod tests {
         assert_eq!(heard(&other), Vec::<String>::new());
     }
 
+    /// A registry with a CA of its own takes the push once the Secret that the catalog's
+    /// `provides.registry.ca` names holds that CA; without it, or with another CA, Zeabur names
+    /// the certificate it cannot trust.
+    #[tokio::test]
+    async fn the_published_ca_is_trusted_for_the_push() {
+        let address = zeabur_test_support::tls::serve_answering(|target| {
+            let done = target.contains("/manifests/") || target.contains("digest=");
+            let (status, location) = if done {
+                ("201 Created", String::new())
+            } else {
+                (
+                    "202 Accepted",
+                    "location: /v2/shop/site/source/blobs/uploads/s1\r\n".to_owned(),
+                )
+            };
+            format!("HTTP/1.1 {status}\r\n{location}content-length: 0\r\nconnection: close\r\n\r\n")
+        })
+        .await;
+        let registry = format!("https://{address}");
+        let cluster = cluster(&registry, "u1");
+        let mut settings = zeabur_api::Settings::default();
+        settings.builds.registry = Some(registry.clone());
+        let app = TestApi::new(&cluster)
+            .with_settings(settings)
+            .with_catalog(Arc::new(RegistryCatalog { host: registry }))
+            .router();
+        let with_ca = |ca: &str| {
+            cluster.update(|s| {
+                s.secret_values.insert(
+                    "zot/zot-tls".to_owned(),
+                    BTreeMap::from([("ca.crt".to_owned(), ca.as_bytes().to_vec())]),
+                );
+            });
+        };
+
+        let (status, answer) = post(&app, UPLOAD, vec![1; 10]).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert!(
+            answer["detail"].as_str().unwrap().contains("UnknownIssuer"),
+            "{answer}"
+        );
+        with_ca(zeabur_test_support::tls::ca_b());
+        let (status, answer) = post(&app, UPLOAD, vec![1; 10]).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+
+        with_ca(zeabur_test_support::tls::ca_a());
+        let (status, answer) = post(&app, UPLOAD, vec![1; 10]).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
     /// `upload_address` (the port-forward of `zeaburctl up` in local mode) takes the push in place
     /// of the host the Secret names.
     #[tokio::test]
@@ -319,13 +371,9 @@ mod tests {
             upload_address: Some(format!("http://{forwarded}")),
             ..zeabur_api::Settings::default()
         };
-        let app = zeabur_api::router_with_settings(
-            Arc::new(zeabur_api::access::SingleCluster(Arc::new(cluster(
-                "zot.zot.svc:5000",
-                "u1",
-            )))),
-            settings,
-        );
+        let app = TestApi::new(&cluster("zot.zot.svc:5000", "u1"))
+            .with_settings(settings)
+            .router();
         let (status, answer) = post(&app, UPLOAD, vec![1; 10]).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert!(heard(&registry).iter().any(|a| a.contains(TOKEN)));

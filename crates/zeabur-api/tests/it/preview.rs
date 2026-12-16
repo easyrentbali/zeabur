@@ -1,5 +1,6 @@
-//! A plan's preview: the pods it replaces, whether new ones fit the quota and the nodes, the data
-//! and the fields it removes.
+//! A plan's preview: the pods it replaces, the data and the fields it removes. It predicts no
+//! node fit: a full node shows as the rollout's reason after apply. The pods a plan adds are
+//! dry-run and held against the project's quotas.
 
 #[cfg(test)]
 mod tests {
@@ -7,7 +8,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use zeabur_kube::k8s_openapi::api::apps::v1::Deployment;
-    use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, Node, ResourceQuota};
+    use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, ResourceQuota};
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{Identity, NamespaceObjects, ServedResource};
 
@@ -22,6 +23,8 @@ mod tests {
             "spec": {
                 "replicas": 1,
                 "selector": {"matchLabels": {"app": "web"}},
+                "strategy": {"type": "RollingUpdate",
+                    "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"}},
                 "template": {
                     "metadata": {"labels": {"app": "web"}},
                     "spec": {
@@ -40,16 +43,11 @@ mod tests {
             "status": {"hard": {"requests.cpu": "1"}, "used": {"requests.cpu": quota_used}}
         }))
         .unwrap();
-        let node: Node = serde_json::from_value(json!({
-            "metadata": {"name": "node-1"},
-            "status": {"allocatable": {"cpu": "4", "memory": "8Gi", "pods": "110"},
-                "conditions": [{"type": "Ready", "status": "True"}]}
-        }))
-        .unwrap();
         MemoryCluster::new(State {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: Vec::new(),
+                ..Identity::default()
             },
             namespaces: vec![namespace],
             objects: BTreeMap::from([(
@@ -61,7 +59,6 @@ mod tests {
                 },
             )]),
             resource_quotas: BTreeMap::from([("shop".to_owned(), vec![quota])]),
-            nodes: vec![node],
             ..State::default()
         })
     }
@@ -83,23 +80,87 @@ mod tests {
         json!({"kind": "Deployment", "name": "web"})
     }
 
-    #[tokio::test]
-    async fn a_scale_past_the_quota_is_blocked_by_name() {
-        let preview = preview(
-            &cluster("700m"),
-            json!([{"op": "scale", "workload": workload(), "replicas": 3}]),
+    async fn refused(cluster: &MemoryCluster, changes: Value) -> Value {
+        let (status, body) = send(
+            &app(cluster),
+            "POST",
+            "/api/v1/projects/shop/plan",
+            Some(&json!({ "changes": changes })),
         )
         .await;
+        assert_eq!(status.as_u16(), 403, "{body}");
+        body
+    }
+
+    fn scale(replicas: u32) -> Value {
+        json!([{"op": "scale", "workload": workload(), "replicas": replicas}])
+    }
+
+    #[tokio::test]
+    async fn a_scale_within_the_quota_is_previewed_without_a_fit_verdict() {
+        let preview = preview(&cluster("700m"), scale(2)).await;
         assert_eq!(preview["rollouts"][0]["actions"], json!(["scale"]));
         assert_eq!(preview["rollouts"][0]["fromReplicas"], 1);
-        assert_eq!(preview["fit"]["status"], "blocked", "{preview}");
-        assert_eq!(preview["fit"]["pods"], 2);
-        assert_eq!(
-            preview["fit"]["blockers"],
-            json!([{"kind": "quota", "name": "compute", "resource": "requests.cpu",
-                "need": 400, "available": 300}])
-        );
+        assert_eq!(preview.get("fit"), None, "{preview}");
         assert_eq!(preview["dataLoss"], json!([]));
+    }
+
+    /// Two more pods of 200m go past a quota of 1 CPU with 700m used: the plan is refused at the
+    /// scale, with the quota's numbers.
+    #[tokio::test]
+    async fn a_scale_past_the_quota_is_refused_at_its_change() {
+        let problem = refused(&cluster("700m"), scale(3)).await;
+        assert_eq!(problem["kind"], "quota-exceeded", "{problem}");
+        assert_eq!(problem["at"]["change"], 0, "{problem}");
+        assert_eq!(
+            problem["why"]["params"],
+            json!({"quota": "compute", "resource": "requests.cpu", "hard": "1", "used": "700m"})
+        );
+    }
+
+    /// A roll replaces pods without adding any, so a full quota does not refuse it.
+    #[tokio::test]
+    async fn a_roll_is_not_held_to_the_quota() {
+        let preview = preview(
+            &cluster("1"),
+            json!([{"op": "env", "workload": workload(),
+                "changes": [{"op": "set", "name": "MODE", "value": "maintenance"}]}]),
+        )
+        .await;
+        assert_eq!(preview["rollouts"][0]["actions"], json!(["roll"]));
+    }
+
+    /// A person who may not create Pods cannot dry-run one, so the quota is not known and the
+    /// plan goes on.
+    #[tokio::test]
+    async fn without_the_right_to_create_pods_a_scale_is_not_held_to_the_quota() {
+        let cluster = cluster("700m");
+        cluster.update(|s| {
+            s.forbidden_writes.insert("Pod/web-dry-run-".to_owned());
+            s.refused_rights.insert("create pods".to_owned());
+        });
+        let preview = preview(&cluster, scale(3)).await;
+        assert_eq!(preview["rollouts"][0]["actions"], json!(["scale"]));
+    }
+
+    /// Pod Security admits a Deployment and refuses its Pods; the plan is refused at the change.
+    #[tokio::test]
+    async fn a_pod_that_pod_security_refuses_refuses_the_plan() {
+        let cluster = cluster("0");
+        cluster.update(|s| {
+            s.admission_refusals.insert(
+                "Pod/web-dry-run-".to_owned(),
+                zeabur_core::problem::Status::new(
+                    403,
+                    "Forbidden",
+                    "pods \"web-dry-run\" is forbidden: violates PodSecurity \"restricted:latest\": \
+                     runAsNonRoot != true",
+                ),
+            );
+        });
+        let problem = refused(&cluster, scale(2)).await;
+        assert_eq!(problem["kind"], "policy-denied", "{problem}");
+        assert_eq!(problem["at"]["change"], 0, "{problem}");
     }
 
     #[tokio::test]
@@ -118,7 +179,6 @@ mod tests {
             rollout["fields"],
             json!(["spec.template.spec.containers[name=app].env[name=MODE].value"])
         );
-        assert_eq!(preview["fit"]["status"], "fits", "{preview}");
         assert_eq!(
             preview["dataLoss"],
             json!([{"kind": "emptyDir", "workload": workload(), "volume": "cache",
@@ -146,6 +206,19 @@ mod tests {
                 .any(|r| r["path"].as_str().unwrap().contains("env") && r["leftOutOfEdit"] == true),
             "{preview}"
         );
+    }
+
+    #[tokio::test]
+    async fn an_edit_may_name_its_resource_by_kind() {
+        let yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: web, namespace: shop}\nspec:\n  replicas: 1\n  strategy: {type: Recreate}\n  selector: {matchLabels: {app: web}}\n  template:\n    metadata: {labels: {app: web}}\n    spec:\n      containers:\n      - name: app\n        image: example/app:1\n";
+        let edit = |resource: &str| {
+            json!([{"op": "edit",
+                "resource": {"group": "apps", "version": "v1", "resource": resource},
+                "name": "web", "yaml": yaml}])
+        };
+        let by_kind = preview(&cluster("0"), edit("Deployment")).await;
+        assert_eq!(by_kind["rollouts"][0]["strategy"], "Recreate", "{by_kind}");
+        assert_eq!(by_kind, preview(&cluster("0"), edit("deployments")).await);
     }
 
     #[tokio::test]

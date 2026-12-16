@@ -53,6 +53,10 @@ test("a claim's files are listed, previewed, downloaded and changed after a conf
 
   await panel(page).getByRole("button", { name: "New folder", exact: true }).click()
   const create = page.getByRole("dialog", { name: "New folder" })
+  await expect(create.getByRole("button", { name: "Create", exact: true })).toBeDisabled()
+  await create.getByRole("button", { name: "Cancel", exact: true }).click()
+  await expect(create).toBeHidden()
+  await panel(page).getByRole("button", { name: "New folder", exact: true }).click()
   await create.getByRole("textbox", { name: "Folder name" }).fill("reports")
   await create.getByRole("button", { name: "Create", exact: true }).click()
   await expect(data.getByRole("button", { name: "reports", exact: true })).toBeVisible()
@@ -109,10 +113,32 @@ test("a Secret's files show their names only, and their contents stay behind the
   }
 })
 
+test("a ConfigMap key mounted as a file opens as that file", async ({ page }) => {
+  await openFiles(page, "keeper")
+  await openVolume(page, "/etc/nginx/nginx.conf")
+  await expect(panel(page).getByText("events {}")).toBeVisible()
+  await expect(
+    panel(page).getByRole("button", { name: "Edit keeper-config", exact: true }),
+  ).toBeVisible()
+  await expect(panel(page).getByText("Not a directory")).toHaveCount(0)
+})
+
+test("a crashing container shows what it mounts and opens the Secret behind it", async ({
+  page,
+}) => {
+  await openFiles(page, "crashing")
+  await expect(panel(page).getByText("Container crashing is not running")).toBeVisible()
+  await expect(volumes(page).getByRole("row", { name: /\/etc\/app\/token/ })).toContainText(
+    "keeper-secret/token",
+  )
+  await panel(page).getByRole("button", { name: "Reveal in keeper-secret", exact: true }).click()
+  await expect(page.getByRole("dialog", { name: /keeper-secret/ })).toBeVisible()
+})
+
 test("a distroless image's claim is read through a debug container", async ({ page }) => {
   await openFiles(page, "distroless")
   const offer = panel(page)
-  await expect(offer).toContainText("This image has no tar.")
+  await expect(offer).toContainText("This image has no tar")
   await expect(volumes(page).getByRole("row", { name: /\/data/ })).toContainText("Needs tar")
   await offer.getByRole("button", { name: "Add a debug container", exact: true }).click()
   const dialog = page.getByRole("dialog", { name: "Add a debug container" })

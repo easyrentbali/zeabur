@@ -1,17 +1,16 @@
 ---
 title: 刪除專案
 description: 刪除專案的 Namespace 和裡面的所有東西，先看清楚哪些資料會留下，再確認刪除。
-source: "7aadf6e873a3"
 ---
 
-專案就是一個 Kubernetes Namespace。在專案**設定**的**危險區域**按**刪除專案**，Zeabur 會刪掉這個 Namespace 和裡面的服務、資料庫、磁碟區、設定與機密，效果和 `kubectl delete namespace` 一樣。刪除後無法復原，只能從備份建立回來。
+專案就是一個 Kubernetes Namespace。在專案**設定**的**危險區域**按**刪除專案**，Zeabur 開源版會刪掉這個 Namespace 和裡面的服務、資料庫、磁碟區、設定與機密，效果和 `kubectl delete namespace` 一樣。刪除後無法復原，只能從備份建立回來。
 
-只想讓 Namespace 不再出現在 Zeabur，改用同一處的**從 Zeabur 移除**：只拿掉專案標籤，什麼都不刪除。
+只想讓 Namespace 不再出現在 Zeabur 開源版，改用同一處的**從 Zeabur 開源版移除**：只拿掉專案標籤，什麼都不刪除。
 
 ## 開始前
 
 - 你要能刪除這個 Namespace（`delete namespaces/<專案>`），也要能刪除裡面的資料庫物件。少了哪一項，檢查畫面會列出來，套用時叢集也會拒絕。
-- Zeabur 自己的 Namespace、`kube-` 開頭的系統 Namespace、installer 裝的元件（標了 `zeabur.com/platform=true`）和 `zeabur-terminals` 都不能從這裡刪除。
+- Zeabur 開源版自己的 Namespace、`kube-` 開頭的系統 Namespace、平台元件（標了 `zeabur.com/platform=true` 的 Namespace）和 `zeabur-terminals` 都不能從這裡刪除。
 
 ## 檢查要刪的東西
 
@@ -24,8 +23,8 @@ source: "7aadf6e873a3"
 
 - 服務的名稱。
 - 每個資料庫和上次備份的時間。
-- 每個磁碟區、上次備份的時間，以及資料會不會留下。磁碟區的 PersistentVolume 設定 `Retain` 時，資料會留在那個 PersistentVolume；設定 `Delete` 時，資料跟著刪除。讀不到 PersistentVolume 時，Zeabur 改看 StorageClass 的 `reclaimPolicy`，兩者都讀不到就直接說不確定。
-- 你在這個專案開過的工具 Pod。這些 Pod 在 `zeabur-terminals` 裡，Zeabur 會在 Namespace 刪除後一併清掉。
+- 每個磁碟區、上次備份的時間，以及資料會不會留下。磁碟區的 PersistentVolume 設定 `Retain` 時，資料會留在那個 PersistentVolume；設定 `Delete` 時，資料跟著刪除。讀不到 PersistentVolume 時，Zeabur 開源版改看 StorageClass 的 `reclaimPolicy`，兩者都讀不到就直接說不確定。
+- 你在這個專案開過的工具 Pod。這些 Pod 在 `zeabur-terminals` 裡，Zeabur 開源版會在 Namespace 刪除後一併清掉。
 
 資料庫或磁碟區一天內沒有成功的備份時，旁邊會出現**先備份一次**。按下去會改成檢查這次備份，套用後等備份完成，再回來刪除專案。這個按鈕用的是資料庫頁和磁碟區備份原本的**立即備份**，只有已經設定好備份的資料庫和磁碟區會出現。
 
@@ -65,9 +64,9 @@ kubectl -n shop get secret data-redis-0-backup -o jsonpath='{.data.RESTIC_PASSWO
 
 ## 刪除時發生什麼事
 
-Zeabur 用你的身分照順序刪除：
+Zeabur 開源版用你的身分照順序刪除：
 
-1. 先刪資料庫物件，例如 CloudNativePG 的 `Cluster`，讓 operator 有機會照自己的方式收尾。Zeabur 最多等一分鐘讓資料庫消失。operator 沒有在執行時就無法收尾，專案會卡在刪除中，專案頁面會列出還沒刪掉的物件和各自的 finalizer。
+1. 先刪資料庫物件，例如 CloudNativePG 的 `Cluster`，讓 operator 有機會照自己的方式收尾。Zeabur 開源版最多等一分鐘讓資料庫消失。operator 沒有在執行時就無法收尾，專案會卡在刪除中，專案頁面會列出還沒刪掉的物件和各自的 finalizer。
 2. 再刪 Namespace，Kubernetes 接著刪掉裡面剩下的東西。
 3. 最後刪掉你在這個專案開的工具 Pod。
 
@@ -75,7 +74,7 @@ Zeabur 用你的身分照順序刪除：
 
 ## 專案一直刪不掉
 
-Namespace 會等裡面每個物件的 finalizer 都移除才消失。每個 finalizer 由當初加上的控制器在清理完後移除；控制器沒在執行，物件就會一直留著。
+Namespace 會等裡面每個物件的 finalizer 都移除才消失。每個 finalizer 由當初加上的控制器在清理完後移除。控制器沒在執行，物件就會一直留著。
 
 專案頁會列出還帶著 finalizer 的物件，以及檢視這些物件的指令。以專案 `shop` 為例：
 
@@ -84,13 +83,41 @@ kubectl get namespace shop -o yaml
 kubectl get clusters.postgresql.cnpg.io orders -n shop -o yaml
 ```
 
-`status.conditions` 會寫出還剩哪些資源、哪些 finalizer 在等。通常的處理方式是讓對應的 operator 恢復執行，operator 清理完就會自己移除 finalizer。Zeabur 不會替你移除 finalizer：直接移除會跳過清理，可能留下叢集外的資源，例如雲端磁碟或 S3 裡的檔案。
+`status.conditions` 會寫出還剩哪些資源、哪些 finalizer 在等。通常的處理方式是讓對應的 operator 恢復執行，operator 清理完就會自己移除 finalizer。
+
+### 強制刪除
+
+控制器已經被移除，或一直清理不完時，在專案頁上方按**強制刪除**。只要有物件在等 finalizer，就會出現這個按鈕。控制器通常會自己處理完，多等一下比較保險；真的等不到，再強制刪除。
+
+![專案 archive 刪除中時頁面上方的提示：資料庫 ledger 的 finalizer cnpg.io/cleanup 卡住刪除，旁邊有強制刪除按鈕和檢視指令](../images/shots/project-deleting-held.avif)
+
+檢查畫面會列出每個物件和要移除的 finalizer。強制刪除會：
+
+- Namespace 回報還在等的物件，`metadata.finalizers` 會設成 `[]`。只改已經在刪除的物件。
+- 不動 Namespace 自己的 `spec.finalizers`。之後 Kubernetes 會刪掉剩下的東西，再刪掉 Namespace。
+- 用你的身分執行，所以你要有這些物件的 `patch` 權限。
+
+![專案 archive 強制刪除的檢查畫面，列出要從資料庫 ledger 移除的 finalizer](../images/shots/project-force-delete-review.avif)
+
+finalizer 移除後，控制器就沒辦法清理自己在叢集外建立的東西，例如物件儲存裡的備份或雲端磁碟，這些要自己檢查並刪除。
+
+`kubernetes.io/...` 的 finalizer（例如 `kubernetes.io/pvc-protection`）通常是還有 Pod 在用這個磁碟，或節點當機了，建議先處理那個 Pod 或節點，直接移除可能會留下磁碟。
+
+輸入專案名稱，再按**強制刪除專案**。
+
+用 kubectl 時，對專案頁列出的每個物件執行：
+
+```sh
+kubectl patch clusters.postgresql.cnpg.io orders -n shop --type merge -p '{"metadata":{"finalizers":[]}}'
+```
 
 ## 用同樣的名稱重建專案
 
 刪掉專案後，要把同樣的名稱交給另一個團隊，先等 70 分鐘。
 
 Zeabur Builder 推送映像檔用的 registry 權杖，認的是儲存庫名稱，也就是專案名稱，不認 Namespace 的 UID。專案刪掉後又有人用同樣名稱建了專案，舊專案先前簽發的權杖在到期前，仍然可以推送到新專案的儲存庫。建置用的權杖最長 70 分鐘（預設建置時限 60 分鐘，再加 10 分鐘），上傳原始碼封存檔的權杖是 15 分鐘。自己刪掉再自己重建同一個專案，不用在意這件事。
+
+日誌和用量的歷史紀錄也是按專案名稱保存的。用同樣名稱建立的新專案，**日誌** 和 **用量** 會顯示已刪除專案的紀錄，直到日誌和用量的儲存過了保留期限才會消失。不想讓另一個團隊看到這些紀錄，請叢集管理員先把它們從日誌和用量的儲存裡刪除。
 
 ## 從備份找回專案
 

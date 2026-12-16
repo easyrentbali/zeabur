@@ -3,8 +3,8 @@ import { useMutation, useQuery } from "@tanstack/react-query"
 import WarningIcon from "~icons/ph/warning"
 
 import type { Schemas } from "@/api/client"
-import { applyGitHubApp, refreshGitHubApp, type GitHubAppPlan } from "@/api/github-app"
-import { PlanDiffs, PlanFrame } from "@/components/cluster-plan"
+import { applyGitHubApp, refreshGitHubApp, type GitHubAppPlanQuery } from "@/api/github-app"
+import { ClusterWriteLines, PlanDiffs, PlanFrame } from "@/components/cluster-plan"
 import { useT } from "@/i18n"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 
@@ -15,48 +15,27 @@ const warningText = {
   removesNamespaces: "githubApp.warning.removesNamespaces",
 } as const
 
-function writeLine(write: Schemas.GitHubAppWrite, t: ReturnType<typeof useT>): string {
-  if (write.kind === "Secret") return t("githubApp.plan.secret")
-  if (write.name === "github-app-installations") return t("githubApp.plan.grants")
-  return t("githubApp.plan.project", write.namespace)
-}
-
-function WriteList({ writes }: { writes: Schemas.GitHubAppWrite[] }) {
-  const t = useT()
-  if (writes.length === 0) return <p>{t("clusterBackups.plan.nothing")}</p>
-  return (
-    <ul className="flex flex-col gap-1">
-      {writes.map((w) => (
-        <li key={[w.namespace, w.kind, w.name].join("/")}>{writeLine(w, t)}</li>
-      ))}
-    </ul>
-  )
+function writeLine({ target }: Schemas.ClusterWrite, t: ReturnType<typeof useT>): string {
+  if (target.kind === "Secret") return t("githubApp.plan.secret")
+  if (target.name === "github-app-installations") return t("githubApp.plan.grants")
+  return t("githubApp.plan.project", target.namespace ?? "")
 }
 
 export function GitHubAppPlanDialog({
   title,
   action,
-  queryKey,
-  plan: planOf,
+  plan: planQuery,
   onDone,
   onClose,
 }: {
   title: string
   action: string
-  queryKey: unknown[]
-  plan: (signal: AbortSignal) => Promise<GitHubAppPlan>
+  plan: GitHubAppPlanQuery
   onDone: () => void
   onClose: () => void
 }) {
   const t = useT()
-  const plan = useQuery({
-    queryKey,
-    queryFn: ({ signal }) => planOf(signal),
-    retry: false,
-    staleTime: Infinity,
-    gcTime: 0,
-    refetchOnWindowFocus: false,
-  })
+  const plan = useQuery(planQuery)
   const apply = useMutation({
     mutationFn: applyGitHubApp,
     onSuccess: () => {
@@ -77,7 +56,7 @@ export function GitHubAppPlanDialog({
     >
       {(data) => (
         <>
-          <WriteList writes={data.writes} />
+          <ClusterWriteLines writes={data.writes} line={(w) => writeLine(w, t)} />
           {data.warnings.length > 0 ? (
             <Alert variant="warn">
               <WarningIcon aria-hidden="true" />
@@ -89,7 +68,7 @@ export function GitHubAppPlanDialog({
               </AlertDescription>
             </Alert>
           ) : null}
-          {data.writes.some((w) => w.kind === "Secret") ? (
+          {data.writes.some((w) => w.target.kind === "Secret") ? (
             <p className="type-meta text-muted-foreground">{t("githubApp.plan.keysHidden")}</p>
           ) : null}
           <PlanDiffs writes={data.writes} />

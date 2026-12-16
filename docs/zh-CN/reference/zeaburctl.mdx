@@ -1,12 +1,24 @@
 ---
 title: zeaburctl
-description: 使用当前 kubeconfig 打开 Zeabur、上传文件夹、检查集群，或导出组件的安装内容。
-source: "740f4e6f1d3a"
+description: 使用当前 kubeconfig 打开 Zeabur 开源版、上传文件夹、检查集群，或导出组件的安装内容和模板的部署内容。
 ---
 
-如果已有能连接集群的 kubeconfig，运行 `zeaburctl ui` 就会在本机打开 Zeabur。读取、**检查变更**和确认后的应用操作都使用该 context 的权限，无需先在集群中安装 Zeabur 服务器。
+如果已有能连接集群的 kubeconfig，运行 `zeaburctl ui` 就会在本机打开 Zeabur 开源版。读取、**检查变更**和确认后的应用操作都使用该 context 的权限，无需先在集群中安装 Zeabur 开源版服务器。
 
-先按照[发行文件与验证](./releases.mdx)下载适合操作系统和处理器的可执行文件。有新版本时，`zeaburctl` 每天最多输出一行提醒。它会发送什么、如何关闭，见[检查更新](./telemetry.mdx#检查更新)。
+在装了 [Homebrew](https://brew.sh) 的 Apple 芯片 Mac 或 Linux 上，可以用 Homebrew 安装，之后用 `brew upgrade` 更新：
+
+```sh
+brew tap zeabur-oss/tap
+brew install zeabur-oss/tap/zeaburctl
+```
+
+想试用最新的预发布版本，就安装 `zeaburctl-beta`。`zeaburctl-beta` 安装的也是 `zeaburctl` 命令，所以要先卸载 `zeaburctl`：
+
+```sh
+brew install zeabur-oss/tap/zeaburctl-beta
+```
+
+也可以按照[发行文件与验证](./releases.mdx)下载适合操作系统和处理器的可执行文件。Windows 请下载 `zeaburctl-v<version>-windows-amd64.zip`，解压出 `zeaburctl.exe`，在 PowerShell 或命令提示符中运行。有新版本时，`zeaburctl` 每天最多输出一行提醒。这项检查会发送什么、如何关闭，见[检查更新](./telemetry.mdx#检查更新)。
 
 ## 命令
 
@@ -16,17 +28,22 @@ zeaburctl ui
 zeaburctl ui --context production --no-browser
 zeaburctl doctor --context production --output json
 zeaburctl up ./site --project shop --service site
-zeaburctl components export certificates/cert-manager
+zeaburctl components export cert-manager
+zeaburctl templates export miniflux --project shop --set domain=rss.example.com --set clusterIssuer=letsencrypt
 ```
 
-`ui`、`doctor`、`up` 都接受 `--context`。省略时使用 kubeconfig 的当前 context，命令不会修改 kubeconfig。
+`ui`、`doctor`、`up`、`templates export` 都接受 `--context`。省略时使用 kubeconfig 的当前 context，命令不会修改 kubeconfig。
 
 | 命令 | 结果 | 会修改什么 |
 |---|---|---|
-| `ui` | 在本机浏览器中打开 Zeabur | 不在集群中安装组件，在界面中应用的变更直接写入集群 |
+| `ui` | 在本机浏览器中打开 Zeabur 开源版 | 不在集群中安装组件，在界面中应用的变更直接写入集群 |
 | `doctor` | 检查集群版本、组件和 Zeabur Identity 配置 | 仅读取，不修改配置 |
 | `up` | 将文件夹上传到通过文件夹创建的服务，并开始构建 | 修改该服务的 Build，将文件夹推送到 registry |
-| `components export` | 输出安装 Catalog 组件的 manifest 或 Helm 命令 | 不连接集群，不做任何修改 |
+| `components export` | 输出安装 Zeabur Catalog 组件的 manifest 或 Helm 命令 | 不连接集群，不做任何修改 |
+| `templates export` | 输出部署 Zeabur Catalog 模板时写入项目的对象 | 只读取集群来检查模板需要的组件，不做任何修改 |
+| `telemetry status` | 显示 `zeaburctl ui` 是否发送事件，以及由哪个设置决定 | 不连接集群，不做任何修改 |
+| `telemetry disable`、`telemetry enable` | 退出或加入体验计划 | 在这台电脑的 `config.yaml` 中写入 `telemetry: false` 或 `true` |
+| `telemetry reset` | 删除 `zeaburctl ui` 为体验计划保存的随机代码 | 不连接集群，不做任何修改 |
 
 ## `ui`
 
@@ -35,6 +52,7 @@ zeaburctl components export certificates/cert-manager
 | `--context <name>` | kubeconfig 的当前 context |
 | `--no-browser` | 不自动打开浏览器，仍会输出链接 |
 | `--metrics-service <namespace/name:port>` | 指定支持 Prometheus HTTP API 的 Kubernetes Service，也可使用 `ZEABUR_METRICS_SERVICE` 环境变量 |
+| `--logs-service <namespace/name:port>` | 指定提供 VictoriaLogs HTTP API 的 Kubernetes Service，也可使用 `ZEABUR_LOGS_SERVICE` 环境变量 |
 
 例如，改为从已有的 Prometheus 读取历史用量：
 
@@ -43,7 +61,9 @@ zeaburctl ui --context production \
   --metrics-service monitoring/prometheus:9090
 ```
 
-未指定时，读取 Zeabur Catalog 的 VictoriaMetrics：`observability/vmsingle-vm-victoria-metrics-k8s-stack:8428`。Zeabur 通过 Kubernetes API 的 Service proxy 读取数据，因此你还需要这个 Service 的 `get services/proxy` 权限。实时 CPU 和内存用量来自 metrics-server。
+未指定时，读取 Zeabur Catalog 的 VictoriaMetrics：`observability/vmsingle-vm-victoria-metrics-k8s-stack:8428`。Zeabur 开源版通过 Kubernetes API 的 Service proxy 读取数据，因此你还需要这个 Service 的 `get services/proxy` 权限。实时 CPU 和内存用量来自 metrics-server。
+
+日志历史记录同样读取 Zeabur Catalog 的 VictoriaLogs：`observability/vlsingle-victoria-logs:9428`，需要这个 Service 的 `get services/proxy` 权限。有这项权限的人可以读取所有项目的日志。
 
 `zeaburctl ui` 仅监听 `127.0.0.1`，端口由操作系统分配。终端输出的链接带有一次性令牌，首次打开后会换成浏览器会话，之后同一链接就无法再次使用。
 
@@ -72,9 +92,9 @@ JSON 最外层是 `checks` 数组，每一项都有 `name`、`status`、`finding
 
 同时出现多种结果时，按严重问题、警告、无法运行的顺序决定退出码。`skipped` 不影响退出码，监控程序需要另外读取 `checks`，才能知道哪些项目未检查。
 
-集群中没有 Zeabur 面板时，`zeaburctl doctor` 会跳过 Zeabur Identity 的检查，因为只有面板需要 Zeabur Identity。[个人使用](../get-started/personal.mdx)的安装没有面板，只用 `zeaburctl ui` 打开的集群也没有。doctor 会在你能看到的项目中，查找带有 `app.kubernetes.io/name=zeabur` label 的 Deployment。读不到 Namespace 或某个项目的 Deployment 时，就照常检查。
+集群中没有 Zeabur 开源版面板时，`zeaburctl doctor` 会跳过 Zeabur Identity 的检查，因为只有面板需要 Zeabur Identity。只用 `zeaburctl ui` 打开的集群没有面板。doctor 会在你能看到的项目中，查找带有 `app.kubernetes.io/name=zeabur` label 的 Deployment。读不到 Namespace 或某个项目的 Deployment 时，就照常检查。
 
-kube-apiserver 是否信任 Zeabur Identity 的 issuer，记录在控制平面的 `AuthenticationConfiguration` 文件中，RBAC 无法读取，因此这一项会标记为未检查。要在主机上检查，使用 [`zeabur-installer doctor`](./installer.mdx)。
+kube-apiserver 是否信任 Zeabur Identity 的 issuer，记录在控制平面的 `AuthenticationConfiguration` 文件中，RBAC 无法读取，因此这一项会标记为未检查。要检查的话，到控制平面的主机上读取这个文件。
 
 ## `up`
 
@@ -84,42 +104,21 @@ zeaburctl up [文件夹] [--project <项目>] [--service <服务>]
 
 将文件夹上传到集群，开始构建。省略文件夹时使用当前文件夹。如果服务尚不存在，命令会创建服务。项目必须已存在，命令不会创建项目。
 
-命令从集群 `kube-public` Namespace 中的 `zeabur-info` 配置文件读取 Zeabur 的网址和 Zeabur Identity 的地址，无需另行配置。已登录集群的用户都能读取这个配置文件，未登录的用户无法读取。要改用其他网址，添加 `--server`，或设置环境变量 `ZEABUR_SERVER`。
+命令与 `zeaburctl ui` 一样，用你的 kubeconfig 通过 Kubernetes API 操作，和网页使用同一组 API 和相同的变更方案，你无需知道 registry 的地址。你的凭证不会发送到其他地方，命令也无法执行超出 kubeconfig 权限的操作。用 API 令牌生成的 kubeconfig，只要令牌在项目中是**开发者**就够了，见[从自己的电脑或 CI 连接](../deploy/from-outside.mdx)。
 
-命令和网页使用同一组 API 和相同的变更方案，你无需知道 registry 的地址。
+### 需要什么
 
-### 服务器模式与本机模式
-
-命令启动时会输出一行，说明本次使用哪种模式。
-
-| 模式 | 何时使用 | 如何发送文件夹 |
-|---|---|---|
-| 服务器模式 | kubeconfig 使用 Zeabur Identity 的令牌登录，且集群中有 `zeabur-info` | 交给集群中的 Zeabur，由 Zeabur 推送到 registry |
-| 本机模式 | 其他情况，例如使用安装程序提供的管理员 kubeconfig、云服务令牌、ServiceAccount 令牌，或集群中没有 Zeabur 服务器 | 与 `zeaburctl ui` 一样，在你的计算机上运行相同的步骤，再从这台计算机推送到 registry |
-
-本机模式使用 kubeconfig 中的证书直接连接 Kubernetes API，不会将证书发送到其他地方。使用安装程序提供的管理员 kubeconfig，就能直接运行 `up`，无需另行配置。
-
-本机模式还需要满足以下条件：
-
-- 集群已安装 Zeabur Builder。如果尚未安装，命令会在上传前停止。[个人使用的安装](../get-started/personal.mdx)默认不安装 Zeabur Builder，需要勾选后才会安装；未安装时改用镜像部署。
-- 能连接 registry。如果 registry 位于集群中（例如 `zot.zot.svc:5000`），命令会通过 Kubernetes API 自动转发端口，类似 `kubectl port-forward`。你需要在 registry 所在的 Namespace 中拥有 `get services`、`list endpointslices` 和 `create pods/portforward` 权限，还需要能读取 registry 证书的 CA 配置文件。管理员拥有这些权限，项目的开发者没有。
-- 集群中有 `zeabur-info`。命令从这里获取 registry 的地址。如果集群中没有 Zeabur 服务器，命令无法创建新服务，也不会自动转发端口。
-
-### 登录与权限
-
-命令使用 kubeconfig 的当前 context 登录，也可以通过 `--context` 指定其他 context。两种模式都使用你的权限处理上传和变更，无法执行超出你权限的操作。
-
-命令只会将 Zeabur Identity 签发的令牌发送给集群中的 Zeabur。云服务令牌（例如 GKE、EKS）、ServiceAccount 令牌、固定令牌和客户端证书都不会发送，命令会改用本机模式。Zeabur 也只接受 Zeabur Identity 签发的令牌，使用其他令牌会视为未登录。
-
-服务器模式下，Zeabur 的网址必须使用 `https://`。只有在自己的计算机上测试时（`localhost`、`127.0.0.1`、`::1`），才能使用 `http://`。
+- 集群已安装 Zeabur Builder。未安装时，命令会在上传前停止，请改用镜像部署。
+- `kube-public` Namespace 中有 Zeabur 开源版 chart 创建的 `zeabur-info` 配置文件。命令从这里读取 registry 的地址，已登录集群的用户都能读取。没有这个配置文件时，命令无法创建新服务，也不会转发端口。
+- 能连接 registry。如果 registry 位于集群中（例如 `zot.zot.svc:5000`），命令会通过 Kubernetes API 转发端口，类似 `kubectl port-forward`。这需要 registry 所在 Namespace 的 `get services`、`list endpointslices` 和 `pods/portforward` 的 `get`、`create` 权限，任何项目的开发者都有，见[构建用 registry 中的镜像](./permissions.mdx#构建用-registry-中的镜像)。命令使用 Zeabur Builder 向所有已登录用户公开的 CA 来验证 registry 的证书。
 
 ### 选择项目与服务
 
-在终端中运行时，如果未提供 `--project`，命令会让你从列表中选择项目。如果未提供 `--service`，命令会询问服务名称，默认使用文件夹名称。
+未提供 `--project` 时，命令使用 kubeconfig context 的 Namespace，并打印使用的是哪个项目。令牌只在一个项目中有角色时，API 令牌的 kubeconfig 就会设置这个 Namespace。context 没有设置 Namespace 时，命令会在终端中让你从列表中选择项目。如果未提供 `--service`，命令会询问服务名称，默认使用文件夹名称。
 
 如果服务不存在，命令会在创建前询问一次。添加 `--yes` 可以跳过这次确认。
 
-在脚本或 CI 中运行时，命令不会询问。你必须通过 `--project` 和 `--service` 指定项目与服务。如果服务不存在，命令会直接创建，无需添加 `--yes`。
+在脚本或 CI 中运行时，命令不会询问。你必须通过 `--service` 指定服务；context 没有设置 Namespace 时，还要通过 `--project` 指定项目。如果服务不存在，命令会直接创建，无需添加 `--yes`。
 
 新服务的内容与网页“上传文件夹”创建的服务相同，包含 Build 和 Deployment。如果提供了 `--port`，还会创建 Service，并设置 `PORT` 环境变量。如果未提供端口，服务就不接受连接。默认构建方式为 `railpack`，也可以通过 `--method dockerfile` 改用 Dockerfile。
 
@@ -134,7 +133,7 @@ zeaburctl up [文件夹] [--project <项目>] [--service <服务>]
 上传依次分为三步：
 
 1. 向 Build 请求上传令牌。这是一份变更方案，会直接应用。
-2. 将压缩包推送到 registry。服务器模式由 Zeabur 推送，本机模式由这台计算机推送。
+2. 从这台计算机将压缩包推送到 registry。
 3. 将 digest 写入 Build，开始构建。这也是一份变更方案，会直接应用。
 
 这些变更方案与网页使用的相同。运行命令即表示你确认应用，命令不会再次询问。如果需要创建新服务，创建服务的变更方案中已包含上传令牌请求。
@@ -143,8 +142,7 @@ zeaburctl up [文件夹] [--project <项目>] [--service <服务>]
 
 | 选项 | 默认值与用途 |
 |---|---|
-| `--server <地址>` | 服务器模式使用的网址，默认读取 `zeabur-info` 中的网址。要使用其他网址，可在此指定，例如 `https://zeabur.example.com`，也可以使用环境变量 `ZEABUR_SERVER` |
-| `--project <项目>` | 服务所在的已有项目。省略时在终端中从列表选择，脚本与 CI 中必填 |
+| `--project <项目>` | 服务所在的已有项目，默认为 kubeconfig context 的 Namespace。context 没有设置时，在终端中从列表选择，脚本与 CI 中必填 |
 | `--service <服务>` | 服务名称。省略时在终端中询问，默认使用文件夹名称，脚本与 CI 中必填 |
 | `--context <名称>` | 默认使用 kubeconfig 的当前 context |
 | `--method railpack\|dockerfile` | 新服务的构建方式，默认为 `railpack` |
@@ -154,24 +152,71 @@ zeaburctl up [文件夹] [--project <项目>] [--service <服务>]
 ## `components export`
 
 ```sh
-zeaburctl components export <capability>/<id>... [--format helmchart|helm|flux|argocd] [--profile single-node|multi-node]
+zeaburctl components export <id>... [--format helmchart|helm|flux|argocd]
 ```
 
-输出安装 Catalog 组件所需的内容，供未使用 zeabur-installer 安装的集群使用。可以一次写多个组件，内容依次接在一起。内容来自 zeaburctl 内置的 Catalog，版本和配置值均已固定。命令不连接集群，因此无需 `--context`。
+输出安装 Catalog 组件所需的内容。可以一次写多个组件，内容依次接在一起。内容来自 zeaburctl 内置的 Catalog，版本和配置值均已固定。命令不连接集群，因此无需 `--context`。
 
 | 选项 | 默认值与用途 |
 |---|---|
 | `--format` | `helmchart`：K3s/RKE2 的 `HelmChart`，由 helm-controller 安装。`helm`：`helm upgrade --install` 命令。`flux`：Flux 的源和 `HelmRelease`。`argocd`：Argo CD 的 `Application` |
-| `--profile` | `single-node`。`multi-node` 改用 Catalog 提供的多节点配置值 |
 
 组件需要填写的值会保留为 `<名称>`，先替换成实际值。如果组件需要访问主机，导出的内容会先将其 Namespace 设为 `privileged`。如果 K3s 或 RKE2 内置了同类组件，内容开头会说明如何先禁用内置版本。
 
 ```sh
-zeaburctl components export volume-backup/velero > velero.yaml
-kubectl apply -f velero.yaml
+zeaburctl components export velero > velero.yaml
+kubectl apply --server-side --field-manager zeabur -f velero.yaml
 ```
 
 也可以将文件提交到 GitOps 仓库，让 Flux 或 Argo CD 应用。后续调整和移除都通过这个文件完成。
+
+Zeabur OSS 从组件页安装的组件，你的设置值放在与 chart 同名的 `HelmChartConfig`，不在 `HelmChart`。请参阅[修改组件的设置值](../cluster/components.mdx#修改组件的设置值)。
+
+## `templates export`
+
+```sh
+zeaburctl templates export <id> --project <项目> [--set <名称>=<值>]... [--context <名称>]
+```
+
+模板部署到项目时会写入一组对象，这个命令以 YAML 输出它们，可以直接交给 `kubectl diff --server-side --field-manager zeabur-catalog` 和 `kubectl apply --server-side --field-manager zeabur-catalog`。这些对象与网页界面写入的相同，标签一样，`metadata.namespace` 为该项目。模板来自 zeaburctl 内置的 Catalog。
+
+| 选项 | 用途 |
+|---|---|
+| `--project` | 要部署到的项目，必填 |
+| `--set <名称>=<值>` | 一个字段的值，每个字段各写一次。模板需要公开域名时，域名用 `domain` 传入；为 Zeabur 开源版设置的 `ClusterIssuer`（`domains.clusterIssuer`）用 `clusterIssuer` 传入 |
+| `--context` | 检查组件使用的 kubeconfig context，默认为当前 context |
+
+- 输出最前面是存放模板密码和密钥的机密变量。每次运行都会生成新值，因此保存一份输出，应用那个文件。
+- 用 `--field-manager zeabur-catalog` 应用，这是 Zeabur 开源版写入模板时使用的字段管理者。之后在 Zeabur 开源版更新模板时，你手动改过的字段会保留。
+- 缺少必填字段时，命令不会输出任何对象，并指出是哪个字段。
+- 模板 ID 不存在、值不符合字段格式，或用 `--set` 指定了会自动生成的字段，命令都会停止。
+- 集群缺少模板需要的组件时，命令会在 stderr 中说明，并给出安装这个组件的 `zeaburctl components export` 命令。无法连接集群时，会说明没有检查组件，仍然输出对象。
+
+要让 Coding Agent 这样部署模板，使用[交给 Agent 部署](../deploy/templates.mdx#交给-agent-部署)中的提示。
+
+## `telemetry status`
+
+```sh
+zeaburctl telemetry status
+```
+
+显示 `zeaburctl ui` 是否发送事件，再列出决定这件事的设置：`config.yaml`、`DO_NOT_TRACK`、`ZEABUR_TELEMETRY`，以及随机代码是否存在。
+
+## `telemetry disable` 和 `telemetry enable`
+
+```sh
+zeaburctl telemetry disable
+```
+
+`disable` 在 `config.yaml` 中写入 `telemetry: false`，之后 `zeaburctl ui` 什么都不发送。`enable` 写入 `telemetry: true`。文件中的其他内容不变。两个命令都不会删除随机代码，要删除请用 `telemetry reset`。`config.yaml` 无法解析时，两个命令都会停止，不做任何修改。
+
+## `telemetry reset`
+
+```sh
+zeaburctl telemetry reset
+```
+
+删除 `zeaburctl ui` 在你加入体验计划后生成的 `local-id` 文件。`zeaburctl ui` 下次要发送事件时，会生成新的代码。文件放在哪里、发送哪些内容，见[体验计划](./telemetry.mdx)。
 
 ## 连接与权限问题
 

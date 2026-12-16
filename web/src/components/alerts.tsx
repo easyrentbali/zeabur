@@ -14,6 +14,7 @@ import {
 } from "@zeabur-oss/design-system/components/collapsible"
 import { useT } from "@/i18n"
 import { folded, severityHealth, type Alert } from "@/model/alerts"
+import { isRefused, resourceOf } from "@/lib/status"
 
 export function AlertList({
   alerts,
@@ -71,27 +72,31 @@ export function AlertList({
               </CollapsibleContent>
             </Collapsible>
           </div>
-          <Ago iso={alert.time} className="type-meta text-muted-foreground" />
+          <Ago iso={alert.happenedAt} className="type-meta text-muted-foreground" />
         </li>
       ))}
     </ol>
   )
 }
 
-/** A report keeps only its newest alerts, so the list says so. */
-export function RecentNote() {
+/** A report keeps only its newest alerts, so the list says so. Node alerts share one report. */
+export function RecentNote({ nodes = false }: { nodes?: boolean }) {
   const t = useT()
-  return <p className="type-meta text-muted-foreground">{t("alerts.recent")}</p>
+  return (
+    <p className="type-meta text-muted-foreground">
+      {t(nodes ? "alerts.recentNodes" : "alerts.recent")}
+    </p>
+  )
 }
 
 export function AlertsRefused({ data }: { data: Schemas.RuntimeAlerts }) {
   const t = useT()
-  if (data.state !== "refused") return null
+  if (!isRefused(data.error)) return null
   return (
     <Refused
       refusal="unreadable"
       what={t("alerts.seeing")}
-      missing={data.unreadable.map((u) => permission("list", u.resource))}
+      missing={data.errors.map((e) => permission("list", resourceOf(e)))}
       line
     />
   )

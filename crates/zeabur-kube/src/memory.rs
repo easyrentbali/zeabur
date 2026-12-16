@@ -1,10 +1,12 @@
 //! An in-memory [`Cluster`] for tests: fixed objects, and refusals that can be switched on at
 //! any time, as when a cluster administrator removes a person's rights.
+//!
+//! It stores and patches objects as the wire JSON kube-apiserver answers, as the real one does: a
+//! `Value` here is an edge, the object on the wire.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use k8s_openapi::Metadata;
 use k8s_openapi::api::apps::v1::{
     ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet,
 };
@@ -16,29 +18,40 @@ use k8s_openapi::api::events::v1::Event;
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::api::storage::v1::StorageClass;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port carries objects of any kind as on the wire"
+)]
 use kube::api::DynamicObject;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
-use zeabur_core::json_patch::apply_patch;
-use zeabur_core::problem::{Denied, KubernetesStatus};
+use serde_json::{Value, json};
+use zeabur_core::problem::{Denied, Status, StatusCause, StatusDetails};
+use zeabur_model::http_route::HttpRoute;
+use zeabur_model::table::{Table, TableColumnDefinition, TableRow};
 
 mod files;
 
 pub use files::{MemoryFiles, MemoryNode};
 
-use crate::objects::{
-    AccessRule, AccessRules, ResourceRef, ServedResource, hide_metadata, hide_secret_values,
-};
+use crate::objects::{AccessRule, AccessRules, ResourceRef, ServedResource, hide_metadata};
 use crate::port::{
     Answer, Cluster, ClusterError, ClusterEvents, ClusterFacts, ClusterPods, ExecRequest,
-    ExecSession, ExecStream, ExitStatus, Identity, LogLines, LogOptions, NamespaceObjects,
-    ObjectTarget, Preconditions, SecretSummary, ServicePort, TerminalSize, Unreadable, WriteBody,
-    WriteRequest, Written,
+    ExecSession, ExecStream, ExitStatus, Identity, IssuedToken, LogLines, LogOptions,
+    NamespaceObjects, ObjectStates, ObjectTarget, Preconditions, RawList, SecretSummary,
+    ServicePort, TerminalSize, Unreadable, WriteBody, WriteRequest, Written,
 };
 
 /// What the in-memory cluster holds.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each switch turns on one independent behaviour of the cluster"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "objects of any kind, as kube-apiserver stores them"
+)]
 pub struct State {
     /// The kubeconfig's name for the cluster ([`Cluster::kubeconfig_name`]); empty: none.
     pub name: String,
@@ -50,7 +63,8 @@ pub struct State {
     pub objects: BTreeMap<String, NamespaceObjects>,
     /// Events per namespace.
     pub events: BTreeMap<String, Vec<Event>>,
-    /// Logs per `namespace/pod`; a pod among `objects` without one has written nothing yet.
+    /// Logs per `namespace/pod`, or per `namespace/pod/container` for one container of it; a pod
+    /// among `objects` without one has written nothing yet.
     pub logs: BTreeMap<String, String>,
     /// Logs of the run before the last restart, per `namespace/pod`; a pod with a log but none
     /// here has not restarted, and asking for its previous run is refused as the kubelet does.
@@ -69,8 +83,15 @@ pub struct State {
     ///
     /// [k8s-apf]: https://kubernetes.io/docs/concepts/cluster-administration/flow-control/
     pub busy: Option<u32>,
+    /// Resources (`nodes.metrics.k8s.io`) whose lists never answer, as an aggregated API whose
+    /// backend kube-apiserver cannot reach.
+    pub hanging: BTreeSet<String>,
     /// Namespaces whose objects are refused with `403 Forbidden`.
     pub forbidden_namespaces: BTreeSet<String>,
+    /// Namespaces whose objects kube-apiserver fails to read, with `500 Internal Server Error`.
+    pub failing_namespaces: BTreeSet<String>,
+    /// How many single objects were read by name.
+    pub object_reads: usize,
     /// How many times a Secret's values were read.
     pub secret_reads: usize,
     /// Nodes.
@@ -79,28 +100,44 @@ pub struct State {
     /// resources or `metrics.k8s.io`.
     pub served: Vec<ServedResource>,
     /// Objects of the resources in `served`, as JSON with `apiVersion` and `kind`.
+    ///
+    /// Edge: objects of any kind, as kube-apiserver stores them.
     pub dynamic: Vec<DynamicObject>,
+    /// The `additionalPrinterColumns` of a served custom resource's CRD, by resource key
+    /// (`widgets.example.com`); a resource not here has none, and its Table shows `Age`.
+    pub printer_columns: BTreeMap<String, Vec<PrinterColumn>>,
     /// Cluster-wide reads refused with `403 Forbidden`, by resource as [`ResourceRef::key`]
     /// names it: `nodes`, `pods`, `nodes.metrics.k8s.io`, `events.events.k8s.io`,
     /// `plans.upgrade.cattle.io`.
     pub forbidden_resources: BTreeSet<String>,
     /// Reads refused with `403 Forbidden` in every namespace, by resource as
     /// [`ResourceRef::key`] names it (`secrets`, `httproutes.gateway.networking.k8s.io`): a
-    /// namespace's objects leave them out and name them in `unreadable`.
+    /// namespace's objects leave them out and name them in `unreadable`. `secrets` also refuses
+    /// a Secret's values.
     pub forbidden_in_namespaces: BTreeSet<String>,
     /// Every write that was persisted (not dry runs), in order.
     pub writes: Vec<WriteRequest>,
     /// How many dry-run writes were made.
     pub dry_runs: usize,
+    /// Refuses a new object, dry run or not, in a namespace that is not in
+    /// [`State::namespaces`], as kube-apiserver's `NamespaceLifecycle` admission does. Off by
+    /// default: many fixtures hold objects in namespaces they do not list.
+    pub namespace_lifecycle: bool,
     /// Objects whose writes are refused with `403 Forbidden`, as `kind/name`.
     pub forbidden_writes: BTreeSet<String>,
     /// Objects whose writes, dry runs included, admission refuses after the person's rights
     /// allowed them, as `kind/name`, with kube-apiserver's answer: a quota's `403` or a
     /// webhook's `400` or `403`.
-    pub admission_refusals: BTreeMap<String, KubernetesStatus>,
+    pub admission_refusals: BTreeMap<String, Status>,
+    /// The `Warning` headers kube-apiserver sends with each write of an object, dry runs
+    /// included, as `kind/name`.
+    pub write_warnings: BTreeMap<String, Vec<String>>,
     /// Objects whose dry run passes but whose write is refused, as `kind/name`, with
     /// kube-apiserver's answer: what changed in the cluster between the two.
-    pub write_refusals: BTreeMap<String, KubernetesStatus>,
+    pub write_refusals: BTreeMap<String, Status>,
+    /// Dynamic objects a controller writes the status of right after each read, as `kind/name`:
+    /// every read leaves the object with the next `resourceVersion`.
+    pub status_writers: BTreeSet<String>,
     /// `ResourceQuotas` per namespace.
     pub resource_quotas: BTreeMap<String, Vec<ResourceQuota>>,
     /// ReplicaSets per namespace.
@@ -111,14 +148,21 @@ pub struct State {
     pub storage_classes: Option<Vec<StorageClass>>,
     /// How many `metadata.uid` values creations were given.
     pub uids: u64,
+    /// How many names were made from a `metadata.generateName`.
+    pub generated_names: u64,
     /// Pods, as `namespace/pod`, in which running a command is refused with `403 Forbidden`.
     pub exec_refused: BTreeSet<String>,
+    /// Where a port-forward to a pod's port, as `namespace/pod:port`, connects on this machine.
+    pub forwards: BTreeMap<String, std::net::SocketAddr>,
     /// Pods, as `namespace/pod`, whose image has no shell, as a distroless image; their ephemeral
     /// containers have one.
     pub without_shell: BTreeSet<String>,
     /// The files of each pod, by `namespace/pod`, which [`Cluster::stream`] reads and writes. A
     /// pod of `without_shell` has no `tar` either, but in its ephemeral containers.
     pub files: BTreeMap<String, MemoryFiles>,
+    /// What every command [`Cluster::stream`] runs in a pod, by `namespace/pod`, writes before it
+    /// exits with 0, in place of the pod's `files`.
+    pub stream_output: BTreeMap<String, Vec<u8>>,
     /// Every command [`Cluster::stream`] ran, as `namespace/pod/container` and its arguments.
     pub streams: Vec<(String, Vec<String>)>,
     /// Every terminal size a [`Cluster::exec`] session was given, in order.
@@ -131,6 +175,9 @@ pub struct State {
     /// What each Service answers through the service proxy, by `namespace/name:port`; a Service
     /// not here does not exist (`404`).
     pub proxied: BTreeMap<String, ProxyAnswer>,
+    /// What each Service answers in text that is not one JSON document (the log store's JSON
+    /// lines), by `namespace/name:port`; asked before [`State::proxied`].
+    pub proxied_text: BTreeMap<String, ProxyTextAnswer>,
     /// Every path and query asked of a Service through the proxy, as
     /// `namespace/name:port/path?query`, in order.
     pub proxy_requests: Vec<String>,
@@ -144,6 +191,139 @@ pub struct State {
     /// pods/exec`); the calls themselves are not refused, as on a cluster that checks fewer
     /// verbs.
     pub refused_rights: BTreeSet<String>,
+    /// The cluster's clock, Unix seconds, from which an issued token's expiry is counted.
+    pub now: i64,
+    /// The longest a token kube-apiserver issues may last, in seconds
+    /// (`--service-account-max-token-expiration`); `None`: as long as asked.
+    pub max_token_seconds: Option<i64>,
+    /// Every token issued, as `namespace/name` of its ServiceAccount and the seconds asked for.
+    pub issued_tokens: Vec<(String, i64)>,
+}
+
+/// A column a CRD declares in `additionalPrinterColumns`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrinterColumn {
+    /// The heading.
+    pub name: String,
+    /// The OpenAPI type of its cells.
+    pub type_: String,
+    /// The path of its value: field names, `[*]` and `[?(@.field == "value")]` (see
+    /// [`json_path`]).
+    pub json_path: String,
+    /// `0` for a column `kubectl get` prints.
+    pub priority: i32,
+}
+
+/// The Table rendering of `items`, as kube-apiserver renders a custom resource: `Name`, then
+/// `columns`, or `Age` when there are none. A `date` cell is the time since it, against `now`.
+///
+/// Edge: the objects are of any kind, and a printer column holds any JSON.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the objects are of any kind, and a printer column holds any JSON"
+)]
+fn render_table(items: &[DynamicObject], columns: &[PrinterColumn], now: i64) -> Table {
+    let age = [PrinterColumn {
+        name: "Age".to_owned(),
+        type_: "date".to_owned(),
+        json_path: ".metadata.creationTimestamp".to_owned(),
+        priority: 0,
+    }];
+    let columns = if columns.is_empty() {
+        &age[..]
+    } else {
+        columns
+    };
+    let mut column_definitions = vec![TableColumnDefinition {
+        name: "Name".to_owned(),
+        type_: "string".to_owned(),
+        format: "name".to_owned(),
+        ..TableColumnDefinition::default()
+    }];
+    column_definitions.extend(columns.iter().map(|c| TableColumnDefinition {
+        name: c.name.clone(),
+        type_: c.type_.clone(),
+        priority: c.priority,
+        ..TableColumnDefinition::default()
+    }));
+    let rows = items
+        .iter()
+        .map(|item| {
+            let value = serde_json::to_value(item).unwrap_or_default();
+            let name = item.metadata.name.clone().unwrap_or_default();
+            let mut cells = vec![Some(name.clone())];
+            cells.extend(columns.iter().map(|column| {
+                let found = json_path(&value, &column.json_path)?;
+                match found {
+                    Value::String(text) if column.type_ == "date" => {
+                        let at = text.parse::<k8s_openapi::jiff::Timestamp>().ok()?;
+                        Some(human_duration(now.saturating_sub(at.as_second())))
+                    }
+                    Value::String(text) => Some(text.clone()),
+                    Value::Null => None,
+                    other @ (Value::Bool(_)
+                    | Value::Number(_)
+                    | Value::Array(_)
+                    | Value::Object(_)) => Some(other.to_string()),
+                }
+            }));
+            TableRow {
+                name,
+                uid: item.metadata.uid.clone().unwrap_or_default(),
+                cells,
+            }
+        })
+        .collect();
+    Table {
+        column_definitions,
+        rows,
+    }
+}
+
+/// The value at `path` in `value`, for the JSON paths printer columns use: `.field`, `[*]`,
+/// `[?(@.field == "value")]`. A list gives its first match, as kube-apiserver prints a column.
+///
+/// Edge: a printer column names a path into an object of any kind.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a printer column names a path into an object of any kind"
+)]
+fn json_path<'v>(value: &'v Value, path: &str) -> Option<&'v Value> {
+    let mut at = value;
+    let mut rest = path;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("[*]") {
+            at = at.get(0)?;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("[?(@.") {
+            let (filter, after) = after.split_once(")]")?;
+            let (field, wanted) = filter.split_once("==")?;
+            let wanted = wanted.trim().trim_matches('"');
+            at = at
+                .as_array()?
+                .iter()
+                .find(|item| item.get(field.trim()).and_then(Value::as_str) == Some(wanted))?;
+            rest = after;
+        } else {
+            let after = rest.strip_prefix('.')?;
+            let end = after.find(['.', '[']).unwrap_or(after.len());
+            let (field, next) = after.split_at_checked(end)?;
+            at = at.get(field)?;
+            rest = next;
+        }
+    }
+    Some(at)
+}
+
+/// `seconds` as `kubectl get` prints an age: `45s`, `12m`, `5h`, `3d`.
+fn human_duration(seconds: i64) -> String {
+    match seconds.max(0) {
+        s @ 0..120 => format!("{s}s"),
+        s @ 120..10_800 => format!("{}m", s / 60),
+        s @ 10_800..172_800 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
 }
 
 /// A command [`Cluster::run`] ran.
@@ -162,16 +342,27 @@ pub struct Run {
 /// How a Service answers a `GET` through the service proxy: from the path and query, its JSON,
 /// or the status kube-apiserver passes on (`403` for a refused proxy, `503` when the Service has
 /// no ready endpoint).
-pub type ProxyAnswer = fn(&str) -> Result<Value, KubernetesStatus>;
+///
+/// Edge: a proxied Service answers free-form JSON.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a proxied Service answers free-form JSON"
+)]
+pub type ProxyAnswer = fn(&str) -> Result<Value, Status>;
+
+/// [`ProxyAnswer`] for a body that is text.
+pub type ProxyTextAnswer = fn(&str) -> Result<String, Status>;
 
 /// A [`Cluster`] whose answers come from a [`State`] the test controls.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryCluster {
     state: Arc<Mutex<State>>,
+    /// Sent after every write and [`MemoryCluster::update`], for [`Cluster::watch_object`].
+    changed: tokio::sync::watch::Sender<()>,
 }
 
 fn forbidden(what: &str) -> ClusterError {
-    ClusterError::Status(KubernetesStatus::new(
+    ClusterError::Status(Status::new(
         403,
         "Forbidden",
         format!("{what} is forbidden"),
@@ -179,11 +370,7 @@ fn forbidden(what: &str) -> ClusterError {
 }
 
 fn not_found(what: &str) -> ClusterError {
-    ClusterError::Status(KubernetesStatus::new(
-        404,
-        "NotFound",
-        format!("{what} not found"),
-    ))
+    ClusterError::Status(Status::new(404, "NotFound", format!("{what} not found")))
 }
 
 /// The built-in kinds the in-memory cluster serves from [`State`]'s typed fields.
@@ -204,6 +391,7 @@ pub fn builtin_resources() -> Vec<ServedResource> {
         r("", "persistentvolumeclaims", "PersistentVolumeClaim", true),
         r("", "pods", "Pod", true),
         r("", "secrets", "Secret", true),
+        r("", "serviceaccounts", "ServiceAccount", true),
         r("", "services", "Service", true),
         r("apps", "daemonsets", "DaemonSet", true),
         r("apps", "deployments", "Deployment", true),
@@ -221,17 +409,33 @@ pub fn builtin_resources() -> Vec<ServedResource> {
     ]
 }
 
+/// Edge: the generic read path answers objects of any kind.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the generic read path answers objects of any kind"
+)]
 fn to_dynamic<T: Serialize>(object: &T) -> Result<DynamicObject, ClusterError> {
     serde_json::to_value(object)
         .and_then(serde_json::from_value)
         .map_err(|e| ClusterError::Decode(e.to_string()))
 }
 
+/// Edge: the generic read path answers objects of any kind.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the generic read path answers objects of any kind"
+)]
 fn all<T: Serialize>(items: &[T]) -> Result<Vec<DynamicObject>, ClusterError> {
     items.iter().map(to_dynamic).collect()
 }
 
 /// The objects of `namespace` (every namespace when `None`) in a map of objects per namespace.
+///
+/// Edge: the generic read path answers objects of any kind.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the generic read path answers objects of any kind"
+)]
 fn in_namespace<T: Serialize>(
     objects: &BTreeMap<String, Vec<T>>,
     namespace: Option<&str>,
@@ -245,8 +449,29 @@ fn in_namespace<T: Serialize>(
 }
 
 impl State {
+    /// A controller writes the status of `what` (`kind/name`) when it is one of
+    /// [`State::status_writers`]: the stored object gets the next `resourceVersion`.
+    fn write_status(&mut self, what: &str, resource: &ResourceRef, name: &str) {
+        if !self.status_writers.contains(what) {
+            return;
+        }
+        let Some(stored) = self.dynamic.iter_mut().find(|o| {
+            o.types.as_ref().is_some_and(|t| t.kind == resource.kind)
+                && o.metadata.name.as_deref() == Some(name)
+        }) else {
+            return;
+        };
+        let next = stored
+            .metadata
+            .resource_version
+            .as_deref()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(1, |v| v.saturating_add(1));
+        stored.metadata.resource_version = Some(next.to_string());
+    }
+
     /// What admission answers a write of `what` (`kind/name`), dry run or not.
-    fn refusal(&self, what: &str, dry_run: bool) -> Option<KubernetesStatus> {
+    fn refusal(&self, what: &str, dry_run: bool) -> Option<Status> {
         self.admission_refusals
             .get(what)
             .or_else(|| (!dry_run).then(|| self.write_refusals.get(what)).flatten())
@@ -254,6 +479,13 @@ impl State {
     }
 
     /// The typed objects of `resource` in one namespace's objects.
+    ///
+    /// Edge: the generic read path answers objects of any kind.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the generic read path answers objects of any kind"
+    )]
     fn builtin_in(
         &self,
         resource: &ResourceRef,
@@ -310,6 +542,12 @@ impl State {
     }
 
     /// Every object of `resource`, built-in or dynamic, in `namespace` (all when `None`).
+    ///
+    /// Edge: the generic read path answers objects of any kind.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the generic read path answers objects of any kind"
+    )]
     fn objects_of(
         &self,
         resource: &ResourceRef,
@@ -349,6 +587,12 @@ impl State {
     }
 
     /// Deletes the object `current`.
+    ///
+    /// Edge: the object is of any kind, as stored.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the object is of any kind, as stored"
+    )]
     fn delete(
         &mut self,
         request: &WriteRequest,
@@ -392,6 +636,12 @@ impl State {
 
     /// The object `target` names, as JSON: from [`State::dynamic`], or the typed objects of its
     /// namespace (a Secret without its values).
+    ///
+    /// Edge: the object is of any kind, as stored.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the object is of any kind, as stored"
+    )]
     fn stored(&self, target: &ObjectTarget) -> Result<Option<Value>, ClusterError> {
         if let Some(object) = self.dynamic.iter().find(|o| is_target(o, target)) {
             return json(object).map(Some);
@@ -423,17 +673,25 @@ impl State {
                 .find(|s| s.secret.metadata.name.as_deref() == Some(name))
                 .map(|s| json(&s.secret))
                 .transpose(),
-            "HTTPRoute" => Ok(objects
+            "HTTPRoute" => objects
                 .http_routes
                 .iter()
-                .find(|o| o.pointer("/metadata/name").and_then(Value::as_str) == Some(name))
-                .cloned()),
+                .find(|r| r.metadata.name.as_deref() == Some(name))
+                .map(json)
+                .transpose(),
             _ => Ok(None),
         }
     }
 
     /// Puts `object` where [`State::stored`] finds it, replacing what was there. An object of a
     /// kind held nowhere else goes to [`State::dynamic`].
+    ///
+    /// Edge: the object is of any kind, as stored.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the object is of any kind, as stored"
+    )]
     fn store(&mut self, target: &ObjectTarget, object: Value) -> Result<(), ClusterError> {
         if let Some(slot) = self.dynamic.iter_mut().find(|o| is_target(o, target)) {
             *slot = decode(object)?;
@@ -446,7 +704,7 @@ impl State {
             return put(&mut self.nodes, &target.name, object);
         }
         if target.kind == "Secret" {
-            keep_string_data(self, target, &object);
+            keep_values(self, target, &object);
         }
         let namespace = target.namespace.clone();
         let objects = self
@@ -488,10 +746,16 @@ impl State {
                 Ok(())
             }
             "HTTPRoute" => {
-                let routes = &mut objects.http_routes;
-                routes
-                    .retain(|o| o.pointer("/metadata/name").and_then(Value::as_str) != Some(name));
-                routes.push(object);
+                let route = HttpRoute::from_value(object)
+                    .map_err(|e| ClusterError::Decode(e.to_string()))?;
+                match objects
+                    .http_routes
+                    .iter_mut()
+                    .find(|r| r.metadata.name.as_deref() == Some(name))
+                {
+                    Some(slot) => *slot = route,
+                    None => objects.http_routes.push(route),
+                }
                 Ok(())
             }
             _ => {
@@ -503,8 +767,8 @@ impl State {
 
     /// Takes away the object [`State::stored`] finds for `target`.
     fn remove(&mut self, target: &ObjectTarget) {
-        fn named<T: Metadata<Ty = ObjectMeta>>(items: &mut Vec<T>, name: &str) {
-            items.retain(|o| o.metadata().name.as_deref() != Some(name));
+        fn named<T: kube::Resource>(items: &mut Vec<T>, name: &str) {
+            items.retain(|o| o.meta().name.as_deref() != Some(name));
         }
         self.dynamic.retain(|o| !is_target(o, target));
         // The namespace controller's work, done at once: the objects in it go with it.
@@ -542,7 +806,7 @@ impl State {
                 .retain(|s| s.secret.metadata.name.as_deref() != Some(name)),
             "HTTPRoute" => objects
                 .http_routes
-                .retain(|o| o.pointer("/metadata/name").and_then(Value::as_str) != Some(name)),
+                .retain(|r| r.metadata.name.as_deref() != Some(name)),
             _ => {}
         }
     }
@@ -554,6 +818,7 @@ impl MemoryCluster {
     pub fn new(state: State) -> Self {
         Self {
             state: Arc::new(Mutex::new(state)),
+            changed: tokio::sync::watch::Sender::default(),
         }
     }
 
@@ -562,11 +827,56 @@ impl MemoryCluster {
         if let Ok(mut state) = self.state.lock() {
             change(&mut state);
         }
+        self.changed.send_replace(());
     }
 
     /// Reads the state.
     pub fn inspect<T>(&self, read: impl FnOnce(&State) -> T) -> Option<T> {
         self.state.lock().ok().map(|state| read(&state))
+    }
+
+    /// `request` under a name made from its body's `metadata.generateName` when it creates an
+    /// object with no `metadata.name`, as kube-apiserver makes one. A dry run stores nothing, so
+    /// it keeps the prefix as its name.
+    ///
+    /// Edge: the body is an object of any kind.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the body is an object of any kind"
+    )]
+    fn named(&self, request: &WriteRequest) -> Result<Option<WriteRequest>, ClusterError> {
+        let WriteBody::Create(body) = &request.body else {
+            return Ok(None);
+        };
+        if request.dry_run {
+            return Ok(None);
+        }
+        let Some(prefix) = body
+            .pointer("/metadata/generateName")
+            .and_then(Value::as_str)
+            .filter(|_| body.pointer("/metadata/name").is_none())
+        else {
+            return Ok(None);
+        };
+        let count = {
+            let mut state = self.lock()?;
+            state.generated_names = state.generated_names.saturating_add(1);
+            state.generated_names
+        };
+        let name = format!("{prefix}{count:05}");
+        let mut body = body.clone();
+        if let Some(metadata) = body.get_mut("metadata").and_then(Value::as_object_mut) {
+            metadata.insert("name".to_owned(), Value::String(name.clone()));
+        }
+        Ok(Some(WriteRequest {
+            target: ObjectTarget {
+                name,
+                ..request.target.clone()
+            },
+            body: WriteBody::Create(body),
+            ..request.clone()
+        }))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>, ClusterError> {
@@ -605,15 +915,26 @@ impl MemoryCluster {
     fn allowed(&self, namespace: Option<&str>) -> Result<MutexGuard<'_, State>, ClusterError> {
         let state = self.lock()?;
         if let Some(seconds) = state.busy {
-            return Err(ClusterError::Status(KubernetesStatus {
-                retry_after_seconds: Some(seconds),
-                ..KubernetesStatus::new(429, "TooManyRequests", "too many requests")
-            }));
+            return Err(ClusterError::Status(
+                Status::new(429, "TooManyRequests", "too many requests").with_details(
+                    StatusDetails {
+                        retry_after_seconds: Some(seconds),
+                        ..StatusDetails::default()
+                    },
+                ),
+            ));
         }
         if state.forbid_everything
             || namespace.is_some_and(|n| state.forbidden_namespaces.contains(n))
         {
             return Err(forbidden(namespace.unwrap_or("the cluster")));
+        }
+        if namespace.is_some_and(|n| state.failing_namespaces.contains(n)) {
+            return Err(ClusterError::Status(Status::new(
+                500,
+                "InternalError",
+                "etcdserver: request timed out",
+            )));
         }
         Ok(state)
     }
@@ -653,17 +974,17 @@ impl Cluster for MemoryCluster {
                     "secrets" => objects.secrets.clear(),
                     "persistentvolumeclaims" => objects.persistent_volume_claims.clear(),
                     "ingresses.networking.k8s.io" => objects.ingresses.clear(),
+                    "horizontalpodautoscalers.autoscaling" => {
+                        objects.horizontal_pod_autoscalers.clear();
+                    }
+                    "poddisruptionbudgets.policy" => objects.pod_disruption_budgets.clear(),
                     "httproutes.gateway.networking.k8s.io" => objects.http_routes.clear(),
                     // Not part of a namespace's objects: refused where it is read.
                     _ => continue,
                 }
                 objects.unreadable.push(Unreadable {
                     resource: resource.clone(),
-                    status: KubernetesStatus::new(
-                        403,
-                        "Forbidden",
-                        format!("{resource} is forbidden"),
-                    ),
+                    status: Status::new(403, "Forbidden", format!("{resource} is forbidden")),
                 });
             }
             drop(state);
@@ -727,12 +1048,19 @@ impl Cluster for MemoryCluster {
                 return Err(not_found(&key));
             }
             if !options.previous {
-                return Ok(state.logs.get(&key).cloned().unwrap_or_default());
+                let own = options
+                    .container
+                    .as_ref()
+                    .and_then(|c| state.logs.get(&format!("{key}/{c}")));
+                return Ok(own
+                    .or_else(|| state.logs.get(&key))
+                    .cloned()
+                    .unwrap_or_default());
             }
             state.previous_logs.get(&key).cloned().ok_or_else(|| {
                 // The kubelet's refusal, as kube-apiserver passes it on.
                 let container = options.container.as_deref().unwrap_or(pod);
-                ClusterError::Status(KubernetesStatus::new(
+                ClusterError::Status(Status::new(
                     400,
                     "BadRequest",
                     format!("previous terminated container {container:?} in pod {pod:?} not found"),
@@ -925,7 +1253,14 @@ impl Cluster for MemoryCluster {
             tokio::spawn(async move {
                 let mut stdin = Vec::new();
                 let _read = process_input.read_to_end(&mut stdin).await;
-                let status = if found {
+                let fixed = state
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.stream_output.get(&key).cloned());
+                let status = if let Some(out) = fixed {
+                    let _out = process_output.write_all(&out).await;
+                    ExitStatus::Exited(0)
+                } else if found {
                     let mut files = state.lock().map_or_else(
                         |_| MemoryFiles::default(),
                         |s| s.files.get(&key).cloned().unwrap_or_default(),
@@ -957,6 +1292,35 @@ impl Cluster for MemoryCluster {
         })
     }
 
+    /// Refused with `403 Forbidden` where reads are refused or [`State::refused_rights`] holds
+    /// `create pods/portforward`; otherwise connects to the address in [`State::forwards`].
+    fn port_forward<'a>(
+        &'a self,
+        namespace: &'a str,
+        pod: &'a str,
+        port: u16,
+    ) -> Answer<'a, tokio::io::DuplexStream> {
+        Box::pin(async move {
+            let key = format!("{namespace}/{pod}:{port}");
+            let address = {
+                let state = self.allowed(Some(namespace))?;
+                if state.refused_rights.contains("create pods/portforward") {
+                    return Err(forbidden(&format!("pods/portforward {key}")));
+                }
+                state.forwards.get(&key).copied()
+            };
+            let address = address.ok_or_else(|| not_found(&key))?;
+            let mut socket = tokio::net::TcpStream::connect(address)
+                .await
+                .map_err(|e| ClusterError::Transport(e.to_string()))?;
+            let (stream, mut carried) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                let _closed = tokio::io::copy_bidirectional(&mut carried, &mut socket).await;
+            });
+            Ok(stream)
+        })
+    }
+
     fn reveal_secret<'a>(
         &'a self,
         namespace: &'a str,
@@ -965,6 +1329,9 @@ impl Cluster for MemoryCluster {
         Box::pin(async move {
             let key = format!("{namespace}/{name}");
             let mut state = self.allowed(Some(namespace))?;
+            if state.forbidden_in_namespaces.contains("secrets") {
+                return Err(forbidden(&key));
+            }
             state.secret_reads += 1;
             state
                 .secret_values
@@ -992,9 +1359,7 @@ impl Cluster for MemoryCluster {
                 if matches!(phase, Some("Succeeded" | "Failed")) {
                     continue;
                 }
-                let value =
-                    serde_json::to_value(pod).map_err(|e| ClusterError::Decode(e.to_string()))?;
-                pods.push(crate::wide::slim_pod(value)?);
+                pods.push(crate::wide::slim_pod(pod)?);
             }
             let truncated = pods.len() > limit;
             pods.truncate(limit);
@@ -1030,6 +1395,8 @@ impl Cluster for MemoryCluster {
         })
     }
 
+    /// Edge: any kind the cluster serves.
+    #[expect(clippy::disallowed_types, reason = "any kind the cluster serves")]
     fn list_objects<'a>(
         &'a self,
         resource: &'a ResourceRef,
@@ -1041,13 +1408,32 @@ impl Cluster for MemoryCluster {
             if !self.lock()?.serves(&resource.api_version()) {
                 return Ok(None);
             }
-            let mut items = self
+            let hangs = self.lock()?.hanging.contains(&resource.key());
+            if hangs {
+                std::future::pending::<()>().await;
+            }
+            let items = self
                 .readable(resource, namespace)?
                 .objects_of(resource, namespace)?;
-            for object in &mut items {
-                hide_secret_values(resource, object);
-            }
-            Ok(Some(items))
+            Ok(Some(RawList::of(resource, &items)?.objects()?))
+        })
+    }
+
+    fn list_table<'a>(
+        &'a self,
+        resource: &'a ResourceRef,
+        namespace: &'a str,
+    ) -> Answer<'a, Option<Table>> {
+        Box::pin(async move {
+            let Some(items) = self.list_objects(resource, Some(namespace)).await? else {
+                return Ok(None);
+            };
+            let state = self.lock()?;
+            let columns = state
+                .printer_columns
+                .get(&resource.key())
+                .map_or(&[][..], Vec::as_slice);
+            Ok(Some(render_table(&items, columns, state.now)))
         })
     }
 
@@ -1086,11 +1472,7 @@ impl Cluster for MemoryCluster {
                 let state = self.lock()?;
                 if let Some(rules) = state.access_rules.get(namespace) {
                     return rules.clone().ok_or_else(|| {
-                        ClusterError::Status(KubernetesStatus::new(
-                            500,
-                            "InternalError",
-                            "the review failed",
-                        ))
+                        ClusterError::Status(Status::new(500, "InternalError", "the review failed"))
                     });
                 }
                 (
@@ -1107,8 +1489,6 @@ impl Cluster for MemoryCluster {
                     rules: vec![AccessRule {
                         verbs: vec!["get".to_owned(), "list".to_owned(), "watch".to_owned()],
                         groups: vec!["*".to_owned()],
-                        resources: vec!["*".to_owned()],
-                        names: Vec::new(),
                     }],
                     incomplete: false,
                 }
@@ -1118,14 +1498,14 @@ impl Cluster for MemoryCluster {
         })
     }
 
-    fn list_kind<'a>(
+    fn list_raw<'a>(
         &'a self,
         resource: &'a ResourceRef,
         namespace: Option<&'a str>,
-    ) -> Answer<'a, Vec<DynamicObject>> {
+    ) -> Answer<'a, RawList> {
         Box::pin(async move {
             let state = self.readable(resource, namespace)?;
-            let mut items = match (resource.group.as_str(), resource.resource.as_str()) {
+            let items = match (resource.group.as_str(), resource.resource.as_str()) {
                 ("apps", "replicasets") => in_namespace(&state.replica_sets, namespace)?,
                 ("apps", "controllerrevisions") => {
                     in_namespace(&state.controller_revisions, namespace)?
@@ -1138,10 +1518,7 @@ impl Cluster for MemoryCluster {
                 _ => state.objects_of(resource, namespace)?,
             };
             drop(state);
-            for object in &mut items {
-                hide_secret_values(resource, object);
-            }
-            Ok(items)
+            RawList::of(resource, &items)
         })
     }
 
@@ -1154,8 +1531,9 @@ impl Cluster for MemoryCluster {
     ) -> Answer<'a, Vec<ObjectMeta>> {
         Box::pin(async move {
             Ok(self
-                .list_kind(resource, namespace)
+                .list_raw(resource, namespace)
                 .await?
+                .objects()?
                 .into_iter()
                 .filter(|o| {
                     o.metadata
@@ -1173,6 +1551,8 @@ impl Cluster for MemoryCluster {
         })
     }
 
+    /// Edge: any kind the cluster serves.
+    #[expect(clippy::disallowed_types, reason = "any kind the cluster serves")]
     fn get_object<'a>(
         &'a self,
         resource: &'a ResourceRef,
@@ -1187,42 +1567,75 @@ impl Cluster for MemoryCluster {
                     .kind_of(&resource.api_version(), &resource.resource);
             }
             let resource = &resource;
+            self.lock()?.object_reads += 1;
             let Some(items) = self.list_objects(resource, namespace).await? else {
                 return Ok(None);
             };
-            items
+            let found = items
                 .into_iter()
                 .find(|o| o.metadata.name.as_deref() == Some(name))
-                .map(Some)
-                .ok_or_else(|| not_found(&format!("{} {name}", resource.key())))
+                .ok_or_else(|| not_found(&format!("{} {name}", resource.key())))?;
+            let what = format!("{}/{name}", resource.kind);
+            self.lock()?.write_status(&what, resource, name);
+            Ok(Some(found))
         })
+    }
+
+    /// The object as [`ClusterExt::find_object`] reads it, again after each change, until
+    /// `timeout` passes.
+    fn watch_object<'a>(
+        &'a self,
+        resource: &'a ResourceRef,
+        namespace: Option<&'a str>,
+        name: &'a str,
+        timeout: std::time::Duration,
+    ) -> ObjectStates<'a> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let changed = self.changed.subscribe();
+        Box::pin(futures_util::stream::unfold(
+            (changed, true, false),
+            move |(mut changed, first, ended)| async move {
+                if ended {
+                    return None;
+                }
+                if !first {
+                    tokio::time::timeout_at(deadline, changed.changed())
+                        .await
+                        .ok()?
+                        .ok()?;
+                }
+                let state = crate::ClusterExt::find_object(self, resource, namespace, name).await;
+                let ended = state.is_err();
+                Some((state, (changed, false, ended)))
+            },
+        ))
     }
 
     // ── Writes ───────────────────────────────────────────────────────────────────────────────
 
-    /// Writes as kube-apiserver does, as far as Zeabur's writes reach (checked against k3s by
-    /// the write contract, `tests/contract/`):
-    ///
-    /// - A creation is refused with `409 AlreadyExists` when the name is taken, and stored with
-    ///   `metadata.generation` 1 for the kinds that keep one (`GENERATION_KINDS`).
-    /// - A JSON Patch is applied to the object held, all or nothing: a failed operation, `test` or
-    ///   other, is answered `422 Invalid`; an object that does not exist, `404 NotFound`.
-    /// - A field the kind's schema does not know is refused as `fieldValidation=Strict` refuses it:
-    ///   `400 BadRequest` for a creation, `422 Invalid` for a patch [k8s-validation].
-    /// - A deletion is refused with `409 Conflict` when its preconditions do not hold, `404
-    ///   NotFound` when the object does not exist; otherwise the object is taken away at once.
-    ///   Nothing is garbage collected: what the object owns stays.
-    /// - A dry run stops there. Otherwise the object is stored with the next `resourceVersion` (and
-    ///   a `uid` when it is new), and the next `generation` when its `spec` changed
-    ///   [k8s-generation], and the write is recorded in [`State::writes`].
-    ///
-    /// A Secret's values are held apart ([`State::secret_values`]), so a patch of a Secret has
-    /// its `test` operations on `metadata` checked and is otherwise only recorded.
+    /// Writes as kube-apiserver does, as far as Zeabur's writes reach (checked against k3s by the
+    /// write contract, `tests/contract/`): `409 AlreadyExists` for a taken name, all-or-nothing
+    /// JSON Patch (`422 Invalid` for a failed operation, `404 NotFound` for a missing object),
+    /// strict field validation [k8s-validation], `409 Conflict` for a deletion whose preconditions
+    /// fail, and on each stored write the next `resourceVersion` and `generation` [k8s-generation],
+    /// recorded in [`State::writes`]. A Secret's values are held apart ([`State::secret_values`]),
+    /// so a patch of one is only recorded.
     ///
     /// [k8s-validation]: https://kubernetes.io/docs/reference/using-api/api-concepts/#field-validation
     /// [k8s-generation]: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#metadata
+    ///
+    /// Edge: the written object is of any kind, as stored.
+    #[expect(clippy::too_many_lines, reason = "the steps of one write, in order")]
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the written object is of any kind, as stored"
+    )]
     fn write<'a>(&'a self, request: &'a WriteRequest) -> Answer<'a, Written> {
         Box::pin(async move {
+            if let Some(named) = self.named(request)? {
+                return self.write(&named).await;
+            }
             let target = &request.target;
             // kube-apiserver authorises a request for `namespaces/{name}` in namespace `name`
             // (`RequestInfoFactory`, k8s.io/apiserver/pkg/endpoints/request/requestinfo.go).
@@ -1242,7 +1655,29 @@ impl Cluster for MemoryCluster {
             if let Some(refusal) = state.refusal(&what, request.dry_run) {
                 return Err(ClusterError::Status(refusal));
             }
+            let warnings = state.write_warnings.get(&what).cloned().unwrap_or_default();
             let current = state.stored(target)?;
+            // The NamespaceLifecycle admission plugin refuses a new object, dry run or not, in a
+            // namespace that does not exist (k8s.io/apiserver/pkg/admission/plugin/namespace/
+            // lifecycle/admission.go, `Admit`).
+            if state.namespace_lifecycle
+                && current.is_none()
+                && !target.namespace.is_empty()
+                && target.kind != "Namespace"
+                && matches!(
+                    request.body,
+                    WriteBody::Create(_)
+                        | WriteBody::CreateAs { .. }
+                        | WriteBody::Apply(_)
+                        | WriteBody::ApplyAs { .. }
+                )
+                && !state
+                    .namespaces
+                    .iter()
+                    .any(|n| n.metadata.name.as_ref() == Some(&target.namespace))
+            {
+                return Err(not_found(&format!("namespaces \"{}\"", target.namespace)));
+            }
             let version = current
                 .as_ref()
                 .and_then(|o| o.pointer("/metadata/resourceVersion"))
@@ -1251,20 +1686,88 @@ impl Cluster for MemoryCluster {
             if let WriteBody::Delete(preconditions) = &request.body {
                 state.delete(request, current, preconditions)?;
                 drop(state);
+                self.changed.send_replace(());
                 return Ok(Written {
                     resource_version: version,
+                    warnings,
+                    ..Written::default()
                 });
+            }
+            // A Secret's values are held apart; a patch sees them as kube-apiserver keeps them.
+            let current = match current {
+                Some(mut secret) if target.kind == "Secret" => {
+                    let data: BTreeMap<String, k8s_openapi::ByteString> = state
+                        .secret_values
+                        .get(&format!("{}/{}", target.namespace, target.name))
+                        .into_iter()
+                        .flatten()
+                        .map(|(k, v)| (k.clone(), k8s_openapi::ByteString(v.clone())))
+                        .collect();
+                    let data = serde_json::to_value(data)
+                        .map_err(|e| ClusterError::Decode(e.to_string()))?;
+                    if let Some(fields) = secret.as_object_mut() {
+                        fields.insert("data".to_owned(), data);
+                    }
+                    Some(secret)
+                }
+                current => current,
+            };
+            // A patch or an apply that names a `resourceVersion` requires the object to be at it.
+            if let (
+                WriteBody::MergePatch(body)
+                | WriteBody::Apply(body)
+                | WriteBody::ApplyAs { object: body, .. },
+                Some(_),
+            ) = (&request.body, &current)
+                && let Some(wanted) = body
+                    .pointer("/metadata/resourceVersion")
+                    .and_then(Value::as_str)
+                && Some(wanted) != version.as_deref()
+            {
+                return Err(ClusterError::Status(Status::new(
+                    409,
+                    "Conflict",
+                    format!(
+                        "Operation cannot be fulfilled on {} \"{}\": the object has been \
+                         modified; please apply your changes to the latest version and try again",
+                        target.plural, target.name
+                    ),
+                )));
+            }
+            let taken = match (&request.body, &current) {
+                (WriteBody::Apply(body), Some(current)) => {
+                    owned_elsewhere(current, body, crate::port::FIELD_MANAGER)
+                }
+                (
+                    WriteBody::ApplyAs {
+                        field_manager,
+                        object: body,
+                        ..
+                    },
+                    Some(current),
+                ) => owned_elsewhere(current, body, field_manager),
+                _ => Vec::new(),
+            };
+            let forced = matches!(request.body, WriteBody::ApplyAs { force: true, .. });
+            if !taken.is_empty() && !forced {
+                return Err(apply_conflict(&taken));
             }
             let mut object = match (&request.body, &current) {
                 (WriteBody::Delete(_), _) => return Err(not_applied()),
-                (WriteBody::Create(_), Some(_)) => {
-                    return Err(ClusterError::Status(KubernetesStatus::new(
+                (WriteBody::Create(_) | WriteBody::CreateAs { .. }, Some(_)) => {
+                    return Err(ClusterError::Status(Status::new(
                         409,
                         "AlreadyExists",
                         format!("{} \"{}\" already exists", target.plural, target.name),
                     )));
                 }
-                (WriteBody::Create(body), None) => created(target, body)?,
+                (
+                    WriteBody::Create(body)
+                    | WriteBody::CreateAs { object: body, .. }
+                    | WriteBody::Apply(body)
+                    | WriteBody::ApplyAs { object: body, .. },
+                    None,
+                ) => created(target, body)?,
                 (WriteBody::EphemeralContainers(_), _)
                     if state.without_ephemeral_containers || target.kind != "Pod" =>
                 {
@@ -1272,21 +1775,61 @@ impl Cluster for MemoryCluster {
                         "the server could not find the requested resource",
                     ));
                 }
-                (WriteBody::JsonPatch(_) | WriteBody::EphemeralContainers(_), None) => {
+                (
+                    WriteBody::JsonPatch(_)
+                    | WriteBody::MergePatch(_)
+                    | WriteBody::EphemeralContainers(_),
+                    None,
+                ) => {
                     return Err(not_found(&format!("{} \"{}\"", target.plural, target.name)));
                 }
                 (WriteBody::JsonPatch(operations), Some(current)) => {
                     patched(target, current, operations)?
                 }
+                (
+                    WriteBody::MergePatch(body)
+                    | WriteBody::Apply(body)
+                    | WriteBody::ApplyAs { object: body, .. },
+                    Some(current),
+                ) => {
+                    let mut object = current.clone();
+                    json_patch::merge(&mut object, body);
+                    object
+                }
                 (WriteBody::EphemeralContainers(operations), Some(current)) => {
                     with_ephemeral_containers(current, operations)?
                 }
             };
+            release(&mut object, &taken);
+            if target.kind == "Secret" {
+                object = folded(object)?;
+            }
+            if let WriteBody::Apply(body) = &request.body {
+                own(&mut object, crate::port::FIELD_MANAGER, "Apply", body);
+            }
+            if let WriteBody::ApplyAs {
+                field_manager,
+                object: body,
+                ..
+            } = &request.body
+            {
+                own(&mut object, field_manager, "Apply", body);
+            }
+            if let WriteBody::CreateAs {
+                field_manager,
+                object: body,
+            } = &request.body
+            {
+                own(&mut object, field_manager, "Update", body);
+            }
             if request.dry_run {
                 state.dry_runs += 1;
                 drop(state);
                 return Ok(Written {
                     resource_version: version,
+                    object: Some(answered(target, object)?),
+                    warnings,
+                    ..Written::default()
                 });
             }
             let next = version
@@ -1303,12 +1846,74 @@ impl Cluster for MemoryCluster {
                     );
                 }
             }
-            state.store(target, object)?;
+            let generation = object
+                .pointer("/metadata/generation")
+                .and_then(Value::as_i64);
+            let uid = object
+                .pointer("/metadata/uid")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            state.store(target, object.clone())?;
             state.writes.push(request.clone());
             drop(state);
+            self.changed.send_replace(());
             Ok(Written {
                 resource_version: Some(next),
+                generation,
+                uid,
+                object: Some(answered(target, object)?),
+                warnings,
             })
+        })
+    }
+
+    /// Issues a token as kube-apiserver does: refused with `403` when `create
+    /// serviceaccounts/token` is among [`State::refused_rights`], `404` when the ServiceAccount
+    /// is not held, `422` under ten minutes; its expiry counts from [`State::now`], cut to
+    /// [`State::max_token_seconds`].
+    fn request_token<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        seconds: i64,
+    ) -> Answer<'a, IssuedToken> {
+        Box::pin(async move {
+            let mut state = self.allowed(Some(namespace))?;
+            if state
+                .refused_rights
+                .contains("create serviceaccounts/token")
+            {
+                return Err(forbidden("serviceaccounts/token"));
+            }
+            let target = ObjectTarget {
+                api_version: "v1".to_owned(),
+                kind: "ServiceAccount".to_owned(),
+                plural: "serviceaccounts".to_owned(),
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
+            };
+            if state.stored(&target)?.is_none() {
+                return Err(not_found(&format!("serviceaccounts \"{name}\"")));
+            }
+            if seconds < 600 {
+                return Err(ClusterError::Status(Status::new(
+                    422,
+                    "Invalid",
+                    "spec.expirationSeconds: may not specify a duration less than 10 minutes",
+                )));
+            }
+            let lasts = state
+                .max_token_seconds
+                .map_or(seconds, |max| seconds.min(max));
+            let expires_at =
+                k8s_openapi::jiff::Timestamp::from_second(state.now.saturating_add(lasts))
+                    .map_err(|e| ClusterError::Decode(e.to_string()))?;
+            state
+                .issued_tokens
+                .push((format!("{namespace}/{name}"), seconds));
+            let token = format!("memory-token-{}", state.issued_tokens.len());
+            drop(state);
+            Ok(IssuedToken { token, expires_at })
         })
     }
 
@@ -1345,19 +1950,23 @@ impl Cluster for MemoryCluster {
         &'a self,
         service: &'a ServicePort,
         path_and_query: &'a str,
-    ) -> Answer<'a, Value> {
+    ) -> Answer<'a, String> {
         Box::pin(async move {
             let mut state = self.allowed(Some(&service.namespace))?;
             state
                 .proxy_requests
                 .push(format!("{service}{path_and_query}"));
-            let answer = state
-                .proxied
-                .get(&service.to_string())
-                .copied()
-                .ok_or_else(|| not_found(&format!("services \"{}\"", service.name)));
+            let key = service.to_string();
+            let text = state.proxied_text.get(&key).copied();
+            let json = state.proxied.get(&key).copied();
             drop(state);
-            answer?(path_and_query).map_err(ClusterError::Status)
+            match (text, json) {
+                (Some(answer), _) => answer(path_and_query).map_err(ClusterError::Status),
+                (None, Some(answer)) => answer(path_and_query)
+                    .map(|value| value.to_string())
+                    .map_err(ClusterError::Status),
+                (None, None) => Err(not_found(&format!("services \"{}\"", service.name))),
+            }
         })
     }
 }
@@ -1423,6 +2032,9 @@ async fn echo_shell(
 }
 
 /// Whether the dynamic object `object` is the one `target` names.
+///
+/// Edge: the object is of any kind.
+#[expect(clippy::disallowed_types, reason = "the object is of any kind")]
 fn is_target(object: &DynamicObject, target: &ObjectTarget) -> bool {
     object
         .types
@@ -1432,22 +2044,38 @@ fn is_target(object: &DynamicObject, target: &ObjectTarget) -> bool {
         && object.metadata.name.as_deref() == Some(target.name.as_str())
 }
 
+/// Edge: objects are stored as the JSON of any kind.
+#[expect(
+    clippy::disallowed_types,
+    reason = "objects are stored as the JSON of any kind"
+)]
 fn json<T: Serialize>(object: &T) -> Result<Value, ClusterError> {
     serde_json::to_value(object).map_err(|e| ClusterError::Decode(e.to_string()))
 }
 
+/// Edge: objects are stored as the JSON of any kind.
+#[expect(
+    clippy::disallowed_types,
+    reason = "objects are stored as the JSON of any kind"
+)]
 fn decode<T: DeserializeOwned>(object: Value) -> Result<T, ClusterError> {
     serde_json::from_value(object).map_err(|e| ClusterError::Decode(e.to_string()))
 }
 
 /// The object called `name` in `items`, as JSON.
+///
+/// Edge: objects are stored as the JSON of any kind.
+#[expect(
+    clippy::disallowed_types,
+    reason = "objects are stored as the JSON of any kind"
+)]
 fn find<T>(items: &[T], name: &str) -> Result<Option<Value>, ClusterError>
 where
-    T: Metadata<Ty = ObjectMeta> + Serialize,
+    T: kube::Resource + Serialize,
 {
     items
         .iter()
-        .find(|o| o.metadata().name.as_deref() == Some(name))
+        .find(|o| o.meta().name.as_deref() == Some(name))
         .map(json)
         .transpose()
 }
@@ -1458,14 +2086,19 @@ fn creates_namespace(request: &WriteRequest) -> bool {
     request.target.kind == "Namespace" && matches!(request.body, WriteBody::Create(_))
 }
 
+/// Edge: objects are stored as the JSON of any kind.
+#[expect(
+    clippy::disallowed_types,
+    reason = "objects are stored as the JSON of any kind"
+)]
 fn put<T>(items: &mut Vec<T>, name: &str, object: Value) -> Result<(), ClusterError>
 where
-    T: Metadata<Ty = ObjectMeta> + DeserializeOwned,
+    T: kube::Resource + DeserializeOwned,
 {
     let object: T = decode(object)?;
     match items
         .iter_mut()
-        .find(|o| o.metadata().name.as_deref() == Some(name))
+        .find(|o| o.meta().name.as_deref() == Some(name))
     {
         Some(slot) => *slot = object,
         None => items.push(object),
@@ -1475,9 +2108,16 @@ where
 
 /// A new object as kube-apiserver stores it: in the target's namespace, with generation 1 for
 /// the kinds that keep one; refused (`400`) when its kind's schema does not know a field.
+///
+/// Edge: the body is an object of any kind.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the body is an object of any kind"
+)]
 fn created(target: &ObjectTarget, body: &Value) -> Result<Value, ClusterError> {
     if let Some(field) = unknown_field(&target.kind, body) {
-        return Err(ClusterError::Status(KubernetesStatus::new(
+        return Err(ClusterError::Status(Status::new(
             400,
             "BadRequest",
             format!(
@@ -1499,47 +2139,83 @@ fn created(target: &ObjectTarget, body: &Value) -> Result<Value, ClusterError> {
     Ok(object)
 }
 
-/// A written Secret's `stringData`, kept as its values for [`Cluster::reveal_secret`].
-fn keep_string_data(state: &mut State, target: &ObjectTarget, object: &Value) {
+/// `object` as a write answers it: a Secret without its values, as [`crate::write`] decodes one.
+///
+/// Edge: the object is of any kind.
+#[expect(clippy::disallowed_types, reason = "the object is of any kind")]
+fn answered(target: &ObjectTarget, object: Value) -> Result<Value, ClusterError> {
+    if target.kind != "Secret" {
+        return Ok(object);
+    }
+    let decode = |e: serde_json::Error| ClusterError::Decode(e.to_string());
+    let bytes = serde_json::to_vec(&object).map_err(decode)?;
+    serde_json::to_value(crate::secrets::one(&bytes)?).map_err(decode)
+}
+
+/// `secret` with its `stringData` merged into `data`, as kube-apiserver stores and answers a
+/// Secret [k8s-secret]: a key in both takes the `stringData` value.
+///
+/// [k8s-secret]: https://kubernetes.io/docs/reference/kubernetes-api/config-and-storage-resources/secret-v1/
+///
+/// Edge: the Secret arrives as written, of any shape.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the Secret arrives as written, of any shape"
+)]
+fn folded(secret: Value) -> Result<Value, ClusterError> {
+    let decode = |e: serde_json::Error| ClusterError::Decode(e.to_string());
+    let mut typed: Secret = serde_json::from_value(secret).map_err(decode)?;
+    if let Some(string_data) = typed.string_data.take() {
+        typed.data.get_or_insert_default().extend(
+            string_data
+                .into_iter()
+                .map(|(k, v)| (k, k8s_openapi::ByteString(v.into_bytes()))),
+        );
+    }
+    serde_json::to_value(typed).map_err(decode)
+}
+
+/// A written Secret's `data`, kept as its values for [`Cluster::reveal_secret`].
+///
+/// Edge: the object is of any kind; only a Secret is read.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the object is of any kind; only a Secret is read"
+)]
+fn keep_values(state: &mut State, target: &ObjectTarget, object: &Value) {
     let values: BTreeMap<String, Vec<u8>> = object
-        .get("stringData")
-        .and_then(Value::as_object)
+        .get("data")
+        .cloned()
+        .and_then(|d| serde_json::from_value::<BTreeMap<String, k8s_openapi::ByteString>>(d).ok())
         .into_iter()
         .flatten()
-        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.as_bytes().to_vec())))
+        .map(|(k, v)| (k, v.0))
         .collect();
-    if !values.is_empty() {
-        state
-            .secret_values
-            .insert(format!("{}/{}", target.namespace, target.name), values);
+    let key = format!("{}/{}", target.namespace, target.name);
+    if values.is_empty() {
+        state.secret_values.remove(&key);
+    } else {
+        state.secret_values.insert(key, values);
     }
 }
 
 /// `current` after the JSON Patch `operations`, with the next generation when its `spec`
 /// changed; `422` when an operation fails or the result has a field its kind does not know.
+///
+/// Edge: the object is of any kind, and the patch a JSON Patch.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the object is of any kind, and the patch a JSON Patch"
+)]
 fn patched(
     target: &ObjectTarget,
     current: &Value,
     operations: &Value,
 ) -> Result<Value, ClusterError> {
     let operations = operations.as_array().map_or(&[][..], Vec::as_slice);
-    if target.kind == "Secret" {
-        // The values are not here to patch; only what a plan tests of the metadata is checked.
-        let tests: Vec<Value> = operations
-            .iter()
-            .filter(|op| {
-                op.get("op").and_then(Value::as_str) == Some("test")
-                    && op
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .is_some_and(|p| p.starts_with("/metadata/"))
-            })
-            .cloned()
-            .collect();
-        return apply_patch(current, &tests).map_err(|_dropped_by_kube_apiserver| not_applied());
-    }
-    let mut object =
-        apply_patch(current, operations).map_err(|_dropped_by_kube_apiserver| not_applied())?;
+    let mut object = apply_patch(current, operations)?;
     if let Some(field) = unknown_field(&target.kind, &object) {
         return Err(invalid(&field));
     }
@@ -1552,15 +2228,223 @@ fn patched(
     Ok(object)
 }
 
+/// A field of an object that a field manager owns: the manager, and the field's keys from the
+/// object's root.
+type OwnedField = (String, Vec<String>);
+
+/// The fields that `body` sets with another value than `current` holds and that another manager
+/// than `manager` owns, from `current`'s `metadata.managedFields`: a server-side apply without
+/// `force` fails on them [k8s-ssa-conflicts]. Only the fields of mappings (`f:`) are compared, not
+/// the items of lists.
+///
+/// [k8s-ssa-conflicts]: https://kubernetes.io/docs/reference/using-api/server-side-apply/#conflicts
+#[expect(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "fieldsV1 is a trie of field paths with no schema, over an object of any kind"
+)]
+fn owned_elsewhere(current: &Value, body: &Value, manager: &str) -> Vec<OwnedField> {
+    fn leaves(fields: &Value, path: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+        let Some(fields) = fields.as_object() else {
+            return;
+        };
+        let children: Vec<_> = fields
+            .iter()
+            .filter_map(|(key, child)| Some((key.strip_prefix("f:")?, child)))
+            .collect();
+        if !path.is_empty() && children.is_empty() && fields.keys().all(|k| k == ".") {
+            out.push(path.clone());
+        }
+        for (key, child) in children {
+            path.push(key.to_owned());
+            leaves(child, path, out);
+            path.pop();
+        }
+    }
+    let at = |object: &Value, path: &[String]| {
+        path.iter()
+            .try_fold(object, |value, key| value.get(key))
+            .cloned()
+    };
+    let entries = current
+        .pointer("/metadata/managedFields")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut taken = Vec::new();
+    for entry in entries {
+        let Some(owner) = entry.get("manager").and_then(Value::as_str) else {
+            continue;
+        };
+        if owner == manager {
+            continue;
+        }
+        let mut paths = Vec::new();
+        if let Some(fields) = entry.get("fieldsV1") {
+            leaves(fields, &mut Vec::new(), &mut paths);
+        }
+        for path in paths {
+            let wanted = at(body, &path);
+            if wanted.is_some() && wanted != at(current, &path) {
+                taken.push((owner.to_owned(), path));
+            }
+        }
+    }
+    taken
+}
+
+/// kube-apiserver's answer to a server-side apply that conflicts with other managers: `409
+/// Conflict` with one `FieldManagerConflict` cause per field [k8s-conflict-error].
+///
+/// [k8s-conflict-error]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apimachinery/pkg/util/managedfields/internal/conflict.go
+fn apply_conflict(taken: &[OwnedField]) -> ClusterError {
+    let causes = taken
+        .iter()
+        .map(|(manager, path)| StatusCause {
+            reason: "FieldManagerConflict".to_owned(),
+            message: format!("conflict with {manager:?}"),
+            field: path.iter().flat_map(|key| [".", key.as_str()]).collect(),
+        })
+        .collect();
+    ClusterError::Status(
+        Status::new(
+            409,
+            "Conflict",
+            format!("Apply failed with {} conflicts", taken.len()),
+        )
+        .with_details(StatusDetails {
+            causes,
+            ..StatusDetails::default()
+        }),
+    )
+}
+
+/// Records in `object`'s `metadata.managedFields` that `manager` wrote `body` with `operation`
+/// (`Apply`, or `Update` for a create): the manager owns the fields it sets, and no others
+/// [k8s-ssa-managers]. Only the fields of mappings (`f:`) are recorded; a list is one field.
+///
+/// [k8s-ssa-managers]: https://kubernetes.io/docs/reference/using-api/server-side-apply/#field-management
+#[expect(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "fieldsV1 is a trie of field paths with no schema, over an object of any kind"
+)]
+fn own(object: &mut Value, manager: &str, operation: &str, body: &Value) {
+    /// The fields of `value`; a mapping is its fields, and an empty one has none.
+    fn fields(value: &Value) -> Value {
+        let map = value.as_object().into_iter().flatten();
+        Value::Object(
+            map.map(|(key, child)| (format!("f:{key}"), child, fields(child)))
+                .filter(|(_, child, fields)| !child.is_object() || fields != &json!({}))
+                .map(|(key, _, fields)| (key, fields))
+                .collect(),
+        )
+    }
+    let mut set = body.clone();
+    if let Some(map) = set.as_object_mut() {
+        map.remove("apiVersion");
+        map.remove("kind");
+    }
+    if let Some(metadata) = set.get_mut("metadata").and_then(Value::as_object_mut) {
+        for key in [
+            "name",
+            "namespace",
+            "managedFields",
+            "resourceVersion",
+            "uid",
+        ] {
+            metadata.remove(key);
+        }
+    }
+    let entry = json!({
+        "manager": manager,
+        "operation": operation,
+        "fieldsType": "FieldsV1",
+        "fieldsV1": fields(&set),
+    });
+    let Some(metadata) = object.get_mut("metadata").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let entries = metadata
+        .entry("managedFields")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(entries) = entries.as_array_mut() {
+        entries.retain(|e| {
+            e.get("manager").and_then(Value::as_str) != Some(manager)
+                || e.get("operation").and_then(Value::as_str) != Some(operation)
+        });
+        entries.push(entry);
+    }
+}
+
+/// Takes the `taken` fields from the managers that owned them, as a forced apply does.
+#[expect(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "fieldsV1 is a trie of field paths with no schema, over an object of any kind"
+)]
+fn release(object: &mut Value, taken: &[OwnedField]) {
+    /// Removes `path` from `fields`, and a mapping it leaves empty; true when `fields` is empty
+    /// after.
+    fn remove(fields: &mut Value, path: &[String]) -> bool {
+        let Some(map) = fields.as_object_mut() else {
+            return false;
+        };
+        if let Some((first, rest)) = path.split_first() {
+            let key = format!("f:{first}");
+            if rest.is_empty() || map.get_mut(&key).is_some_and(|child| remove(child, rest)) {
+                map.remove(&key);
+            }
+        }
+        map.is_empty()
+    }
+    let Some(entries) = object
+        .pointer_mut("/metadata/managedFields")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for (manager, path) in taken {
+        for entry in entries.iter_mut() {
+            if entry.get("manager").and_then(Value::as_str) == Some(manager)
+                && let Some(fields) = entry.get_mut("fieldsV1")
+            {
+                remove(fields, path);
+            }
+        }
+    }
+}
+
+/// `document` with the JSON Patch `operations` applied, all or nothing.
+///
+/// Edge: the object is of any kind, and the patch a JSON Patch.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the object is of any kind, and the patch a JSON Patch"
+)]
+fn apply_patch(document: &Value, operations: &[Value]) -> Result<Value, ClusterError> {
+    let patch: json_patch::Patch = serde_json::from_value(Value::Array(operations.to_vec()))
+        .map_err(|_malformed| not_applied())?;
+    let mut out = document.clone();
+    json_patch::patch(&mut out, &patch).map_err(|_dropped_by_kube_apiserver| not_applied())?;
+    Ok(out)
+}
+
 /// `current` with the ephemeral containers the JSON Patch `operations` make, as the
 /// `ephemeralcontainers` subresource keeps them [k8s-pod-strategy]: every other change is
 /// dropped, and `422` when the patch does not apply, a container already there changes or goes,
 /// or a new one has no image or a name another container of the pod has.
 ///
 /// [k8s-pod-strategy]: https://github.com/kubernetes/kubernetes/blob/master/pkg/registry/core/pod/strategy.go
+///
+/// Edge: the Pod is stored as JSON and the patch is a JSON Patch.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the Pod is stored as JSON and the patch is a JSON Patch"
+)]
 fn with_ephemeral_containers(current: &Value, operations: &Value) -> Result<Value, ClusterError> {
     let operations = operations.as_array().map_or(&[][..], Vec::as_slice);
-    let patched = apply_patch(current, operations).map_err(|_not_applied| not_applied())?;
+    let patched = apply_patch(current, operations)?;
     let list = |object: &Value, path: &str| -> Vec<Value> {
         object
             .pointer(path)
@@ -1612,6 +2496,13 @@ fn with_ephemeral_containers(current: &Value, operations: &Value) -> Result<Valu
 ///
 /// [k8s-delete-options]: https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/delete-options/
 /// [k8s-store]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go
+///
+/// Edge: the object is of any kind, as stored.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the object is of any kind, as stored"
+)]
 fn check_preconditions(
     target: &ObjectTarget,
     current: &Value,
@@ -1631,7 +2522,7 @@ fn check_preconditions(
         if let Some(wanted) = wanted
             && *wanted != field(name)
         {
-            return Err(ClusterError::Status(KubernetesStatus::new(
+            return Err(ClusterError::Status(Status::new(
                 409,
                 "Conflict",
                 format!(
@@ -1653,7 +2544,7 @@ fn check_preconditions(
 ///
 /// [k8s-patch-handler]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go
 fn not_applied() -> ClusterError {
-    ClusterError::Status(KubernetesStatus::new(
+    ClusterError::Status(Status::new(
         422,
         "Invalid",
         "the server rejected our request due to an error in our request",
@@ -1665,10 +2556,16 @@ fn not_applied() -> ClusterError {
 ///
 /// [k8s-patch-handler]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go
 fn invalid(why: &str) -> ClusterError {
-    ClusterError::Status(KubernetesStatus {
-        names_invalid_field: true,
-        ..KubernetesStatus::new(422, "Invalid", why)
-    })
+    ClusterError::Status(
+        Status::new(422, "Invalid", why).with_details(StatusDetails {
+            causes: vec![StatusCause {
+                reason: zeabur_model::status::FIELD_VALUE_INVALID.to_owned(),
+                message: why.to_owned(),
+                field: String::new(),
+            }],
+            ..StatusDetails::default()
+        }),
+    )
 }
 
 /// The first field of `object` that the schema of `kind` does not know, as strict field
@@ -1677,11 +2574,21 @@ fn invalid(why: &str) -> ClusterError {
 ///
 /// The object is read into its k8s-openapi type, which drops unknown fields, and written back:
 /// a field that did not survive is unknown.
+///
+/// Edge: compares an object of any kind with what its type keeps.
+#[expect(
+    clippy::disallowed_types,
+    reason = "compares an object of any kind with what its type keeps"
+)]
 fn unknown_field(kind: &str, object: &Value) -> Option<String> {
+    /// Edge: the object as its type keeps it.
+    #[expect(clippy::disallowed_types, reason = "the object as its type keeps it")]
     fn through<T: DeserializeOwned + Serialize>(object: &Value) -> Result<Value, String> {
         let typed: T = serde_json::from_value(object.clone()).map_err(|e| e.to_string())?;
         serde_json::to_value(typed).map_err(|e| e.to_string())
     }
+    /// Edge: compares two objects of any kind.
+    #[expect(clippy::disallowed_types, reason = "compares two objects of any kind")]
     fn missing(sent: &Value, kept: &Value, path: &str) -> Option<String> {
         match (sent, kept) {
             (Value::Object(sent), Value::Object(kept)) => sent
@@ -1791,6 +2698,38 @@ mod tests {
         assert_eq!(
             cluster.serves("metrics.k8s.io/v1beta1").await,
             Ok(Some(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_typed_find_decodes_the_object_and_says_none_for_a_missing_one() {
+        use k8s_openapi::api::core::v1::ConfigMap;
+
+        use crate::ClusterExt as _;
+
+        let config_map: ConfigMap = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "settings", "namespace": "shop"},
+            "data": {"key": "value"}
+        }))
+        .unwrap();
+        let cluster = cluster();
+        cluster.update(|s| {
+            if let Some(objects) = s.objects.get_mut("shop") {
+                objects.config_maps.push(config_map);
+            }
+        });
+        let found = cluster
+            .find::<ConfigMap>(Some("shop"), "settings")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            found.data.unwrap().get("key").map(String::as_str),
+            Some("value")
+        );
+        assert_eq!(
+            cluster.find::<ConfigMap>(Some("shop"), "other").await,
+            Ok(None)
         );
     }
 }

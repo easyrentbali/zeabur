@@ -1,13 +1,9 @@
 //! `zeaburctl ui`: the web interface on this machine, acting with the person's kubeconfig.
 
-use std::net::{Ipv4Addr, SocketAddr};
 use std::process::ExitCode;
-use std::sync::Arc;
 
-use axum::Router;
-use zeabur_api::access::SingleCluster;
-use zeabur_api::local::{Access, guard};
-use zeabur_kube::{Cluster as _, UserClient};
+use zeabur_local::Settings;
+use zeabur_local::telemetry::{Connection, Local};
 
 use crate::output;
 
@@ -25,72 +21,58 @@ pub(crate) struct UiArgs {
     /// VictoriaMetrics).
     #[arg(long, env = "ZEABUR_METRICS_SERVICE")]
     metrics_service: Option<String>,
+    /// The log store log history is read from: a Service port serving VictoriaLogs' HTTP API, as
+    /// `namespace/name:port` (default: where Zeabur Catalog installs VictoriaLogs).
+    #[arg(long, env = "ZEABUR_LOGS_SERVICE")]
+    logs_service: Option<String>,
 }
 
-pub(crate) fn run(args: &UiArgs) -> ExitCode {
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            output::error(&format!("cannot start: {error}"));
+pub(crate) async fn run(args: &UiArgs) -> ExitCode {
+    let settings = match crate::in_process::settings(
+        args.metrics_service.as_deref(),
+        args.logs_service.as_deref(),
+    ) {
+        Ok(settings) => settings,
+        Err(message) => {
+            output::error(&message);
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(serve(args)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            output::error(&message);
-            ExitCode::FAILURE
-        }
+    let telemetry = crate::telemetry::local();
+    let served = serve(args, settings, &telemetry).await;
+    if let Err(message) = &served {
+        output::error(message);
+    }
+    telemetry.close().await;
+    if served.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
-async fn serve(args: &UiArgs) -> Result<(), String> {
-    let settings = crate::in_process::settings(args.metrics_service.as_deref())?;
-    let cluster = UserClient::from_kubeconfig(args.context.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
-    let identity = cluster
-        .whoami()
-        .await
-        .map_err(|e| e.into_problem("your identity").detail)?;
-
-    // Loopback only, on a port the system picks.
-    let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-        .await
-        .map_err(|e| format!("cannot listen on 127.0.0.1: {e}"))?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-    let access = Access::new(port).map_err(|e| e.to_string())?;
-    let url = access.launch_url();
-
-    let app = app(cluster, settings).layer(axum::middleware::from_fn_with_state(access, guard));
+async fn serve(args: &UiArgs, settings: Settings, telemetry: &Local) -> Result<(), String> {
+    let started = zeabur_local::start(args.context.as_deref(), settings, telemetry).await;
+    telemetry.connected(
+        started
+            .as_ref()
+            .map_or_else(zeabur_local::ServiceError::connection, |_| {
+                Connection::Connected
+            }),
+    );
+    let running = started.map_err(|e| e.to_string())?;
+    let url = running.url();
     output::info(&format!(
         "Zeabur is running on this machine as {}.\nOpen {url}\nPress Ctrl-C to stop.",
-        identity.username
+        running.username()
     ));
     if !args.no_browser {
-        open_browser(&url);
+        open_browser(url);
     }
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            if tokio::signal::ctrl_c().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())
-}
-
-/// The API, acting as the person whose kubeconfig this is, and the web interface.
-fn app(cluster: UserClient, settings: zeabur_api::Settings) -> Router {
-    let router =
-        zeabur_api::router_with_settings(Arc::new(SingleCluster(Arc::new(cluster))), settings);
-    #[cfg(feature = "ui")]
-    let router =
-        router.fallback_service(zeabur_ui::router_for(zeabur_ui::assets(), zeabur_ui::CSP));
-    router
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    running.stop().await.map_err(|e| e.to_string())
 }
 
 /// Opens `url` in the default browser; failing that, the printed link is enough.

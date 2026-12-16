@@ -1,7 +1,18 @@
 # Old path: new path, both without .md. Add a line when a published page moves or is removed.
-install: get-started/install
-installer/README: get-started/quickstart
-installer/configuration: reference/installer-configuration
-installer/how-it-works: reference/installer
+install: install/existing-cluster
+installer/README: index
+installer/configuration: index
+installer/how-it-works: index
 architecture: reference/architecture
 releases: reference/releases
+get-started/advanced-install: index
+get-started/personal: index
+get-started/install: install/existing-cluster
+get-started/upgrade: upgrade/steps
+get-started/upgrade-notes: upgrade/notes
+install/config-file: index
+install/personal: index
+reference/installer: index
+reference/installer-configuration: index
+get-started/ai-agent: install/agent
+get-started/quickstart: index

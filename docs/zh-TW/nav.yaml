@@ -1,13 +1,22 @@
 - group: get-started
   label: 開始使用
   pages:
-    quickstart: 在一台伺服器安裝 Zeabur
-    advanced-install: 用設定檔和指令安裝
-    personal: 自己用：在小機器上安裝
-    install: 把 Zeabur 裝進既有叢集
-    upgrade: 升級 Zeabur
+    from-zeabur-com: 從 Zeabur 搬家到自己的主機
+    from-other-platforms: 從 Railway、Render、Heroku 或 Fly.io 搬家到自己的主機
     first-project: 部署第一個服務
-    how-it-works: Zeabur 如何管理服務
+    how-it-works: Zeabur 開源版如何管理服務
+- group: install
+  label: 安裝方式
+  pages:
+    agent: 交給 Agent 安裝或搬家
+    one-command: 用 Zeatend 安裝
+    existing-cluster: 把 Zeabur 開源版裝進既有叢集
+    desktop: Zeabur Desktop：在自己的電腦開啟叢集
+- group: upgrade
+  label: 升級
+  pages:
+    steps: 升級 Zeabur 開源版
+    notes: 升級須知
 - group: deploy
   label: 部署服務
   pages:
@@ -19,15 +28,18 @@
     databases: 建立、備份與還原資料庫
     object-storage: 建立 S3 物件儲存與儲存貯體
     cron-jobs: 依排程執行服務指令
+    from-outside: 從自己的電腦或 CI 連線
 - group: configure
   label: 調整服務設定
   pages:
     projects: 建立與管理專案
     service-settings: 調整副本、資源與健康檢查
     restart-rollback: 重新啟動、回滾與暫停服務
+    image-updates: 自動更新映像檔
     variables: 設定環境變數
     domains: 加上公開網域與 HTTPS
     dns: 設定 DNS 紀錄
+    dns-load-balancing: 用 Bunny DNS 把流量分給多台伺服器
     networking: 服務之間的連線與對外連接埠
     ip-limits: 限制能連入和連出的 IP
     maintenance: 顯示維護與錯誤頁面
@@ -52,14 +64,13 @@
   label: 參考
   pages:
     zeaburctl: zeaburctl
-    installer-configuration: Installer 設定
-    installer: Installer 指令
     permissions: 權限
+    api-tokens: API 權杖
     architecture: 架構
     releases: 發行檔與驗證
     security: 安全性
     telemetry: 體驗計畫
 - group: leave
-  label: 移除 Zeabur
+  label: 移除 Zeabur 開源版
   pages:
-    uninstall: 移除 Zeabur，保留服務
+    uninstall: 移除 Zeabur 開源版，保留服務

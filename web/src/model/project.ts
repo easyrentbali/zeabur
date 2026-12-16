@@ -1,13 +1,11 @@
 import type { Schemas } from "@/api/client"
+import { rules } from "@/api/rules"
 import { kubeAmount } from "@/lib/amount"
-import { roleYaml } from "@/model/rbac"
-import { bytesOf } from "@/model/volume-edit"
-import { countsHealth, healthRank } from "@/model/service"
+import { textProblem } from "@/model/rules"
+import { parseQuantity } from "@/lib/amount"
+import { healthRank } from "@/model/service"
 
 export type ProjectIconName = Schemas.ProjectIcon
-
-/** The project label (zeabur-core `LABEL_PROJECT`). */
-const PROJECT_LABEL = "zeabur.com/project"
 
 /** In the picker's order (zeabur-model `ProjectIcon::ALL`). */
 export const projectIcons: readonly ProjectIconName[] = [
@@ -46,41 +44,48 @@ export function projectMention(
   return title === name ? { title } : { title, namespace: name }
 }
 
+/** Leaves out the projects whose contents kube-apiserver refused to the person. */
+export const readable = (items: readonly Schemas.ProjectSummary[]) =>
+  items.filter((p) => p.read !== "refused")
+
+/** The namespaces that are not projects, without the ones kube-apiserver refuses to adopt. */
 export function otherNamespaces(
   items: readonly Schemas.ProjectSummary[],
   showSystem: boolean,
 ): { name: string; icon?: ProjectIconName | null; adoptable: boolean }[] {
   return items
-    .filter((p) => !p.adopted && (showSystem || !p.system))
+    .filter((p) => !p.adopted && !p.canAdopt?.denied && (showSystem || !p.system))
     .map((p) => ({ name: p.name, icon: p.icon, adoptable: !p.system }))
+}
+
+/** Every namespace that is not a project, if there is one, is refused to adopt. */
+export function mayAdoptNone(items: readonly Schemas.ProjectSummary[]) {
+  const others = items.filter((p) => !p.adopted && !p.system)
+  return others.length > 0 && others.every((p) => p.canAdopt?.denied === true)
 }
 
 /** `unknown` offers it: the plan's dry run decides. */
 export const mayChange = (namespace: Pick<Schemas.ProjectNamespace, "canChange">) =>
-  namespace.canChange !== "denied"
+  !namespace.canChange.denied
 
 export const mayAdopt = (namespace: Pick<Schemas.ProjectNamespace, "canAdopt">) =>
-  namespace.canAdopt !== "denied"
-
-/** zeabur-model `kernel::MANAGE_VERB`: what the chart's admission policy asks for before a label change. */
-const MANAGE_VERB = "zeabur-manage"
+  !namespace.canAdopt.denied
 
 export const namespaceOps = new Set<Schemas.Change["op"]>([
   "adopt",
   "unadopt",
   "deleteProject",
+  "forceDeleteProject",
   "details",
   "buildLimits",
+  "warnRestricted",
   "createProject",
 ])
-
-const QUANTITY = /^\+?(\d+\.?\d*|\.\d+)(n|u|m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei|[eE][+-]?\d+)?$/
 
 /** Whether Builder takes it as a build limit: a Kubernetes quantity above zero (zeabur-model
  * `is_build_quantity`). */
 export function isBuildQuantity(value: string): boolean {
-  const text = value.trim()
-  return QUANTITY.test(text) && /[1-9]/.test(text.replace(/[eE][+-]?\d+$/, ""))
+  return (parseQuantity(value) ?? 0) > 0
 }
 
 export type BuildLimit = "buildMemory" | "buildCpu"
@@ -108,7 +113,7 @@ export function buildLimitProblem(
   if (text === "") return undefined
   if (!isBuildQuantity(text)) return "invalid"
   if (kind === "buildMemory") {
-    const bytes = bytesOf(text)
+    const bytes = parseQuantity(text)
     const max = namespace.maxBuildMemoryBytes
     return bytes !== undefined && max != null && bytes > max ? "tooLarge" : undefined
   }
@@ -130,46 +135,18 @@ export function buildLimitsChange(values: {
   }
 }
 
-/** zeabur-model `DISPLAY_NAME_MAX`. */
-export const DISPLAY_NAME_MAX = 64
-const NAMESPACE_MAX = 63
-const DNS_LABEL = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/
+export const DISPLAY_NAME_MAX = rules["Change.createProject.displayName"].maxLength
 
-/** Why a new project's name won't do, as zeabur-plan's `createProject` would refuse it. */
+/** Why a new project's name won't do, by the rule the server describes; the server refuses the
+ * names Kubernetes keeps for itself. */
 export function newProjectProblem(
   name: string,
   taken: readonly string[],
-): "empty" | "long" | "invalid" | "system" | "taken" | undefined {
+): "empty" | "long" | "invalid" | "taken" | undefined {
   if (name === "") return "empty"
-  if (name.length > NAMESPACE_MAX) return "long"
-  if (!DNS_LABEL.test(name)) return "invalid"
-  if (name.startsWith("kube-")) return "system"
+  const problem = textProblem(name, rules.ProjectName)
+  if (problem) return problem
   return taken.includes(name) ? "taken" : undefined
-}
-
-export function kubectlLabel(namespace: string): { adopt: string; unadopt: string } {
-  return {
-    adopt: `kubectl label namespace ${namespace} ${PROJECT_LABEL}=true`,
-    unadopt: `kubectl label namespace ${namespace} ${PROJECT_LABEL}-`,
-  }
-}
-
-/** RBAC cannot narrow a patch to some labels, so this also covers the namespace's other labels
- * (https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources), unless
- * the chart's admission policy guards them; `manage` lets it past the policy. */
-export function patchRole(namespace: string, user: string, manage: boolean): string {
-  return roleYaml({
-    name: `zeabur-project-${namespace}`,
-    rules: [
-      {
-        apiGroup: "",
-        resources: ["namespaces"],
-        resourceNames: [namespace],
-        verbs: manage ? ["get", "patch", MANAGE_VERB] : ["get", "patch"],
-      },
-    ],
-    username: user,
-  })
 }
 
 type ProjectSummary = Schemas.ProjectSummary
@@ -187,8 +164,10 @@ export function matchesProject(project: ProjectSummary, hosts: string[], needle:
     .includes(needle)
 }
 
-const healthOrder = (p: ProjectSummary) =>
-  p.health ? healthRank[countsHealth(p.health)] : healthRank.ok
+/** Its worst service's place in the health order; a project not read this time sorts with the
+ * ones that need a look. */
+export const projectRank = (p: ProjectSummary) =>
+  p.read === "failed" ? healthRank.warn : p.health ? healthRank[p.health.worst] : healthRank.ok
 const named = (p: ProjectSummary) => p.displayName ?? p.name
 
 /** Failing first, or by name; `descending` turns the order around, ties stay by name. */
@@ -200,7 +179,35 @@ export function compareProjects(
 ): number {
   const sign = descending ? -1 : 1
   if (sort === "health") {
-    return sign * (healthOrder(a) - healthOrder(b)) || named(a).localeCompare(named(b))
+    return sign * (projectRank(a) - projectRank(b)) || named(a).localeCompare(named(b))
   }
   return sign * named(a).localeCompare(named(b))
+}
+
+/** The parts of a project's Settings, each named by what it is for. */
+export type ProjectPart =
+  | "project"
+  | "builds"
+  | "connections"
+  | "backups"
+  | "notifications"
+  | "services"
+  | "danger"
+
+/** The parts shown: a project not shown in Zeabur has only its details; the danger zone,
+ * last, only where removing or deleting it is possible. */
+export function projectPartsOf(
+  namespace: Pick<Schemas.ProjectNamespace, "adopted" | "system" | "deleting">,
+  has: { network: boolean; backups: boolean },
+): ProjectPart[] {
+  if (!namespace.adopted) return ["project"]
+  return [
+    "project",
+    "builds",
+    ...(has.network ? (["connections"] as const) : []),
+    ...(has.backups ? (["backups"] as const) : []),
+    "notifications",
+    "services",
+    ...(namespace.system || namespace.deleting ? [] : (["danger"] as const)),
+  ]
 }

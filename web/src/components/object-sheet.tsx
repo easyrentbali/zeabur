@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query"
 import GitBranchIcon from "~icons/ph/git-branch"
 import XIcon from "~icons/ph/x"
 
-import { objectQuery, type ObjectAddress } from "@/api/queries"
+import { objectQuery, projectQuery, type ObjectAddress } from "@/api/queries"
 import { DescribeYaml } from "@/components/describe-yaml"
 import { ObjectOverview } from "@/components/object-overview"
 import { LoadingRows } from "@/components/page"
@@ -20,6 +20,24 @@ import {
 import { YamlView } from "@/components/yaml-view"
 import { useT } from "@/i18n"
 import { kindName } from "@/i18n/kind-name"
+import { controlledBy } from "@/model/owners"
+import { serviceOfPod, type Service } from "@/model/service"
+
+/** For a pod of a service, the controller that starts a new one after a delete. */
+function useReplacedBy(project: string, address: ObjectAddress): string | undefined {
+  const isPod = (address.resource === "pods" || address.resource === "Pod") && address.group === ""
+  const services = useQuery({ ...projectQuery(project), enabled: isPod }).data?.services
+  const controller = isPod && services ? serviceOfPod(services, address.name) : undefined
+  return controller ? `${controller.kind} ${controller.name}` : undefined
+}
+
+/** The workloads the object controls, from the project document's owner references. */
+function useControls(project: string, id: string | undefined): Service[] {
+  // Owned Jobs included: they are what an owner such as a K8up `Backup` runs.
+  const document = useQuery({ ...projectQuery(project), select: undefined }).data
+  if (!document || !id) return []
+  return controlledBy(document.services, document.owners ?? [], id)
+}
 
 export function ObjectSheet({
   project,
@@ -33,6 +51,8 @@ export function ObjectSheet({
   const t = useT()
   const object = useQuery(objectQuery(project, address, { poll: true }))
   const kind = object.data?.origin.kind
+  const replacedBy = useReplacedBy(project, address)
+  const controls = useControls(project, object.data?.id)
   return (
     <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
       <DialogContent variant="panel">
@@ -86,6 +106,8 @@ export function ObjectSheet({
                   address={address}
                   kind={object.data.origin.kind}
                   status={object.data.status}
+                  failed={object.data.failedCondition}
+                  controls={controls}
                 />
               }
               yaml={
@@ -94,7 +116,9 @@ export function ObjectSheet({
                   address={address}
                   yaml={object.data.yaml}
                   managedBy={object.data.provenance.tool}
+                  can={{ edit: object.data.canEdit, delete: object.data.canDelete }}
                   kind={kind}
+                  note={replacedBy ? t("yaml.podReplaced", replacedBy) : undefined}
                   onDeleted={onClose}
                 />
               }

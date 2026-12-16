@@ -1,52 +1,55 @@
 import { useQuery } from "@tanstack/react-query"
-import { Link } from "@tanstack/react-router"
 import { useState } from "react"
 import ArchiveIcon from "~icons/ph/archive"
 import ArrowSquareOutIcon from "~icons/ph/arrow-square-out"
+import CaretRightIcon from "~icons/ph/caret-right"
 import WarningIcon from "~icons/ph/warning"
 
 import type { Schemas } from "@/api/client"
 import { namespaceQuery } from "@/api/queries"
-import { BackupDetails, CoverageRow, RunRow, useBackups } from "@/components/backups"
-import { FormField } from "@/components/form-field"
+import * as zeabur from "@/api/zeabur"
+import { CoverageRow, ObjectName, POINTS_SHOWN, PointList, useBackups } from "@/components/backups"
+import { OpenComponentButton } from "@/components/component-installs"
+import { FormField, NumberInput } from "@/components/form-field"
 import { GateTip, useGate } from "@/components/gate"
 import { PlanDrawer, ReviewFooter, ReviewForm } from "@/components/plan/plan-drawer"
-import { usePlanner, usePlanStep } from "@/components/plan/planner"
-import { FrequencyField, S3Fields } from "@/components/s3-fields"
+import { type PlanAsk, usePlanner, usePlanStep } from "@/components/plan/planner"
+import { Problem } from "@/components/problem"
+import { BackupTimeField, S3Fields } from "@/components/s3-fields"
 import { Schedule } from "@/components/schedule"
 import { VolumeRestore } from "@/components/volume-restore"
 import { type Translate, useT } from "@/i18n"
 import {
-  backUpVolumeNow,
   backupUser,
   type BackupUser,
+  k8upOf,
   k8upState,
   labelable,
   newVolumeTarget,
-  runsOf,
   scheduleOf,
   ownSchedule,
-  scheduleVolumeBackups,
-  stopVolumeBackups,
+  volumeBackupForm,
   volumeTargetProblems,
   type VolumeTarget,
 } from "@/model/volume-backups"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 import { Button } from "@zeabur-oss/design-system/components/button"
-import { Input } from "@zeabur-oss/design-system/components/input"
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@zeabur-oss/design-system/components/collapsible"
 
 type ProjectBackups = Schemas.ProjectBackups
 type Service = Schemas.Service
 
 const userNote = (t: Translate, user: BackupUser) =>
-  user.root
+  user.type === "root"
     ? t("backups.volume.root")
-    : user.user === undefined
+    : user.user == null
       ? t("backups.volume.imageUser")
       : t("backups.volume.user", user.user)
 
-const K8UP_COMPONENT = "volume-backup/k8up"
-const RUNS_SHOWN = 5
 const BACKUP_COMMAND = "https://docs.k8up.io/k8up/2.16/how-tos/application-aware-backups.html"
 
 /** The backups of a service's volumes, with K8up's schedule and on-demand backup per volume. */
@@ -66,12 +69,11 @@ export function VolumeBackups({
   const data = useBackups(project).data
   if (!data || claims.length === 0) return null
   const state = k8upState(data)
+  const k8up = k8upOf(data)?.component
   const rows = data.coverage.filter(
     (c) => c.target.kind === "volume" && claims.includes(c.target.name),
   )
-  const runs = data.runs
-    .filter((r) => claims.some((c) => runsOf(data, c).includes(r)))
-    .slice(0, RUNS_SHOWN)
+  const inProject = rows.some((r) => r.scheduledBy.some((s) => s.startsWith("velero:")))
   return (
     <section aria-labelledby="storage-backups" className="flex flex-col">
       <h2 id="storage-backups" className="mb-1 flex items-baseline gap-1.5 text-sm font-medium">
@@ -89,32 +91,27 @@ export function VolumeBackups({
           />
         ))}
       </ul>
+      {inProject ? (
+        <p className="border-t border-rule py-2.5 type-meta text-muted-foreground">
+          {t("backups.volume.inProject")}
+        </p>
+      ) : null}
       {state === "not-installed" ? (
         <p className="border-t border-rule py-2.5 type-meta text-muted-foreground">
           {t("backups.volume.notInstalled")}
-          {t("common.gap")}
-          <Link
-            to="/cluster/components"
-            search={{ component: K8UP_COMPONENT }}
-            className="text-foreground hover:underline"
-          >
-            {t("backups.volume.openK8up")}
-          </Link>
+          {k8up ? (
+            <>
+              {t("common.gap")}
+              <OpenComponentButton id={k8up.id} className="text-foreground hover:underline">
+                {t("backups.volume.openK8up")}
+              </OpenComponentButton>
+            </>
+          ) : null}
         </p>
       ) : state === "refused" ? (
         <p className="border-t border-rule py-2.5 type-meta text-muted-foreground">
           {t("backups.refused", "k8up")}
         </p>
-      ) : null}
-      {runs.length > 0 ? (
-        <>
-          <h3 className="mt-4 mb-1 type-meta text-muted-foreground">{t("backups.volume.runs")}</h3>
-          <ul className="flex flex-col">
-            {runs.map((r) => (
-              <RunRow key={`${r.provider}:${r.name}`} run={r} />
-            ))}
-          </ul>
-        </>
       ) : null}
       {claims
         .filter((c) => scheduleOf(data, c))
@@ -127,10 +124,12 @@ export function VolumeBackups({
             mount={mounts?.[c]}
           />
         ))}
-      <BackupDetails data={data} />
     </section>
   )
 }
+
+/** Plans the changes the server builds. */
+type Ask = (request: Promise<Schemas.Draft>, plan: Omit<PlanAsk, "changes">) => void
 
 function ClaimRow({
   project,
@@ -149,6 +148,12 @@ function ClaimRow({
   const claim = coverage.target.name
   const schedule = scheduleOf(data, claim)
   const from = data.keysFrom[`${claim}-backup`]
+  const planner = usePlanner(project)
+  const [failure, setFailure] = useState<unknown>(undefined)
+  const ask: Ask = (request, plan) => {
+    setFailure(undefined)
+    void request.then(({ changes }) => planner.plan({ ...plan, changes })).catch(setFailure)
+  }
   const keeps = Object.entries(schedule?.retention ?? {})
     .filter(([, n]) => n > 0)
     .map(([period, n]) => t(`backups.volume.keep.${period}` as "backups.volume.keep.last", n))
@@ -158,93 +163,75 @@ function ClaimRow({
       {keeps.length > 0
         ? `${t("common.sep")}${t("backups.volume.keeps", t("common.list", keeps))}`
         : ""}
-      {t("common.sep")}
-      {schedule.provider}
-      {from ? `${t("common.sep")}${t("s3d.from", from)}` : ""}
     </>
   ) : undefined
   const action = schedule ? (
-    <span className="flex items-center gap-1.5">
-      <BackUpNow project={project} claim={claim} schedule={schedule} />
-      {ownSchedule(schedule, claim) ? (
-        <StopBackups project={project} claim={claim} schedule={schedule} />
-      ) : null}
-    </span>
+    <ScheduleActions project={project} claim={claim} schedule={schedule} ask={ask} />
   ) : installed ? (
     <SetUpBackups project={project} claim={claim} user={user} />
   ) : null
-  return <CoverageRow coverage={coverage} detail={detail} action={action} />
-}
-
-function BackUpNow({
-  project,
-  claim,
-  schedule,
-}: {
-  project: string
-  claim: string
-  schedule: Schemas.BackupSchedule
-}) {
-  const t = useT()
-  const planner = usePlanner(project)
-  const gate = useGate(project, "backUpVolumes")
-  if (!schedule.runNow) return null
   return (
     <>
-      <GateTip gate={gate}>
-        <Button
-          variant="outline"
-          size="xs"
-          onClick={() =>
-            planner.plan({
-              title: t("backups.volume.planNow", claim),
-              changes: backUpVolumeNow(schedule, claim, new Date()),
-            })
-          }
-        >
-          <ArchiveIcon aria-hidden="true" data-icon="inline-start" />
-          {t("db.backup.now")}
-        </Button>
-      </GateTip>
+      <CoverageRow coverage={coverage} detail={detail} action={action} />
+      {failure ? <Problem error={failure} /> : null}
+      <PointList points={coverage.points.slice(0, POINTS_SHOWN)} />
+      {schedule ? <ScheduleSettings schedule={schedule} from={from} /> : null}
       {planner.dialog}
     </>
   )
 }
 
-function StopBackups({
+function ScheduleActions({
   project,
   claim,
   schedule,
+  ask,
 }: {
   project: string
   claim: string
   schedule: Schemas.BackupSchedule
+  ask: Ask
 }) {
   const t = useT()
-  const planner = usePlanner(project)
   const gate = useGate(project, "backUpVolumes")
   return (
-    <>
-      <GateTip gate={gate}>
-        <Button
-          variant="ghost"
-          size="xs"
-          onClick={() =>
-            planner.plan({
-              title: t("backups.volume.planStop", claim),
-              changes: stopVolumeBackups(schedule),
-              summary: {
-                lines: [t("backups.volume.stopSaid", claim, `${claim}-backup`)],
-                action: t("backups.volume.stop"),
-              },
-            })
-          }
-        >
-          {t("backups.volume.stop")}
-        </Button>
-      </GateTip>
-      {planner.dialog}
-    </>
+    <span className="flex items-center gap-1.5">
+      {schedule.error ? null : (
+        <GateTip gate={gate}>
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() =>
+              ask(zeabur.planVolumeBackupNow(project, claim), {
+                title: t("backups.volume.planNow", claim),
+              })
+            }
+          >
+            <ArchiveIcon aria-hidden="true" data-icon="inline-start" />
+            {t("db.backup.now")}
+          </Button>
+        </GateTip>
+      )}
+      {ownSchedule(schedule, claim) ? (
+        <GateTip gate={gate}>
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() =>
+              ask(zeabur.planStopVolumeBackups(project, claim), {
+                title: t("backups.volume.planStop", claim),
+                summary: {
+                  lines: [t("backups.volume.stopSaid", claim, `${claim}-backup`)],
+                  action: t("backups.volume.stop"),
+                },
+              })
+            }
+          >
+            {t("backups.volume.stop")}
+          </Button>
+        </GateTip>
+      ) : null}
+    </span>
   )
 }
 
@@ -298,9 +285,10 @@ function ScheduleDrawer({
   const t = useT()
   const [target, setTarget] = useState<VolumeTarget>(newVolumeTarget)
   const [tried, setTried] = useState(false)
+  const [failure, setFailure] = useState<unknown>(undefined)
   const step = usePlanStep(project, onClose)
   const enforced = useQuery(namespaceQuery(project)).data?.podSecurity
-  const refused = user.root && enforced === "restricted"
+  const refused = user.type === "root" && enforced === "restricted"
   const problems = volumeTargetProblems(target)
   const set = (patch: Partial<VolumeTarget>) => setTarget((v) => ({ ...v, ...patch }))
   const errors = (problem: (typeof problems)[number]) =>
@@ -310,22 +298,16 @@ function ScheduleDrawer({
   const review = () => {
     setTried(true)
     if (refused || problems.length > 0) return
-    step.plan({
-      title: t("db.backup.plan", claim),
-      changes: scheduleVolumeBackups(project, claim, target, user),
-      notes: [t("backups.volume.password", `${claim}-backup`), userNote(t, user)],
-    })
+    const notes = [t("backups.volume.password", `${claim}-backup`), userNote(t, user)]
+    setFailure(undefined)
+    void zeabur
+      .planVolumeBackups(project, claim, volumeBackupForm(target, user))
+      .then(({ changes }) => step.plan({ title: t("db.backup.plan", claim), changes, notes }))
+      .catch(setFailure)
   }
-  const count = (key: "keepLast" | "keepDays" | "keepWeekly", label: string, max: number) => (
+  const count = (key: "keepLast" | "keepDays" | "keepWeekly", label: string) => (
     <FormField label={label} errors={key === "keepDays" ? errors("keep") : []}>
-      <Input
-        size="sm"
-        type="number"
-        min={key === "keepDays" ? 1 : 0}
-        max={max}
-        value={String(target[key])}
-        onChange={(event) => set({ [key]: Number(event.target.value) })}
-      />
+      <NumberInput size="sm" value={target[key]} onValue={(value) => set({ [key]: value })} />
     </FormField>
   )
   return (
@@ -380,12 +362,46 @@ function ScheduleDrawer({
           folder={`${project}/${claim}`}
           folderHint={t("backups.volume.folderHint", `${project}/${claim}`)}
         >
-          <FrequencyField value={target.frequency} onChange={(frequency) => set({ frequency })} />
-          {count("keepLast", t("backups.volume.keepLast"), 100)}
-          {count("keepDays", t("backups.volume.keepDaily"), 365)}
-          {count("keepWeekly", t("backups.volume.keepWeekly"), 520)}
+          <BackupTimeField value={target.time} onChange={(time) => set({ time })} />
+          {count("keepLast", t("backups.volume.keepLast"))}
+          {count("keepDays", t("backups.volume.keepDaily"))}
+          {count("keepWeekly", t("backups.volume.keepWeekly"))}
         </S3Fields>
+        {failure ? <Problem error={failure} /> : null}
       </ReviewForm>
     </PlanDrawer>
+  )
+}
+
+/** Where the schedule keeps the backups and what runs them, one disclosure away. */
+function ScheduleSettings({ schedule, from }: { schedule: Schemas.BackupSchedule; from?: string }) {
+  const t = useT()
+  return (
+    <Collapsible className="ml-3">
+      <CollapsibleTrigger variant="disclosure">
+        <CaretRightIcon aria-hidden="true" />
+        {t("backups.settings")}
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <ul className="flex flex-col gap-1 py-1.5 type-meta">
+          <li className="flex gap-4">
+            <span className="text-muted-foreground">{t("backups.settings.object")}</span>
+            <span className="min-w-0 truncate type-mono" translate="no">
+              <ObjectName link={schedule.object}>{schedule.name}</ObjectName>
+            </span>
+          </li>
+          <li className="flex gap-4">
+            <span className="text-muted-foreground">{t("backups.settings.provider")}</span>
+            <span translate="no">{schedule.provider}</span>
+          </li>
+          {from ? (
+            <li className="flex gap-4">
+              <span className="text-muted-foreground">{t("backups.settings.keys")}</span>
+              <span>{t("s3d.from", from)}</span>
+            </li>
+          ) : null}
+        </ul>
+      </CollapsibleContent>
+    </Collapsible>
   )
 }

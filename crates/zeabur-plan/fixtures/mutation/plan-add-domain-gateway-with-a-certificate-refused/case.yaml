@@ -6,6 +6,7 @@ params:
       kind: Gateway
       metadata: {namespace: gateway, name: public}
       spec:
+        gatewayClassName: traefik
         listeners:
           - name: https
             port: 443
@@ -16,6 +17,7 @@ params:
       kind: Gateway
       metadata: {namespace: gateway, name: internal}
       spec:
+        gatewayClassName: traefik
         listeners:
           - {name: http, port: 80, protocol: HTTP}
   request:
@@ -24,4 +26,4 @@ params:
         workload: {kind: Deployment, name: web}
         hostname: web.example.test
         parent: {namespace: gateway, name: public, sectionName: https}
-        certificate: {from: issuer, name: letsencrypt}
+        certificate: {type: issuer, name: letsencrypt}

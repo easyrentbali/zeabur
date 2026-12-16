@@ -1,6 +1,5 @@
 import type { Schemas } from "@/api/client"
 import type { Locale, Translate } from "@/i18n"
-import type { Messages } from "@/i18n/en"
 import {
   bounded,
   countRows,
@@ -12,23 +11,24 @@ import {
   type MountsOf,
   type OutcomeGroup,
 } from "@/components/plan/groups"
-import { plainAmount } from "@/lib/quantity"
+import { actionOfChange, rolling, sentenceOf } from "@/components/plan/ops"
 import { editCount, partOf } from "@/model/draft"
 import { problemText } from "@/model/problem"
-import { limitSentence } from "@/model/ip-limits"
-import { isolates, undoOf, type AccessChange, type PodsOf, type Reason } from "@/model/risk"
-import { imageTag } from "@/model/service"
+import { undoOf, type PodsOf } from "@/model/undo"
 
 type Change = Schemas.Change
 type WorkloadRef = Schemas.WorkloadRef
+type Reason = Schemas.RiskReason
 type Plan = Pick<Schemas.PlanResponse, "objects" | "impact" | "warnings"> & {
   preview?: Schemas.Preview
+  risk?: Schemas.Risk
 }
 
 const workloadKinds = new Set(["Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob"])
 
 /** A workload the plan creates starts its replicas; it replaces none. */
-const created = (o: Plan["objects"][number]) => o.write.type === "create"
+const created = (o: Plan["objects"][number]) =>
+  o.write.type === "create" || (o.write.type === "apply" && o.before == null)
 
 export function replaced(plan: Plan): WorkloadRef[] {
   return plan.objects
@@ -51,388 +51,25 @@ export function restartRuleApplies(plan: Plan): boolean {
       o.changes.some((c) => c.path.startsWith("spec.template.") && !c.path.endsWith("restartedAt")),
   )
   return (
-    own || plan.warnings.some((w) => w.code === "restartNeeded" || w.code === "reloaderRestarts")
+    own || plan.warnings.some((w) => w.type === "restartNeeded" || w.type === "reloaderRestarts")
   )
 }
 
 const same = (a: WorkloadRef, b: WorkloadRef) => a.kind === b.kind && a.name === b.name
 
-function rolling(t: Translate, workload: WorkloadRef, podsOf: PodsOf, restart: boolean): string {
-  const pods = podsOf(workload)
-  const ready = pods?.ready ?? 0
-  if (ready >= 2) return t("confirm.rolling", workload.name, ready)
-  if (ready === 1 || pods?.desired === 1)
-    return restart
-      ? t("confirm.restartSingle", workload.name)
-      : t("confirm.rollingSingle", workload.name)
-  return restart ? t("confirm.restartNone", workload.name) : t("confirm.rollingNone", workload.name)
-}
-
-/** The plan's field changes of one object. */
-const fieldsOf = (plan: Pick<Plan, "objects"> | undefined, kind: string, name: string) =>
-  plan?.objects.find((o) => o.target.kind === kind && o.target.name === name)?.changes ?? []
-
-/** Whether the plan's fields under an entry (`env[name=A]`, `data.A`) are all new. */
-function isNew(fields: readonly Schemas.FieldChange[], under: (path: string) => boolean): boolean {
-  const own = fields.filter((f) => under(f.path))
-  return own.length > 0 && own.every((f) => f.before === undefined || f.before === null)
-}
-
-const below = (path: string, entry: string) => path === entry || path.startsWith(`${entry}.`)
-
-/** Removed, added and changed names: the riskiest first. */
-function sorted<E extends { op: string }>(
-  edits: readonly E[],
-  nameOf: (edit: E) => string,
-  added: (name: string) => boolean,
-): [string[], string[], string[]] {
-  const removed = edits.filter((e) => e.op === "remove").map(nameOf)
-  const set = edits.filter((e) => e.op !== "remove").map(nameOf)
-  return [removed, set.filter(added), set.filter((n) => !added(n))]
-}
-
-const databases = new Set([
-  "clusters.postgresql.cnpg.io",
-  "perconaservermongodbs.psmdb.percona.com",
-])
-
-type PlainKey = { [K in keyof Messages]: Messages[K] extends string ? K : never }[keyof Messages]
-
-/** The sentence of a change that does not depend on its fields. */
-const plainSentence: Partial<Record<Change["op"], PlainKey>> = {
-  expandVolume: "confirm.noShrink",
-  edit: "confirm.yamlAsIs",
-  adopt: "confirm.adopt",
-  createProject: "confirm.createProject",
-  unadopt: "confirm.unadopt",
-  deleteProject: "confirm.deleteProject",
-  details: "confirm.details",
-  buildLimits: "confirm.buildLimits",
-  clusterTools: "confirm.clusterTools",
-}
-
-type VolumeChange = Extract<
-  Change,
-  { op: "addVolume" | "removeVolume" | "swapClaim" | "editMount" }
->
-
-function volumeSentence(t: Translate, change: VolumeChange): string {
-  if (change.op === "addVolume") return addVolumeSentence(t, change)
-  if (change.op === "removeVolume")
-    return t("confirm.removeVolume", change.workload.name, change.mountPath)
-  if (change.op === "swapClaim")
-    return t("confirm.swapClaim", change.workload.name, change.from, change.to)
-  return mountSentence(t, change)
-}
-
-function mountSentence(t: Translate, change: Extract<Change, { op: "editMount" }>): string {
-  const path = change.newMountPath ?? change.mountPath
-  const moved =
-    change.newMountPath && change.newMountPath !== change.mountPath
-      ? t("confirm.moveMount", change.workload.name, change.mountPath, change.newMountPath)
-      : undefined
-  const mode =
-    change.readOnly === true
-      ? t("confirm.readOnly", path, change.workload.name)
-      : change.readOnly === false
-        ? t("confirm.writable", path, change.workload.name)
-        : undefined
-  return t("common.sentences", [moved, mode]) || t("confirm.mount", change.workload.name)
-}
-
-function sentenceOf(
-  t: Translate,
-  change: Change,
-  podsOf: PodsOf,
-  plan?: Pick<Plan, "objects">,
-): string {
-  const list = (items: string[]) => (items.length > 0 ? t("common.list", items) : "")
-  const plain = plainSentence[change.op]
-  if (plain) return t(plain)
-  switch (change.op) {
-    case "restart":
-      return rolling(t, change.workload, podsOf, true)
-    case "env": {
-      const fields = fieldsOf(plan, change.workload.kind, change.workload.name)
-      const [removed, added, changed] = sorted(
-        change.changes,
-        (e) => e.name,
-        (name) => isNew(fields, (path) => path.includes(`.env[name=${name}]`)),
-      )
-      return t("confirm.env", list(removed), list(added), list(changed), change.workload.name)
-    }
-    case "data": {
-      const fields = fieldsOf(plan, change.kind, change.name)
-      const [removed, added, changed] = sorted(
-        change.changes,
-        (e) => e.key,
-        (key) =>
-          isNew(fields, (path) => below(path, `data.${key}`) || below(path, `stringData.${key}`)),
-      )
-      return t("confirm.data", list(removed), list(added), list(changed), change.kind, change.name)
-    }
-    case "addDomain":
-      return t("confirm.addDomain", change.hostname, change.workload.name)
-    case "renameDomain":
-      return t("confirm.renameDomain", change.from)
-    case "removeDomain":
-      return t("confirm.removeDomain", change.hostname)
-    case "rollback":
-      return t("confirm.rollback", change.revision)
-    case "addVolume":
-    case "removeVolume":
-    case "swapClaim":
-    case "editMount":
-      return volumeSentence(t, change)
-    case "probe":
-      return probeSentence(t, change.probe, change.set ?? undefined)
-    case "configReload":
-      return change.enabled
-        ? t("confirm.configReloadOn", change.workload.name)
-        : t("confirm.configReloadOff", change.workload.name)
-    case "securityProfile":
-      return change.profile === "restricted"
-        ? t("confirm.securityRestricted", change.workload.name)
-        : t("confirm.securityBaseline", change.workload.name)
-    case "image":
-      return t("confirm.image", change.workload.name, imageTag(change.image))
-    case "rebuild":
-      return t("confirm.rebuild", change.build)
-    case "autoUpdate":
-      return t(
-        change.enabled ? "confirm.autoUpdateOn" : "confirm.autoUpdateOff",
-        change.workload.name,
-      )
-    case "scale": {
-      if (change.replicas === 0) return t("confirm.scaleZero", change.workload.name)
-      const from = podsOf(change.workload)?.desired
-      return from === undefined
-        ? t("confirm.scaleTo", change.workload.name, change.replicas)
-        : t("confirm.scale", change.workload.name, from, change.replicas)
-    }
-    case "resources":
-      return resourcesSentence(
-        t,
-        change.requests ?? undefined,
-        change.limits ?? undefined,
-        fieldsOf(plan, change.workload.kind, change.workload.name),
-      )
-    case "create": {
-      const object = (change.object ?? {}) as { kind?: unknown; metadata?: { name?: unknown } }
-      const kind = typeof object.kind === "string" ? object.kind : ""
-      const name = typeof object.metadata?.name === "string" ? object.metadata.name : ""
-      return t("confirm.create", kind, name)
-    }
-    case "delete":
-      return databases.has(`${change.resource.resource}.${change.resource.group}`)
-        ? t("confirm.deleteDatabase", change.name)
-        : t("confirm.delete", change.name)
-    case "deployKey":
-      return t("confirm.deployKey", change.name)
-    case "debugContainer":
-      return t("confirm.debugContainer", change.pod)
-    default:
-      return accessSentence(t, change as Parameters<typeof accessSentence>[1])
+/** The pods as they are once the review's own scaling is done: it sets how many replicas run.
+ * A workload with no ready replica, or a strategy that stops the old replicas first (`Recreate`,
+ * `OnDelete`), keeps the pods as they are: the new count promises no replica that serves. */
+const afterScaling =
+  (podsOf: PodsOf, changes: readonly Change[], plan: Plan): PodsOf =>
+  (workload) => {
+    const pods = podsOf(workload)
+    const scale = changes.find((c) => c.op === "scale" && same(c.workload, workload))
+    const strategy = plan.preview?.rollouts.find((r) => same(r.workload, workload))?.strategy
+    const stops = strategy === "Recreate" || strategy === "OnDelete"
+    if (scale?.op !== "scale" || stops || !pods || pods.ready < 1) return pods
+    return { desired: scale.replicas, ready: Math.max(pods.ready, scale.replicas) }
   }
-}
-
-type ServiceChange =
-  | Extract<
-      Change,
-      {
-        op: "envImport" | "publicPort" | "buildOptions" | "labelVolume"
-      }
-    >
-  | UploadChange
-  | PagesChange
-  | LimitChange
-
-type UploadChange = Extract<Change, { op: "uploadToken" | "createUploadService" | "archiveDigest" }>
-
-type LimitChange = Extract<Change, { op: "ipAllow" | "egressLimit" }>
-
-type PagesChange = Extract<
-  Change,
-  {
-    op: "errorPageHtml" | "pageServer" | "template" | "errorPages" | "maintenance" | "copyS3Keys"
-  }
->
-
-/** An edit of a task reads as Pause or Resume when that is all it does. */
-function editTaskWords(t: Translate, change: Extract<Change, { op: "editTask" }>) {
-  const pauseOnly =
-    typeof change.paused === "boolean" &&
-    Object.entries(change).every(([k, v]) => ["op", "cronJob", "paused"].includes(k) || v == null)
-  if (!pauseOnly)
-    return { sentence: t("confirm.editTask", change.cronJob), action: t("action.saveSchedule") }
-  return change.paused
-    ? { sentence: t("confirm.pauseTask", change.cronJob), action: t("action.pause") }
-    : { sentence: t("confirm.resumeTask", change.cronJob), action: t("action.resume") }
-}
-
-const addVolumeSentence = (t: Translate, change: Extract<Change, { op: "addVolume" }>) =>
-  change.container
-    ? t(
-        "confirm.addVolumeIn",
-        plainAmount(t, change.volume.size, "bytes"),
-        change.workload.name,
-        change.container,
-      )
-    : t("confirm.addVolume", plainAmount(t, change.volume.size, "bytes"), change.workload.name)
-
-function accessSentence(t: Translate, change: AccessChange | ServiceChange): string {
-  switch (change.op) {
-    case "scheduleTask":
-      return t("confirm.scheduleTask", change.name, change.from.name)
-    case "runTask":
-      return t("confirm.runTask", change.cronJob)
-    case "editTask":
-      return editTaskWords(t, change).sentence
-    case "redirect":
-      return change.to
-        ? t("confirm.redirect", change.hostname, change.to)
-        : t("confirm.redirectOff", change.hostname)
-    case "basicAuth":
-      return change.user
-        ? t("confirm.basicAuth", change.route.name)
-        : t("confirm.basicAuthOff", change.route.name)
-    case "certificate":
-      return change.certificate.from === "own"
-        ? t("confirm.certificateOwn", change.hostname)
-        : t("confirm.certificateIssuer", change.hostname, change.certificate.name)
-    default:
-      return serviceSentence(t, change)
-  }
-}
-
-function serviceSentence(t: Translate, change: ServiceChange): string {
-  switch (change.op) {
-    case "envImport":
-      return change.remove
-        ? t("confirm.envImportOff", change.kind, change.name, change.workload.name)
-        : t("confirm.envImport", change.kind, change.name, change.workload.name)
-    case "publicPort":
-      return change.remove
-        ? t("confirm.publicPortOff", change.port, change.workload.name)
-        : t("confirm.publicPort", change.port, change.workload.name)
-    case "buildOptions":
-      return t("confirm.buildOptions", change.build)
-    case "labelVolume":
-      return t("confirm.labelVolume", change.claim)
-    default:
-      return uploadSentence(t, change)
-  }
-}
-
-function uploadSentence(t: Translate, change: UploadChange | LimitChange | PagesChange): string {
-  switch (change.op) {
-    case "createUploadService":
-      return t("confirm.createUploadService", change.name)
-    case "uploadToken":
-      return t("confirm.uploadToken", change.build)
-    case "archiveDigest":
-      return t("confirm.archiveDigest", change.build)
-    default:
-      return limitOrPagesSentence(t, change)
-  }
-}
-
-function limitOrPagesSentence(t: Translate, change: LimitChange | PagesChange): string {
-  return change.op === "ipAllow" || change.op === "egressLimit"
-    ? limitSentence(t, change)
-    : pagesSentence(t, change)
-}
-
-function limitOrPagesAction(t: Translate, change: LimitChange | PagesChange): string {
-  if (change.op !== "ipAllow" && change.op !== "egressLimit") return pagesAction(t, change)
-  return t(change.enabled ? "action.limitAddresses" : "action.removeLimit")
-}
-
-function pagesSentence(t: Translate, change: PagesChange): string {
-  switch (change.op) {
-    case "errorPageHtml":
-      return t("confirm.errorPageHtml")
-    case "pageServer":
-      return t("confirm.pageServer")
-    case "template":
-      return t("confirm.template", change.template)
-    case "errorPages":
-      return change.enabled
-        ? t("confirm.errorPages", change.route.name)
-        : t("confirm.errorPagesOff", change.route.name)
-    case "maintenance":
-      return change.enabled
-        ? t("confirm.maintenance", change.hostname)
-        : t("confirm.maintenanceOff", change.hostname)
-    case "copyS3Keys":
-      return t("confirm.copyS3Keys", secretName(change.object), change.destination)
-  }
-}
-
-/** Unset timings are Kubernetes' defaults
- * (https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/#configure-probes). */
-function probeSentence(
-  t: Translate,
-  probe: Schemas.ProbeKind,
-  set: Schemas.ProbeRequest | undefined,
-): string {
-  if (!set) return t(`confirm.probeRemoved.${probe}`)
-  const port = String(set.port ?? "")
-  const check =
-    set.handler === "HTTPGet"
-      ? t("confirm.check.http", port, set.path ?? "/")
-      : set.handler === "TCPSocket"
-        ? t("confirm.check.tcp", port)
-        : set.handler === "GRPC"
-          ? t("confirm.check.grpc", port)
-          : t("confirm.check.exec", (set.command ?? []).join(" "))
-  const period = set.periodSeconds ?? 10
-  const failures = set.failureThreshold ?? 3
-  return t(`confirm.probeSet.${probe}`, check, period, failures)
-}
-
-/** Each value set, with what it was ("0.1 cores → 0.25 cores"); one the change drops, as no longer set. */
-function resourcesSentence(
-  t: Translate,
-  requests: Record<string, string> = {},
-  limits: Record<string, string> = {},
-  fields: readonly Schemas.FieldChange[] = [],
-): string {
-  const labels: Record<string, [string, string]> = {
-    cpu: [t("form.cpuRequest"), t("form.cpuLimit")],
-    memory: [t("form.memoryRequest"), t("form.memoryLimit")],
-  }
-  const amount = (resource: string, raw: string) =>
-    plainAmount(t, raw, resource === "cpu" ? "cpu" : "bytes")
-  const before = (bound: string, resource: string) =>
-    fields.find((f) => f.path.endsWith(`.resources.${bound}.${resource}`))?.before ?? undefined
-  const pairs: [string, string][] = []
-  const shown = (bound: "requests" | "limits", values: Record<string, string>) => {
-    const index = bound === "requests" ? 0 : 1
-    for (const [resource, value] of Object.entries(values)) {
-      const was = before(bound, resource)
-      pairs.push([
-        labels[resource]?.[index] ?? resource,
-        was && was !== value
-          ? `${amount(resource, was)} → ${amount(resource, value)}`
-          : amount(resource, value),
-      ])
-    }
-    for (const field of fields) {
-      const match = new RegExp(`\\.resources\\.${bound}\\.([^.]+)$`).exec(field.path)
-      const resource = match?.[1]
-      if (!resource || resource in values || typeof field.after === "string") continue
-      if (typeof field.before !== "string") continue
-      pairs.push([
-        labels[resource]?.[index] ?? resource,
-        `${amount(resource, field.before)} → ${t("form.notSet")}`,
-      ])
-    }
-  }
-  shown("requests", requests)
-  shown("limits", limits)
-  return t("confirm.resources", pairs)
-}
 
 /** `undefined` where the sentence of what happens already says it. */
 const consequences: Record<Reason, ((t: Translate, service?: WorkloadRef) => string) | undefined> =
@@ -449,8 +86,14 @@ const consequences: Record<Reason, ((t: Translate, service?: WorkloadRef) => str
     deletes: undefined,
   }
 
-function consequence(t: Translate, reason: Reason, service?: WorkloadRef): string | undefined {
-  return consequences[reason]?.(t, service)
+/** The consequences the plan's risk reasons have beyond its lines, as one text. */
+function consequenceOf(
+  t: Translate,
+  risk: Schemas.Risk | undefined,
+  service?: WorkloadRef,
+): string | undefined {
+  const said = (risk?.reasons ?? []).flatMap((c) => consequences[c.reason]?.(t, service) ?? [])
+  return said.length > 0 ? t("common.sentences", said) : undefined
 }
 
 interface Fact {
@@ -491,7 +134,6 @@ export function describe(
   ask: Asked,
   plan: Plan,
   podsOf: PodsOf,
-  reasons: readonly Reason[] = [],
   mountsOf: MountsOf = () => [],
 ): Description {
   if (writtenCreates(ask.changes)) return describeWritten(t, ask, plan)
@@ -509,20 +151,17 @@ export function describe(
   const edits = fields.length > 0 ? fields : undefined
   const lines = sentencesOf(t, ask, plan, podsOf, !!outcomes, !!edits)
   const said = ask.changes.flatMap((c) => (c.op === "restart" ? [c.workload] : []))
-  const consequences = reasons
-    .map((r) => consequence(t, r, ask.service))
-    .filter((s): s is string => !!s)
   if (edits && ask.service) said.push(ask.service)
   lines.push(...terminalLines(t, plan))
   if (ask.changes.some((c) => c.op === "rollback") && hasWarning(plan, "configNotRolledBack"))
     lines.push(t("confirm.notRolledBack"))
   for (const workload of replaced(plan))
     if (!said.some((w) => same(w, workload))) {
-      lines.push(rolling(t, workload, podsOf, false))
+      lines.push(rolling(t, workload, afterScaling(podsOf, ask.changes, plan), false))
       said.push(workload)
     }
   for (const change of ask.changes) if (change.op === "scale") said.push(change.workload)
-  const waiting = plan.warnings.flatMap((w) => (w.code === "restartNeeded" ? w.workloads : []))
+  const waiting = plan.warnings.flatMap((w) => (w.type === "restartNeeded" ? w.workloads : []))
   said.push(...waiting)
   const data = ask.changes.find((c) => c.op === "data")
   const dataName = data?.op === "data" ? data.name : undefined
@@ -536,10 +175,10 @@ export function describe(
             : t("confirm.keepsOld", names, waiting.length),
       ),
     )
-  const reloader = plan.warnings.find((w) => w.code === "reloaderRestarts")
-  const reloaded = reloader?.code === "reloaderRestarts" ? reloader.workloads : []
+  const reloader = plan.warnings.find((w) => w.type === "reloaderRestarts")
+  const reloaded = reloader?.type === "reloaderRestarts" ? reloader.workloads : []
   said.push(...reloaded)
-  if (reloader?.code === "reloaderRestarts")
+  if (reloader?.type === "reloaderRestarts")
     lines.push(
       named(
         reloaded.map((w) => w.name),
@@ -571,21 +210,23 @@ export function describe(
       ),
     )
   return {
-    consequence: consequences.length > 0 ? t("common.sentences", consequences) : undefined,
-    risk: ask.changes.length > 1 ? riskOf(t, reasons, ask, podsOf, named) : undefined,
+    consequence: consequenceOf(t, plan.risk, ask.service),
+    risk: riskOf(t, plan.risk, ask, named),
     lines,
     more,
-    action: actionOf(t, ask),
+    action: actionOf(t, ask, plan.risk),
     said,
     cost: costOf(t, ask, plan, podsOf, mountsOf),
     facts: outcomes
-      ? outcomeFacts(t, outcomes, plan)
+      ? outcomeFacts(t, outcomes)
       : edits
         ? editFacts(t, edits, ask, plan, podsOf)
         : undefined,
     edits,
     outcomes,
-    removalsSaid: ask.changes.every((c) => c.op === "configReload") || undefined,
+    removalsSaid:
+      ask.changes.every((c) => c.op === "configReload" || c.op === "forceDeleteProject") ||
+      undefined,
   }
 }
 
@@ -649,25 +290,18 @@ const risks: Record<
 /** What several high-risk changes put at risk, one sentence per reason. */
 function riskOf(
   t: Translate,
-  reasons: readonly Reason[],
+  risk: Schemas.Risk | undefined,
   ask: Asked,
-  podsOf: PodsOf,
   named: Named,
 ): string | undefined {
-  const sentences = reasons.map((reason) => {
+  if (ask.changes.length < 2) return undefined
+  const sentences = (risk?.reasons ?? []).map(({ reason, workloads = [] }) => {
+    const names = workloads.map((w) => w.name)
     switch (reason) {
-      case "fewPods": {
-        const few = ask.changes.flatMap((c) =>
-          c.op === "restart" && (podsOf(c.workload)?.ready ?? 0) < 2 ? [c.workload.name] : [],
-        )
-        return named(few, (names) => t("risk.fewPods", names, few.length))
-      }
-      case "scaleToZero": {
-        const stopped = ask.changes.flatMap((c) =>
-          c.op === "scale" && c.replicas === 0 ? [c.workload.name] : [],
-        )
-        return named(stopped, (names) => t("risk.scaleToZero", names, stopped.length))
-      }
+      case "fewPods":
+        return named(names, (list) => t("risk.fewPods", list, names.length))
+      case "scaleToZero":
+        return named(names, (list) => t("risk.scaleToZero", list, names.length))
       default:
         return risks[reason](t, ask)
     }
@@ -699,45 +333,11 @@ function costOf(
   return parts.length > 0 ? t("common.sentences", parts) : undefined
 }
 
-/** What happens when the new pods do not fit, and how to make room; undefined when they fit. */
-export function shortfall(
-  t: Translate,
-  preview: Schemas.Preview,
-): { cost: string; fix: string } | undefined {
-  const { fit } = preview
-  if (fit.status !== "blocked") return undefined
-  const blockers = fit.blockers ?? []
-  const quota = blockers.some((b) => b.kind === "quota")
-  const nodes = blockers.some((b) => b.kind === "node")
-  const down = preview.rollouts
-    .filter(
-      (r) =>
-        r.actions.includes("start") ||
-        (r.actions.includes("roll") && r.downtime) ||
-        (r.actions.includes("scale") && r.fromReplicas === 0),
-    )
-    .map((r) => r.workload.name)
-  const names = bounded(t, down).text
-  return {
-    cost: quota
-      ? t("plan.short.quota", names, down.length)
-      : t("plan.short.nodes", names, down.length),
-    fix: t("plan.short.fix", quota, nodes),
-  }
-}
-
-function fitFact(t: Translate, plan: Plan): Fact[] {
-  return plan.preview?.fit.status === "fits" ? [{ text: t("plan.fact.fits"), tone: "ok" }] : []
-}
-
-function outcomeFacts(t: Translate, groups: readonly OutcomeGroup[], plan: Plan): Fact[] {
-  return [
-    ...groups.map((g): Fact => ({
-      text: t(`plan.outcome.${g.outcome}.count`, g.rows.length),
-      tone: g.outcome === "up" || g.outcome === "starts" ? undefined : "warn",
-    })),
-    ...fitFact(t, plan),
-  ]
+function outcomeFacts(t: Translate, groups: readonly OutcomeGroup[]): Fact[] {
+  return groups.map((g): Fact => ({
+    text: t(`plan.outcome.${g.outcome}.count`, g.rows.length),
+    tone: g.outcome === "up" || g.outcome === "starts" ? undefined : "warn",
+  }))
 }
 
 function editFacts(
@@ -770,7 +370,7 @@ function editFacts(
           ? { text: t("plan.fact.stops"), tone: "warn" }
           : { text: t("plan.fact.staysUp") },
     )
-  return [...facts, ...fitFact(t, plan)]
+  return facts
 }
 
 const minutes = (seconds: number) => Math.max(1, Math.ceil(seconds / 60))
@@ -778,7 +378,7 @@ const minutes = (seconds: number) => Math.max(1, Math.ceil(seconds / 60))
 /** What a debug container or tools pod plan means for the person, in sentences. */
 export function terminalLines(t: Translate, plan: Pick<Plan, "warnings">): string[] {
   return plan.warnings.flatMap((w) => {
-    switch (w.code) {
+    switch (w.type) {
       case "debugContainerStays":
         return [t("confirm.debugStays")]
       case "debugContainerReused":
@@ -801,8 +401,8 @@ export function terminalLines(t: Translate, plan: Pick<Plan, "warnings">): strin
   })
 }
 
-function hasWarning(plan: Plan, code: Schemas.PlanWarning["code"]): boolean {
-  return plan.warnings.some((w) => w.code === code)
+function hasWarning(plan: Plan, code: Schemas.PlanWarning["type"]): boolean {
+  return plan.warnings.some((w) => w.type === code)
 }
 
 /** The undo toast's title: the one change's sentence, or what the many do, counted. */
@@ -824,101 +424,23 @@ const storageOps = new Set<Change["op"]>([
   "swapClaim",
 ])
 
-// A deploy key and copied S3 keys open into the create of a Secret: a form that sends one still
-// creates.
+// Copied S3 keys and a new service open into creates: a form that sends one still creates.
 const opOf = (change: Change): Change["op"] =>
-  change.op === "deployKey" || change.op === "copyS3Keys" || change.op === "createUploadService"
+  change.op === "copyS3Keys" ||
+  change.op === "createBuiltService" ||
+  change.op === "createImageService"
     ? "create"
     : change.op
 
-const secretName = (object: unknown): string => {
-  const meta = (object as { metadata?: { name?: unknown } }).metadata
-  return typeof meta?.name === "string" ? meta.name : ""
-}
-
-/** The confirm button, the same whether a form, YAML or a drawer asked (`docs/internal/wording.md`). */
-/** The button of a change that does not depend on its fields. */
-const plainAction: Partial<Record<Change["op"], PlainKey>> = {
-  env: "action.saveVariables",
-  data: "action.saveValues",
-  addDomain: "action.addDomain",
-  renameDomain: "action.renameDomain",
-  removeDomain: "action.removeDomain",
-  addVolume: "action.addVolume",
-  editMount: "action.saveMount",
-  removeVolume: "action.removeVolume",
-  swapClaim: "action.swapClaim",
-  probe: "action.saveHealthChecks",
-  image: "action.deploy",
-  rebuild: "action.rebuild",
-  resources: "action.saveResources",
-  edit: "action.saveYaml",
-  delete: "action.delete",
-  adopt: "action.adopt",
-  createProject: "action.create",
-  deployKey: "action.create",
-  unadopt: "action.unadopt",
-  deleteProject: "action.deleteProject",
-  details: "action.saveDetails",
-  buildLimits: "action.saveBuildLimits",
-  debugContainer: "action.openDebugTerminal",
-  clusterTools: "action.openToolsTerminal",
-}
-
-export function actionOf(t: Translate, ask: Asked): string {
+/** The button's words; `risk` is the plan's, which tells an isolating policy from one that
+ * lets traffic in. */
+export function actionOf(t: Translate, ask: Asked, risk?: Schemas.Risk): string {
   const [change] = ask.changes
   if (!change) return t("plan.apply")
   if (ask.summary) return ask.summary.action
   const many = manyAction(t, ask.changes)
   if (many) return many
-  const plain = plainAction[change.op]
-  if (plain) return t(plain)
-  return oneAction(t, change, ask.changes)
-}
-
-function scaleAction(t: Translate, replicas: number, changes: readonly Change[]): string {
-  const count = changes.length
-  if (changes.every((c) => c.op === "scale" && c.replicas === 0))
-    return count > 1 ? t("action.pauseMany", count) : t("action.pause")
-  return count > 1 ? t("action.scaleMany", count) : t("action.scale", replicas)
-}
-
-function createAction(t: Translate, object: unknown): string {
-  if ((object as { kind?: unknown } | null)?.kind !== "NetworkPolicy") return t("action.create")
-  return isolates(object) ? t("action.isolate") : t("action.allow")
-}
-
-/** The button of one kind of change whose words depend on it. */
-function oneAction(t: Translate, change: Change, changes: readonly Change[]): string {
-  const count = changes.length
-  switch (change.op) {
-    case "restart":
-      return count > 1 ? t("action.restartMany", count) : t("action.restart")
-    case "configReload":
-      return change.enabled ? t("action.turnOn") : t("action.turnOff")
-    case "rollback":
-      return t("action.rollback", change.revision)
-    case "expandVolume":
-      return t("action.grow", plainAmount(t, change.size, "bytes"))
-    case "scale":
-      return scaleAction(t, change.replicas, changes)
-    case "create":
-      return createAction(t, change.object)
-    default:
-      return switchAction(t, change)
-  }
-}
-
-/** The button of a change that turns a setting on or off, or makes it strict. */
-function switchAction(t: Translate, change: Change): string {
-  switch (change.op) {
-    case "autoUpdate":
-      return t(change.enabled ? "action.autoUpdateOn" : "action.autoUpdateOff")
-    case "securityProfile":
-      return change.profile === "restricted" ? t("action.makeStrict") : t("action.makeCompatible")
-    default:
-      return accessAction(t, change as Parameters<typeof accessAction>[1])
-  }
+  return actionOfChange(t, change, ask.changes, risk)
 }
 
 /** The button for changes of more than one kind, or for only creates or only storage. */
@@ -929,69 +451,6 @@ function manyAction(t: Translate, changes: readonly Change[]): string | undefine
   if (count > 1 && [...ops].every((op) => storageOps.has(op))) return t("action.saveVolumes")
   if (ops.size > 1) return t("action.applyMany", editCount(changes))
   return undefined
-}
-
-function accessAction(t: Translate, change: AccessChange | ServiceChange): string {
-  switch (change.op) {
-    case "scheduleTask":
-      return t("action.create")
-    case "runTask":
-      return t("tasks.runNow")
-    case "editTask":
-      return editTaskWords(t, change).action
-    case "redirect":
-      return change.to ? t("action.redirect") : t("action.stopRedirect")
-    case "basicAuth":
-      return change.user ? t("action.askPassword") : t("action.stopPassword")
-    case "certificate":
-      return t("action.useCertificate")
-    default:
-      return serviceAction(t, change)
-  }
-}
-
-function serviceAction(t: Translate, change: ServiceChange): string {
-  switch (change.op) {
-    case "envImport":
-      return t("action.saveVariables")
-    case "publicPort":
-      return change.remove ? t("action.closePort") : t("action.openPort")
-    case "buildOptions":
-      return t("action.saveBuildOptions")
-    case "labelVolume":
-      return t("action.save")
-    default:
-      return uploadAction(t, change)
-  }
-}
-
-function uploadAction(t: Translate, change: UploadChange | LimitChange | PagesChange): string {
-  switch (change.op) {
-    case "createUploadService":
-      return t("action.create")
-    case "uploadToken":
-    case "archiveDigest":
-      return t("action.upload")
-    default:
-      return limitOrPagesAction(t, change)
-  }
-}
-
-function pagesAction(t: Translate, change: PagesChange): string {
-  switch (change.op) {
-    case "errorPageHtml":
-      return t("action.savePages")
-    case "pageServer":
-      return t("action.create")
-    case "template":
-      return t("action.deploy")
-    case "errorPages":
-      return change.enabled ? t("action.showErrorPages") : t("action.hideErrorPages")
-    case "maintenance":
-      return change.enabled ? t("action.startMaintenance") : t("action.endMaintenance")
-    case "copyS3Keys":
-      return t("action.create")
-  }
 }
 
 export interface Failure {
@@ -1014,7 +473,7 @@ export function failureOf(t: Translate, locale: Locale, problem: Schemas.Problem
   return {
     title: text.headline,
     description: t("common.sentences", [text.why, text.fix]),
-    review: problem.kind === "conflict" || problem.kind === "plan-expired",
+    review: problem.kind === "changed" || problem.kind === "plan-expired",
   }
 }
 
@@ -1023,7 +482,7 @@ export function failureOf(t: Translate, locale: Locale, problem: Schemas.Problem
  * (the default of a dynamically provisioned volume), and when an admin can still recover it. */
 export function claimDataSaid(
   t: Translate,
-  warning: Extract<Schemas.PlanWarning, { code: "claimDataMayBeLost" }>,
+  warning: Extract<Schemas.PlanWarning, { type: "claimDataMayBeLost" }>,
 ): { text: string; kept: boolean } {
   switch (warning.reclaimPolicy) {
     case "Retain":

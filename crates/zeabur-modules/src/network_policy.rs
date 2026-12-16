@@ -18,18 +18,29 @@
 //! - A connection from one service to another needs both: the caller's egress and the callee's
 //!   ingress.
 //!
-//! Ports are not resolved: a peer a rule admits on some ports only is [`Access::Limited`], never
-//! guessed allowed or blocked for one port.
+//! - A rule's `ports` list is matched against the port a connection arrives on at the destination
+//!   pod. A port is a number, or a name that the destination pod's container port of that name
+//!   resolves; `endPort` closes a range of numbers; the protocol defaults to `TCP` [k8s-netpol].
+//! - A caller reaches a callee through a Kubernetes Service, whose `targetPort` (a number or a
+//!   container port name) is the port the pod receives [k8s-service-port]. Each Service port of the
+//!   callee is checked, and the answer is [`Access::Allowed`] when the policies admit all of them,
+//!   [`Access::Blocked`] when they admit none, and [`Access::Limited`] for some. When the ports are
+//!   not known (no Service selects the callee, or a named `targetPort` matches no container port),
+//!   a rule that lists ports gives [`Access::Limited`].
+//! - A `namespaceSelector` (`matchLabels` and `matchExpressions`) is matched against the labels of
+//!   the namespace objects Zeabur could read as the person. A namespace it could not read is
+//!   matched only through the labels known without reading it (see below), and a selector on any
+//!   other label gives [`Access::Limited`], never "allowed".
 //!
 //! # What is assumed
 //!
 //! - Namespaces carry the label `kubernetes.io/metadata.name` set to their name, which the API
-//!   server has added to every namespace since Kubernetes 1.21 [k8s-ns-label]; other namespace
-//!   labels are not read, so a `namespaceSelector` on another label is [`Access::Limited`].
+//!   server has added to every namespace since Kubernetes 1.21 [k8s-ns-label]; it is the one label
+//!   taken for granted when a namespace could not be read.
 //! - The ingress controller is Traefik, pods labelled `app.kubernetes.io/name: traefik`, in one of
-//!   two namespaces: `kube-system` (k3s's packaged Traefik [k3s-traefik]) or `traefik`, which
-//!   zeabur-installer labels [`PLATFORM_LABEL`]. The project cannot see which one, so when the two
-//!   give different answers, the ingress controller is [`Access::Limited`].
+//!   two namespaces: `kube-system` (k3s's packaged Traefik [k3s-traefik]) or `traefik`, labelled
+//!   [`PLATFORM_LABEL`]. The project cannot see which one, so when the two give different answers,
+//!   the ingress controller is [`Access::Limited`].
 //! - Cluster DNS runs in `kube-system`, pods labelled `k8s-app: kube-dns`, port 53 [k8s-dns].
 //!
 //! # What is not known
@@ -40,6 +51,7 @@
 //! `--disable-network-policy` [k3s-netpol]. Clients say so wherever they show reachability.
 //!
 //! [k8s-netpol]: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+//! [k8s-service-port]: https://kubernetes.io/docs/concepts/services-networking/service/#field-spec-ports
 //! [k8s-ns-label]: https://kubernetes.io/docs/reference/labels-annotations-taints/#kubernetes-io-metadata-name
 //! [k3s-traefik]: https://docs.k3s.io/networking/networking-services#traefik-ingress-controller
 //! [k3s-netpol]: https://docs.k3s.io/networking/basic-network-options#embedded-network-policy-controller
@@ -47,20 +59,25 @@
 
 use std::collections::BTreeMap;
 
-use k8s_openapi::api::networking::v1::{NetworkPolicy, NetworkPolicyPeer, NetworkPolicyPort};
-use serde::Serialize;
-use serde_json::{Value, json};
+use k8s_openapi::api::core::v1::Namespace;
+use k8s_openapi::api::networking::v1::{
+    NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
+    NetworkPolicyPort, NetworkPolicySpec,
+};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use zeabur_kube::DynamicObject;
 use zeabur_model::adapters::selector::{is_empty, matches};
 use zeabur_model::kernel::isolation::{PLATFORM_LABEL, PROJECT_POLICY, project_policy};
-use zeabur_model::{Citation, Fix, FixKind, Gap, Message, Origin, Severity, WorkloadKind};
+use zeabur_model::{Citation, Fix, FixKind, Gap, Message, ObjectReference, Severity, WorkloadKind};
 
-use crate::{Finding, Module, Read};
+use crate::{Module, Read};
 
 /// The module.
 pub static MODULE: Module = Module {
     id: "network-policy",
+    component: None,
     capability: "network-policy",
     reads: &[NETWORK_POLICIES],
     http: &[],
@@ -77,17 +94,50 @@ pub const NETWORK_POLICIES: Read = Read {
 /// The namespace label the API server sets to the namespace's name.
 pub const NAMESPACE_NAME_LABEL: &str = "kubernetes.io/metadata.name";
 
-/// One service of the project, as reachability sees it: its pods' labels.
+/// A port of a pod: a number, or the name of a container port.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortRef {
+    /// A port number.
+    Number(i32),
+    /// The name of a container port.
+    Name(String),
+}
+
+/// A container port of a pod template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerPort {
+    /// Its name, when it has one.
+    pub name: Option<String>,
+    /// Its number.
+    pub number: i32,
+    /// `TCP`, `UDP` or `SCTP`.
+    pub protocol: String,
+}
+
+/// A port of a Kubernetes Service that selects the pods: where it sends traffic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceTarget {
+    /// The Service's `targetPort`: a number, or a container port name.
+    pub target: PortRef,
+    /// `TCP`, `UDP` or `SCTP`.
+    pub protocol: String,
+}
+
+/// One service of the project, as reachability sees it: its pods' labels and ports.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Workload {
     /// Its id, `projects/<p>/services/<kind>/<name>`.
     pub id: String,
     /// Its pod template's labels.
     pub labels: BTreeMap<String, String>,
+    /// The container ports its pod template declares.
+    pub container_ports: Vec<ContainerPort>,
+    /// The ports of the Services that select its pods; empty when none does.
+    pub service_targets: Vec<ServiceTarget>,
 }
 
 /// How far a peer may reach.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(as = NetworkPolicyAccess)]
 pub enum Access {
@@ -114,7 +164,7 @@ impl Access {
 }
 
 /// One service's reachability.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(as = NetworkPolicyService)]
 pub struct ServiceReachability {
@@ -136,10 +186,14 @@ pub struct ServiceReachability {
     pub to_dns: Access,
     /// Addresses outside the cluster's pods.
     pub to_outside: Access,
+    /// The address ranges Zeabur's egress limit lets its pods reach; absent when no such limit
+    /// selects them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_limit: Option<Vec<String>>,
 }
 
 /// A service and how far it may reach another.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(as = NetworkPolicyPeer)]
 pub struct Peer {
@@ -155,7 +209,7 @@ pub struct Peer {
 
 /// A connection the project shows (inferred from configuration), and whether the policies let it
 /// through.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(as = NetworkPolicyConnection)]
 pub struct Connection {
@@ -170,7 +224,7 @@ pub struct Connection {
 }
 
 /// The project's reachability.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(as = NetworkPolicyReachability)]
 pub struct Reachability {
@@ -187,7 +241,7 @@ pub struct Reachability {
 }
 
 /// A namespace that a policy lets reach every pod of the project.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(as = NetworkPolicyAllowedNamespace)]
 pub struct AllowedNamespace {
@@ -256,26 +310,28 @@ pub struct Input<'a> {
     /// Its services.
     pub workloads: &'a [Workload],
     /// Its NetworkPolicy objects.
-    pub policies: &'a [DynamicObject],
+    pub policies: &'a [NetworkPolicy],
     /// The connections to check, `(from, to)` by service id.
     pub connections: &'a [(String, String)],
+    /// The namespaces the person could read, for `namespaceSelector`.
+    pub namespaces: &'a [Namespace],
 }
 
 /// A pod somewhere, as a rule's peer: its namespace's name and, where known, its labels.
 struct Pod<'a> {
     namespace: &'a str,
-    /// The namespace has [`PLATFORM_LABEL`]; `None`: not known.
+    /// The namespace has [`PLATFORM_LABEL`]; `None`: not known. Used when `namespace_labels` is
+    /// `None`.
     platform: Option<bool>,
+    /// The labels of the namespace as read; `None`: it was not read.
+    namespace_labels: Option<BTreeMap<String, String>>,
     /// `None`: any labels (unknown).
     labels: Option<&'a BTreeMap<String, String>>,
 }
 
-/// Parses the objects that are `NetworkPolicy` objects, sorted by name; others are skipped.
-fn policies(objects: &[DynamicObject]) -> Vec<NetworkPolicy> {
-    let mut out: Vec<NetworkPolicy> = objects
-        .iter()
-        .filter_map(|o| o.clone().try_parse().ok())
-        .collect();
+/// The policies sorted by name.
+fn policies(objects: &[NetworkPolicy]) -> Vec<NetworkPolicy> {
+    let mut out = objects.to_vec();
     out.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
     out
 }
@@ -328,6 +384,13 @@ fn peer_access(peers: Option<&Vec<NetworkPolicyPeer>>, namespace: &str, pod: &Po
                     Access::Limited
                 }
             }
+            Some(selector) if pod.namespace_labels.is_some() => {
+                let mut labels = pod.namespace_labels.clone().unwrap_or_default();
+                labels
+                    .entry(NAMESPACE_NAME_LABEL.to_owned())
+                    .or_insert_with(|| pod.namespace.to_owned());
+                Access::from(matches(selector, &labels))
+            }
             Some(selector) => {
                 let mut labels =
                     BTreeMap::from([(NAMESPACE_NAME_LABEL.to_owned(), pod.namespace.to_owned())]);
@@ -378,58 +441,194 @@ impl From<bool> for Access {
     }
 }
 
-/// Whether a rule's ports cover every port (`Allowed`) or some (`Limited`); `dns` asks for port
-/// 53 instead.
-fn port_access(ports: Option<&Vec<NetworkPolicyPort>>, dns: bool) -> Access {
+/// A port a connection arrives on at the destination pod.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    number: i32,
+    protocol: String,
+    /// The names of the destination pod's container ports with this number and protocol.
+    names: Vec<String>,
+}
+
+/// The ports a rule's `ports` are checked against.
+#[derive(Clone, Copy)]
+enum Dest<'a> {
+    /// Not known: a rule that lists ports gives [`Access::Limited`].
+    Unknown,
+    /// The ports of the destination, as the Services of the callee map them.
+    Ports(&'a [Target]),
+}
+
+/// The ports `w` receives from its Services; `None` when they are not known: no Service selects
+/// it, or a named `targetPort` matches no container port.
+fn targets(w: &Workload) -> Option<Vec<Target>> {
+    if w.service_targets.is_empty() {
+        return None;
+    }
+    w.service_targets
+        .iter()
+        .map(|service| {
+            let number = match &service.target {
+                PortRef::Number(n) => *n,
+                PortRef::Name(name) => {
+                    w.container_ports
+                        .iter()
+                        .find(|c| c.name.as_ref() == Some(name) && c.protocol == service.protocol)?
+                        .number
+                }
+            };
+            Some(Target {
+                number,
+                protocol: service.protocol.clone(),
+                names: w
+                    .container_ports
+                    .iter()
+                    .filter(|c| c.number == number && c.protocol == service.protocol)
+                    .filter_map(|c| c.name.clone())
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// The ports of cluster DNS, as k3s names them: 53/UDP `dns` and 53/TCP `dns-tcp` [k3s-coredns].
+///
+/// [k3s-coredns]: https://github.com/k3s-io/k3s/blob/master/manifests/coredns.yaml
+fn dns_targets() -> [Target; 2] {
+    let port = |protocol: &str, name: &str| Target {
+        number: 53,
+        protocol: protocol.to_owned(),
+        names: vec![name.to_owned()],
+    };
+    [port("UDP", "dns"), port("TCP", "dns-tcp")]
+}
+
+/// The destination of a connection to a workload whose ports are `targets`.
+fn dest_of(targets: Option<&[Target]>) -> Dest<'_> {
+    targets.map_or(Dest::Unknown, Dest::Ports)
+}
+
+/// Whether one entry of a rule's `ports` covers `target`: the same protocol (default `TCP`), and
+/// the number, the range from `port` to `endPort`, or the container port name [k8s-netpol].
+///
+/// [k8s-netpol]: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+fn covers(port: &NetworkPolicyPort, target: &Target) -> bool {
+    if port.protocol.as_deref().unwrap_or("TCP") != target.protocol {
+        return false;
+    }
+    match &port.port {
+        None => true,
+        Some(IntOrString::Int(first)) => port.end_port.map_or(*first == target.number, |last| {
+            *first <= target.number && target.number <= last
+        }),
+        Some(IntOrString::String(name)) => {
+            port.end_port.is_none() && target.names.iter().any(|n| n == name)
+        }
+    }
+}
+
+/// Whether a rule's ports cover every port (`Allowed`), none (`Blocked`) or some (`Limited`) of
+/// `dest`.
+fn port_access(ports: Option<&Vec<NetworkPolicyPort>>, dest: Dest<'_>) -> Access {
     let Some(ports) = ports.filter(|p| !p.is_empty()) else {
         return Access::Allowed;
     };
-    if !dns {
-        return Access::Limited;
-    }
-    let covers_53 = ports.iter().any(|p| match &p.port {
-        None => true,
-        Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(n)) => {
-            *n == 53 || p.end_port.is_some_and(|end| *n <= 53 && 53 <= end)
-        }
-        Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::String(name)) => {
-            name.starts_with("dns")
-        }
-    });
-    if covers_53 {
-        Access::Allowed
-    } else {
-        Access::Blocked
+    match dest {
+        Dest::Unknown => Access::Limited,
+        Dest::Ports(targets) => aggregate(
+            targets
+                .iter()
+                .map(|t| Access::from(ports.iter().any(|p| covers(p, t)))),
+        ),
     }
 }
 
-/// One side of a connection: how far the policies that isolate it admit the peer, and which.
+/// The answer for several ports: the one they all give, otherwise [`Access::Limited`].
+fn aggregate(mut each: impl Iterator<Item = Access>) -> Access {
+    let Some(first) = each.next() else {
+        return Access::Limited;
+    };
+    if each.all(|a| a == first) {
+        first
+    } else {
+        Access::Limited
+    }
+}
+
+/// The ports `dest` is judged on one by one: each target, or one slot when the ports are not
+/// known.
+fn slots(dest: Dest<'_>) -> Vec<Dest<'_>> {
+    match dest {
+        Dest::Ports(targets) if !targets.is_empty() => targets
+            .iter()
+            .map(|t| Dest::Ports(std::slice::from_ref(t)))
+            .collect(),
+        Dest::Ports(_) | Dest::Unknown => vec![Dest::Unknown],
+    }
+}
+
+/// How far the rules of a policy admit a peer, port by port: each rule's peer access and ports.
+/// Rules add up port by port, so one rule may admit a port and another a second port.
+fn rules_access(
+    rules: &[(Access, Option<&Vec<NetworkPolicyPort>>)],
+    dest: Dest<'_>,
+) -> Vec<Access> {
+    slots(dest)
+        .into_iter()
+        .map(|slot| {
+            rules.iter().fold(Access::Blocked, |best, &(peer, ports)| {
+                best.or(peer.and(port_access(ports, slot)))
+            })
+        })
+        .collect()
+}
+
+/// One side of a connection: how far the policies that isolate it admit the peer, port by port,
+/// and which policies.
 struct Side<'p> {
-    access: Access,
-    /// The isolating policies, each with how far its own rules admit the peer.
-    by: Vec<(&'p NetworkPolicy, Access)>,
+    /// Port by port, the union of what every isolating policy admits [k8s-netpol].
+    ///
+    /// [k8s-netpol]: https://kubernetes.io/docs/concepts/services-networking/network-policies/
+    ports: Vec<Access>,
+    /// The isolating policies, each with how far its own rules admit the peer, port by port.
+    by: Vec<(&'p NetworkPolicy, Vec<Access>)>,
 }
 
 impl<'p> Side<'p> {
-    fn new(by: Vec<(&'p NetworkPolicy, Access)>) -> Self {
-        let access = if by.is_empty() {
+    fn new(dest: Dest<'_>, by: Vec<(&'p NetworkPolicy, Vec<Access>)>) -> Self {
+        let fill = if by.is_empty() {
             Access::Allowed
         } else {
-            by.iter()
-                .fold(Access::Blocked, |best, (_, access)| best.or(*access))
+            Access::Blocked
         };
-        Self { access, by }
+        let mut ports = vec![fill; slots(dest).len()];
+        for (_, each) in &by {
+            for (port, access) in ports.iter_mut().zip(each) {
+                *port = port.or(*access);
+            }
+        }
+        Self { ports, by }
     }
 
-    /// The policies that decide it: those that admit the peer, or, when none does, every one that
-    /// isolates it.
+    fn access(&self) -> Access {
+        aggregate(self.ports.iter().copied())
+    }
+
+    /// The policies that decide it: those that admit the peer on some port, or, when none does,
+    /// every one that isolates it.
     fn deciding(&self) -> impl Iterator<Item = &'p NetworkPolicy> + '_ {
-        let blocked = self.access == Access::Blocked;
+        let blocked = self.access() == Access::Blocked;
         self.by
             .iter()
-            .filter(move |(_, access)| blocked || *access != Access::Blocked)
+            .filter(move |(_, each)| blocked || each.iter().any(|a| *a != Access::Blocked))
             .map(|(policy, _)| *policy)
     }
+}
+
+/// A connection needs both sides to admit the same port, so the sides join port by port before
+/// the ports add up.
+fn joined(out: &Side<'_>, into: &Side<'_>) -> Access {
+    aggregate(out.ports.iter().zip(&into.ports).map(|(o, i)| o.and(*i)))
 }
 
 /// Ingress to `labels` (pods of `namespace`) from `pod`.
@@ -438,21 +637,25 @@ fn ingress_side<'p>(
     namespace: &str,
     labels: &BTreeMap<String, String>,
     pod: &Pod<'_>,
+    dest: Dest<'_>,
 ) -> Side<'p> {
     Side::new(
+        dest,
         policies
             .iter()
             .filter(|p| types(p).0 && selects(p, labels))
             .map(|policy| {
-                let access = policy
+                let rules = policy
                     .spec
                     .iter()
                     .flat_map(|s| s.ingress.iter().flatten())
-                    .fold(Access::Blocked, |best, rule| {
-                        let peers = peer_access(rule.from.as_ref(), namespace, pod);
-                        best.or(peers.and(port_access(rule.ports.as_ref(), false)))
+                    .map(|rule| {
+                        (
+                            peer_access(rule.from.as_ref(), namespace, pod),
+                            rule.ports.as_ref(),
+                        )
                     });
-                (policy, access)
+                (policy, rules_access(&rules.collect::<Vec<_>>(), dest))
             })
             .collect(),
     )
@@ -463,8 +666,9 @@ fn ingress(
     namespace: &str,
     labels: &BTreeMap<String, String>,
     pod: &Pod<'_>,
+    dest: Dest<'_>,
 ) -> Access {
-    ingress_side(policies, namespace, labels, pod).access
+    ingress_side(policies, namespace, labels, pod, dest).access()
 }
 
 /// Egress from `labels`: to `pod`, or with `pod` `None` to the outside.
@@ -473,18 +677,19 @@ fn egress_side<'p>(
     namespace: &str,
     labels: &BTreeMap<String, String>,
     pod: Option<&Pod<'_>>,
-    dns: bool,
+    dest: Dest<'_>,
 ) -> Side<'p> {
     Side::new(
+        dest,
         policies
             .iter()
             .filter(|p| types(p).1 && selects(p, labels))
             .map(|policy| {
-                let access = policy
+                let rules = policy
                     .spec
                     .iter()
                     .flat_map(|s| s.egress.iter().flatten())
-                    .fold(Access::Blocked, |best, rule| {
+                    .map(|rule| {
                         let peers = pod.map_or_else(
                             || match rule.to.as_ref().filter(|t| !t.is_empty()) {
                                 None => Access::Allowed,
@@ -495,9 +700,9 @@ fn egress_side<'p>(
                             },
                             |pod| peer_access(rule.to.as_ref(), namespace, pod),
                         );
-                        best.or(peers.and(port_access(rule.ports.as_ref(), dns)))
+                        (peers, rule.ports.as_ref())
                     });
-                (policy, access)
+                (policy, rules_access(&rules.collect::<Vec<_>>(), dest))
             })
             .collect(),
     )
@@ -508,18 +713,29 @@ fn egress(
     namespace: &str,
     labels: &BTreeMap<String, String>,
     pod: Option<&Pod<'_>>,
-    dns: bool,
+    dest: Dest<'_>,
 ) -> Access {
-    egress_side(policies, namespace, labels, pod, dns).access
+    egress_side(policies, namespace, labels, pod, dest).access()
+}
+
+/// The labels of the namespace `name` among those read; `None` when it was not read.
+fn namespace_labels(namespaces: &[Namespace], name: &str) -> Option<BTreeMap<String, String>> {
+    namespaces
+        .iter()
+        .find(|n| n.metadata.name.as_deref() == Some(name))
+        .map(|n| n.metadata.labels.clone().unwrap_or_default())
 }
 
 /// Egress of `from` and ingress of `to`, both pods of `namespace`.
 fn between<'p>(
     policies: &'p [NetworkPolicy],
     namespace: &str,
+    namespaces: &[Namespace],
     from: &Workload,
     to: &Workload,
 ) -> (Side<'p>, Side<'p>) {
+    let ports = targets(to);
+    let dest = dest_of(ports.as_deref());
     let out = egress_side(
         policies,
         namespace,
@@ -527,9 +743,10 @@ fn between<'p>(
         Some(&Pod {
             namespace,
             platform: None,
+            namespace_labels: namespace_labels(namespaces, namespace),
             labels: Some(&to.labels),
         }),
-        false,
+        dest,
     );
     let into = ingress_side(
         policies,
@@ -538,19 +755,37 @@ fn between<'p>(
         &Pod {
             namespace,
             platform: None,
+            namespace_labels: namespace_labels(namespaces, namespace),
             labels: Some(&from.labels),
         },
+        dest,
     );
     (out, into)
 }
 
+/// Which sides stop a blocked connection, egress then ingress: each that blocks every port, or
+/// both when each admits some port but no port is admitted by both.
+fn stopped_at(out: &Side<'_>, into: &Side<'_>) -> [bool; 2] {
+    let sides = [out.access(), into.access()].map(|a| a == Access::Blocked);
+    if sides == [false, false] {
+        [true, true]
+    } else {
+        sides
+    }
+}
+
 /// The policies, by name, that decide a connection: when it is blocked, those of each side that
-/// blocks it; otherwise those that admit it on either side.
+/// stops it; otherwise those that admit it on either side.
 fn via(out: &Side<'_>, into: &Side<'_>) -> Vec<String> {
-    let blocked = out.access.and(into.access) == Access::Blocked;
+    let stops = if joined(out, into) == Access::Blocked {
+        stopped_at(out, into)
+    } else {
+        [true, true]
+    };
     let mut names: Vec<String> = [out, into]
         .into_iter()
-        .filter(|side| !blocked || side.access == Access::Blocked)
+        .zip(stops)
+        .filter_map(|(side, stops)| stops.then_some(side))
         .flat_map(Side::deciding)
         .filter_map(|p| p.metadata.name.clone())
         .collect();
@@ -570,6 +805,7 @@ fn service(policies: &[NetworkPolicy], input: Input<'_>, w: &Workload) -> Servic
     };
     let traefik = BTreeMap::from([("app.kubernetes.io/name".to_owned(), "traefik".to_owned())]);
     let core_dns = BTreeMap::from([("k8s-app".to_owned(), "kube-dns".to_owned())]);
+    let ports = targets(w);
     ServiceReachability {
         service: w.id.clone(),
         selected_by: policies
@@ -584,10 +820,10 @@ fn service(policies: &[NetworkPolicy], input: Input<'_>, w: &Workload) -> Servic
             .iter()
             .filter(|other| other.id != w.id)
             .map(|other| {
-                let (out, into) = between(policies, namespace, other, w);
+                let (out, into) = between(policies, namespace, input.namespaces, other, w);
                 Peer {
                     service: other.id.clone(),
-                    access: out.access.and(into.access),
+                    access: joined(&out, &into),
                     via: via(&out, &into),
                 }
             })
@@ -601,12 +837,14 @@ fn service(policies: &[NetworkPolicy], input: Input<'_>, w: &Workload) -> Servic
                     &Pod {
                         namespace: namespace_name,
                         platform,
+                        namespace_labels: namespace_labels(input.namespaces, namespace_name),
                         labels: Some(&traefik),
                     },
+                    dest_of(ports.as_deref()),
                 )
             };
-            let (k3s, installer) = (from("kube-system", None), from("traefik", Some(true)));
-            if k3s == installer {
+            let (k3s, platform) = (from("kube-system", None), from("traefik", Some(true)));
+            if k3s == platform {
                 k3s
             } else {
                 Access::Limited
@@ -619,8 +857,10 @@ fn service(policies: &[NetworkPolicy], input: Input<'_>, w: &Workload) -> Servic
             &Pod {
                 namespace: "",
                 platform: None,
+                namespace_labels: None,
                 labels: None,
             },
+            dest_of(ports.as_deref()),
         ),
         to_dns: egress(
             policies,
@@ -629,12 +869,33 @@ fn service(policies: &[NetworkPolicy], input: Input<'_>, w: &Workload) -> Servic
             Some(&Pod {
                 namespace: "kube-system",
                 platform: None,
+                namespace_labels: namespace_labels(input.namespaces, "kube-system"),
                 labels: Some(&core_dns),
             }),
-            true,
+            Dest::Ports(&dns_targets()),
         ),
-        to_outside: egress(policies, namespace, &w.labels, None, false),
+        to_outside: egress(policies, namespace, &w.labels, None, Dest::Unknown),
+        egress_limit: egress_limit(policies, w),
     }
+}
+
+/// The `ipBlock` ranges of Zeabur's egress limit, `<workload>-egress-limit`, when it selects the
+/// pods of `w`.
+fn egress_limit(policies: &[NetworkPolicy], w: &Workload) -> Option<Vec<String>> {
+    let workload = w.id.rsplit('/').next().unwrap_or_default();
+    let name = format!("{workload}-egress-limit");
+    let policy = policies
+        .iter()
+        .find(|p| p.metadata.name.as_deref() == Some(name.as_str()) && selects(p, &w.labels))?;
+    Some(
+        policy
+            .spec
+            .iter()
+            .flat_map(|spec| spec.egress.iter().flatten())
+            .flat_map(|rule| rule.to.iter().flatten())
+            .filter_map(|peer| Some(peer.ip_block.as_ref()?.cidr.clone()))
+            .collect(),
+    )
 }
 
 /// The project's reachability.
@@ -655,19 +916,22 @@ pub fn reachability(input: Input<'_>) -> Reachability {
             let (Some(a), Some(b)) = (by_id.get(from.as_str()), by_id.get(to.as_str())) else {
                 return None;
             };
-            let (out, into) = between(&policies, input.namespace, a, b);
-            let (out, into) = (out.access, into.access);
-            let mut blocked_at = Vec::new();
-            if out == Access::Blocked {
-                blocked_at.push("egress".to_owned());
-            }
-            if into == Access::Blocked {
-                blocked_at.push("ingress".to_owned());
-            }
+            let (out, into) = between(&policies, input.namespace, input.namespaces, a, b);
+            let access = joined(&out, &into);
+            let blocked_at = if access == Access::Blocked {
+                ["egress", "ingress"]
+                    .into_iter()
+                    .zip(stopped_at(&out, &into))
+                    .filter(|&(_, stops)| stops)
+                    .map(|(at, _)| at.to_owned())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Some(Connection {
                 from: from.clone(),
                 to: to.clone(),
-                access: out.and(into),
+                access,
                 blocked_at,
             })
         })
@@ -719,7 +983,7 @@ pub struct Opened {
 /// [k8s-netpol]: https://kubernetes.io/docs/concepts/services-networking/network-policies/
 #[must_use]
 pub fn opened_without(input: Input<'_>, name: &str) -> Opened {
-    let rest: Vec<DynamicObject> = input
+    let rest: Vec<NetworkPolicy> = input
         .policies
         .iter()
         .filter(|p| p.metadata.name.as_deref() != Some(name))
@@ -730,34 +994,34 @@ pub fn opened_without(input: Input<'_>, name: &str) -> Opened {
         policies: &rest,
         ..input
     });
-    let mut opened = Opened::default();
-    for (was, now) in before.services.iter().zip(&after.services) {
-        if was.ingress_isolated && !now.ingress_isolated {
-            opened.ingress.push(was.service.clone());
-        }
-        if was.egress_isolated && !now.egress_isolated {
-            opened.egress.push(was.service.clone());
-        }
+    let services = || before.services.iter().zip(&after.services);
+    Opened {
+        ingress: services()
+            .filter(|(was, now)| was.ingress_isolated && !now.ingress_isolated)
+            .map(|(was, _)| was.service.clone())
+            .collect(),
+        egress: services()
+            .filter(|(was, now)| was.egress_isolated && !now.egress_isolated)
+            .map(|(was, _)| was.service.clone())
+            .collect(),
+        connections: before
+            .connections
+            .iter()
+            .zip(&after.connections)
+            .filter(|(was, now)| now.access < was.access)
+            .map(|(was, _)| (was.from.clone(), was.to.clone()))
+            .collect(),
     }
-    opened.connections = before
-        .connections
-        .iter()
-        .zip(&after.connections)
-        .filter(|(was, now)| now.access < was.access)
-        .map(|(was, _)| (was.from.clone(), was.to.clone()))
-        .collect();
-    opened
 }
 
-/// The policies that keep every connection from the internet off service `id`.
+/// The policies that keep every connection from the internet off service `id`; `None` when no
+/// policy isolates it for ingress, one may admit such a connection, or `id` is not a service of
+/// `input`.
 ///
-/// `None` when no policy isolates it for ingress, when one may admit such a connection, or when
-/// `id` is not a service of `input`.
-///
-/// A connection to a `LoadBalancer` port reaches the pod from an address outside the cluster's
-/// pods, or, through k3s `ServiceLB`, from a pod in `kube-system` [k3s-servicelb]. Thus a rule
-/// admits it when it has no `from`, an `ipBlock` peer, or a peer that may be a pod of
-/// `kube-system`. A rule that names ports may admit it, so it counts as admitting.
+/// A connection to a `LoadBalancer` port comes from outside the cluster's pods or, through k3s
+/// `ServiceLB`, from a pod in `kube-system` [k3s-servicelb]. So a rule admits it when it has no
+/// `from`, an `ipBlock` peer, or a peer that may be a `kube-system` pod; a rule that names ports
+/// counts as admitting.
 ///
 /// [k3s-servicelb]: https://docs.k3s.io/networking/networking-services#how-the-service-lb-works
 #[must_use]
@@ -767,6 +1031,7 @@ pub fn blocks_internet(input: Input<'_>, id: &str) -> Option<Vec<String>> {
     let kube_system = Pod {
         namespace: "kube-system",
         platform: None,
+        namespace_labels: namespace_labels(input.namespaces, "kube-system"),
         labels: None,
     };
     let isolating: Vec<&NetworkPolicy> = policies
@@ -813,18 +1078,16 @@ pub fn blocked_connections(reachability: &Reachability) -> Vec<&Connection> {
 /// The id of the rule [`gaps`] checks.
 pub const BLOCKED_CONNECTION: &str = "blocked-connection";
 
-/// The rule `blocked-connection`: a connection the project's own configuration implies (a
-/// variable pointing at another service) that its NetworkPolicy objects block [k8s-netpol].
+/// The rule `blocked-connection`: a connection the project's own configuration implies (a variable
+/// pointing at another service) that its NetworkPolicy objects block [k8s-netpol].
 ///
-/// A warning: the caller will fail at run time. When only the callee's ingress stops it, the fix
-/// is a plan creating the `allow-from-service` preset (see [`presets`]); when the caller's egress
-/// stops it, the fix is a plan creating a policy that lets the caller reach the callee. A
-/// connection blocked at both ends gets the egress policy; the ingress side is the same preset,
-/// offered on the callee's Networking tab.
+/// A warning, as the caller will fail at run time. The fix is a plan creating the
+/// `allow-from-service` preset (see [`presets`]) when the callee's ingress stops it, otherwise a
+/// policy that lets the caller reach the callee.
 ///
 /// [k8s-netpol]: https://kubernetes.io/docs/concepts/services-networking/network-policies/
 #[must_use]
-pub fn gaps(namespace: &str, reachability: &Reachability, workloads: &[Workload]) -> Vec<Finding> {
+pub fn gaps(namespace: &str, reachability: &Reachability, workloads: &[Workload]) -> Vec<Gap> {
     let find = |id: &str| workloads.iter().find(|w| w.id == id);
     blocked_connections(reachability)
         .into_iter()
@@ -847,49 +1110,42 @@ pub fn gaps(namespace: &str, reachability: &Reachability, workloads: &[Workload]
                 let object = policy(
                     namespace,
                     &policy_name(&format!("allow-to-{to_name}"), from),
-                    &json!({
-                        "podSelector": selector_value(&from.labels),
-                        "policyTypes": ["Egress"],
-                        "egress": [{"to": [{"podSelector": selector_value(&to.labels)}]}],
-                    }),
+                    NetworkPolicySpec {
+                        pod_selector: Some(selector(&from.labels)),
+                        policy_types: Some(vec!["Egress".to_owned()]),
+                        egress: Some(vec![NetworkPolicyEgressRule {
+                            to: Some(vec![pods_peer(selector(&to.labels))]),
+                            ports: None,
+                        }]),
+                        ..NetworkPolicySpec::default()
+                    },
                 );
-                Fix {
-                    kind: FixKind::Plan,
-                    id: "networkPolicy.allowEgress".to_owned(),
-                    params: BTreeMap::from([
-                        ("from".to_owned(), from.id.clone()),
-                        ("to".to_owned(), to.id.clone()),
-                        ("object".to_owned(), object.to_string()),
-                    ]),
-                }
+                Fix::new(FixKind::Plan, "networkPolicy.allowEgress")
+                    .with("from", from.id.clone())
+                    .with("to", to.id.clone())
+                    .with("object", serde_json::to_string(&object).ok()?)
             } else {
                 let preset = presets(namespace, to, std::slice::from_ref(from))
                     .into_iter()
                     .find(|p| p.from.as_deref() == Some(from.id.as_str()))?;
-                Fix {
-                    kind: FixKind::Plan,
-                    id: "networkPolicy.allowFrom".to_owned(),
-                    params: BTreeMap::from([
-                        ("from".to_owned(), from.id.clone()),
-                        ("to".to_owned(), to.id.clone()),
-                        ("object".to_owned(), preset.object.to_string()),
-                    ]),
-                }
+                Fix::new(FixKind::Plan, "networkPolicy.allowFrom")
+                    .with("from", from.id.clone())
+                    .with("to", to.id.clone())
+                    .with("object", serde_json::to_string(&preset.object).ok()?)
             };
-            Some(Finding {
-                gap: Gap {
-                    rule: BLOCKED_CONNECTION.to_owned(),
-                    severity: Severity::Warning,
-                    subject: Origin::object(to_kind, to_name),
-                    service: Some(to.id.clone()),
-                    message,
-                    fix,
-                    citations: vec![Citation {
-                        title: "Network Policies".to_owned(),
-                        url: "https://kubernetes.io/docs/concepts/services-networking/network-policies/"
+            Some(Gap {
+                rule: BLOCKED_CONNECTION.to_owned(),
+                severity: Severity::Warning,
+                subject: ObjectReference::object(to_kind, to_name),
+                service: Some(to.id.clone()),
+                message,
+                fix,
+                citations: vec![Citation {
+                    title: "Network Policies".to_owned(),
+                    url:
+                        "https://kubernetes.io/docs/concepts/services-networking/network-policies/"
                             .to_owned(),
-                    }],
-                },
+                }],
             })
         })
         .collect()
@@ -911,20 +1167,15 @@ pub const NO_NETWORK_POLICY: &str = "no-network-policy";
 /// The rule `no-network-policy`: services of the project that no NetworkPolicy isolates for
 /// ingress, each accepting connections from every pod of the cluster [k8s-isolation].
 ///
-/// One finding per project, naming those services, so a project without any policy is one line.
-///
-/// The fix is one plan: the `isolate` preset for each of them, and
-/// `allow-from-ingress-controller` for those an Ingress or HTTPRoute sends traffic to. `isolate`
-/// admits every pod of the project, so the project's own connections need no `allow-from-service`;
-/// the plan is checked with [`reachability`] itself, and what it would cut off that is open today
-/// is named in the message as `cuts`: `otherNamespaces`, `outside`, `published`, `connections`.
-///
-/// Always advice: whether the policies take effect depends on the cluster's network plugin, which
-/// the message says. No workloads, no finding.
+/// One finding per project, naming those services. The fix is one plan: the `isolate` preset for
+/// each, and `allow-from-ingress-controller` for those an Ingress or HTTPRoute sends traffic to.
+/// The plan is checked with [`reachability`], and what it would cut off is named in the message as
+/// `cuts`. Always advice, as whether policies take effect depends on the cluster's network plugin.
+/// No workloads, no finding.
 ///
 /// [k8s-isolation]: https://kubernetes.io/docs/concepts/services-networking/network-policies/#the-two-sorts-of-pod-isolation
 #[must_use]
-pub fn unprotected(input: Input<'_>, exposed: Exposed<'_>) -> Option<Finding> {
+pub fn unprotected(input: Input<'_>, exposed: Exposed<'_>) -> Option<Gap> {
     let before = reachability(input);
     let open: Vec<&Workload> = input
         .workloads
@@ -938,11 +1189,7 @@ pub fn unprotected(input: Input<'_>, exposed: Exposed<'_>) -> Option<Finding> {
     }
     let objects = vec![project_policy(input.namespace)];
     let mut applied = input.policies.to_vec();
-    applied.extend(
-        objects
-            .iter()
-            .filter_map(|o| serde_json::from_value(o.clone()).ok()),
-    );
+    applied.extend(objects.iter().cloned());
     let after_input = Input {
         policies: &applied,
         ..input
@@ -952,11 +1199,10 @@ pub fn unprotected(input: Input<'_>, exposed: Exposed<'_>) -> Option<Finding> {
         .iter()
         .filter_map(|w| w.id.rsplit('/').next())
         .collect();
-    Some(Finding {
-        gap: Gap {
+    Some(Gap {
             rule: NO_NETWORK_POLICY.to_owned(),
             severity: Severity::Advice,
-            subject: Origin::object("Namespace", input.namespace),
+            subject: ObjectReference::object("Namespace", input.namespace),
             service: None,
             message: Message::new("gap.noNetworkPolicy")
                 .with("services", names.join(","))
@@ -964,14 +1210,8 @@ pub fn unprotected(input: Input<'_>, exposed: Exposed<'_>) -> Option<Finding> {
                     "cuts",
                     cuts(&before, &after, &open, exposed, after_input).join(","),
                 ),
-            fix: Fix {
-                kind: FixKind::Plan,
-                id: "networkPolicy.isolateProject".to_owned(),
-                params: BTreeMap::from([(
-                    "objects".to_owned(),
-                    Value::Array(objects).to_string(),
-                )]),
-            },
+            fix: Fix::new(FixKind::Plan, "networkPolicy.isolateProject")
+                .with("objects", serde_json::to_string(&objects).unwrap_or_default()),
             citations: vec![
                 Citation {
                     title: "Network Policies: the two sorts of pod isolation".to_owned(),
@@ -984,8 +1224,7 @@ pub fn unprotected(input: Input<'_>, exposed: Exposed<'_>) -> Option<Finding> {
                         .to_owned(),
                 },
             ],
-        },
-    })
+        })
 }
 
 /// What isolating `open` cuts off that is open today, `before` and `after` the plan:
@@ -1039,7 +1278,7 @@ fn kind_and_name(id: &str) -> Option<(&'static str, &str)> {
 }
 
 /// A ready-made policy for a service, to plan as a new object.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 #[schema(as = NetworkPolicyPreset)]
 pub struct Preset {
@@ -1050,11 +1289,40 @@ pub struct Preset {
     pub from: Option<String>,
     /// The NetworkPolicy to create.
     #[schema(value_type = Object)]
-    pub object: Value,
+    pub object: NetworkPolicy,
 }
 
-fn selector_value(labels: &BTreeMap<String, String>) -> Value {
-    json!({ "matchLabels": labels })
+fn selector(labels: &BTreeMap<String, String>) -> LabelSelector {
+    LabelSelector {
+        match_labels: Some(labels.clone()),
+        match_expressions: None,
+    }
+}
+
+fn label(key: &str, value: &str) -> LabelSelector {
+    selector(&BTreeMap::from([(key.to_owned(), value.to_owned())]))
+}
+
+fn pods_peer(pods: LabelSelector) -> NetworkPolicyPeer {
+    NetworkPolicyPeer {
+        pod_selector: Some(pods),
+        ..NetworkPolicyPeer::default()
+    }
+}
+
+const fn peer(namespaces: LabelSelector, pods: LabelSelector) -> NetworkPolicyPeer {
+    NetworkPolicyPeer {
+        namespace_selector: Some(namespaces),
+        pod_selector: Some(pods),
+        ip_block: None,
+    }
+}
+
+fn ingress_from(from: Vec<NetworkPolicyPeer>) -> Vec<NetworkPolicyIngressRule> {
+    vec![NetworkPolicyIngressRule {
+        from: Some(from),
+        ports: None,
+    }]
 }
 
 /// A name for a policy: `zeabur-<preset>-<workload name>`, cut to 63 characters.
@@ -1065,32 +1333,41 @@ fn policy_name(preset: &str, workload: &Workload) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
-fn policy(namespace: &str, name: &str, spec: &Value) -> Value {
-    json!({
-        "apiVersion": "networking.k8s.io/v1",
-        "kind": "NetworkPolicy",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": {"app.kubernetes.io/managed-by": "zeabur"},
+fn policy(namespace: &str, name: &str, spec: NetworkPolicySpec) -> NetworkPolicy {
+    NetworkPolicy {
+        metadata: ObjectMeta {
+            name: Some(name.to_owned()),
+            namespace: Some(namespace.to_owned()),
+            labels: Some(BTreeMap::from([(
+                "app.kubernetes.io/managed-by".to_owned(),
+                "zeabur".to_owned(),
+            )])),
+            ..ObjectMeta::default()
         },
-        "spec": spec,
-    })
+        spec: Some(spec),
+    }
 }
 
 /// The presets for `target`:
 ///
 /// - `isolate`: only the project's own pods reach it, and it reaches only the project and cluster
-///   DNS (port 53, UDP and TCP) — without the DNS rule every name lookup would fail;
+///   DNS (port 53, UDP and TCP). Without the DNS rule every name lookup fails;
 /// - `allow-from-ingress-controller`: Traefik's pods may reach it, in `kube-system` (k3s) or in a
-///   namespace labelled [`PLATFORM_LABEL`] (zeabur-installer);
+///   namespace labelled [`PLATFORM_LABEL`];
 /// - `allow-from-service`, one per other service: that service's pods may reach it.
 ///
 /// Allow rules add to an isolation; on their own they also isolate the service for ingress
 /// (a policy that selects pods admits only what its rules allow).
 #[must_use]
 pub fn presets(namespace: &str, target: &Workload, others: &[Workload]) -> Vec<Preset> {
-    let pods = selector_value(&target.labels);
+    let pods = selector(&target.labels);
+    let types = |types: &[&str]| Some(types.iter().map(|t| (*t).to_owned()).collect());
+    let dns = |protocol: &str| NetworkPolicyPort {
+        protocol: Some(protocol.to_owned()),
+        port: Some(IntOrString::Int(53)),
+        end_port: None,
+    };
+    let traefik = || label("app.kubernetes.io/name", "traefik");
     let mut out = vec![
         Preset {
             kind: "isolate".to_owned(),
@@ -1098,21 +1375,24 @@ pub fn presets(namespace: &str, target: &Workload, others: &[Workload]) -> Vec<P
             object: policy(
                 namespace,
                 &policy_name("isolate", target),
-                &json!({
-                    "podSelector": pods,
-                    "policyTypes": ["Ingress", "Egress"],
-                    "ingress": [{"from": [{"podSelector": {}}]}],
-                    "egress": [
-                        {"to": [{"podSelector": {}}]},
-                        {
-                            "to": [{
-                                "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: "kube-system"}},
-                                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
-                            }],
-                            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+                NetworkPolicySpec {
+                    pod_selector: Some(pods.clone()),
+                    policy_types: types(&["Ingress", "Egress"]),
+                    ingress: Some(ingress_from(vec![pods_peer(LabelSelector::default())])),
+                    egress: Some(vec![
+                        NetworkPolicyEgressRule {
+                            to: Some(vec![pods_peer(LabelSelector::default())]),
+                            ports: None,
                         },
-                    ],
-                }),
+                        NetworkPolicyEgressRule {
+                            to: Some(vec![peer(
+                                label(NAMESPACE_NAME_LABEL, "kube-system"),
+                                label("k8s-app", "kube-dns"),
+                            )]),
+                            ports: Some(vec![dns("UDP"), dns("TCP")]),
+                        },
+                    ]),
+                },
             ),
         },
         Preset {
@@ -1121,20 +1401,15 @@ pub fn presets(namespace: &str, target: &Workload, others: &[Workload]) -> Vec<P
             object: policy(
                 namespace,
                 &policy_name("allow-ingress", target),
-                &json!({
-                    "podSelector": pods,
-                    "policyTypes": ["Ingress"],
-                    "ingress": [{"from": [
-                        {
-                            "namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: "kube-system"}},
-                            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "traefik"}},
-                        },
-                        {
-                            "namespaceSelector": {"matchLabels": {PLATFORM_LABEL: "true"}},
-                            "podSelector": {"matchLabels": {"app.kubernetes.io/name": "traefik"}},
-                        },
-                    ]}],
-                }),
+                NetworkPolicySpec {
+                    pod_selector: Some(pods.clone()),
+                    policy_types: types(&["Ingress"]),
+                    ingress: Some(ingress_from(vec![
+                        peer(label(NAMESPACE_NAME_LABEL, "kube-system"), traefik()),
+                        peer(label(PLATFORM_LABEL, "true"), traefik()),
+                    ])),
+                    ..NetworkPolicySpec::default()
+                },
             ),
         },
     ];
@@ -1146,11 +1421,12 @@ pub fn presets(namespace: &str, target: &Workload, others: &[Workload]) -> Vec<P
             object: policy(
                 namespace,
                 &policy_name(&format!("allow-{from_name}"), target),
-                &json!({
-                    "podSelector": pods,
-                    "policyTypes": ["Ingress"],
-                    "ingress": [{"from": [{"podSelector": selector_value(&other.labels)}]}],
-                }),
+                NetworkPolicySpec {
+                    pod_selector: Some(pods.clone()),
+                    policy_types: types(&["Ingress"]),
+                    ingress: Some(ingress_from(vec![pods_peer(selector(&other.labels))])),
+                    ..NetworkPolicySpec::default()
+                },
             ),
         });
     }
@@ -1159,16 +1435,19 @@ pub fn presets(namespace: &str, target: &Workload, others: &[Workload]) -> Vec<P
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     fn workload(name: &str, app: &str) -> Workload {
         Workload {
             id: format!("projects/shop/services/deployment/{name}"),
             labels: BTreeMap::from([("app".to_owned(), app.to_owned())]),
+            ..Workload::default()
         }
     }
 
-    fn object(value: Value) -> DynamicObject {
+    fn object(value: Value) -> NetworkPolicy {
         serde_json::from_value(value).unwrap()
     }
 
@@ -1185,21 +1464,46 @@ mod tests {
             "spec": {"podSelector": {"matchLabels": {"app": "db"}},
                 "ingress": [{"from": [{"ipBlock": {"cidr": "0.0.0.0/0"}}], "ports": [{"port": 5432}]}]}
         }));
-        let blocked = |policies: &[DynamicObject]| {
+        let blocked = |policies: &[NetworkPolicy]| {
             blocks_internet(
                 Input {
                     namespace: "shop",
                     workloads: &workloads,
                     policies,
                     connections: &[],
+                    namespaces: &[],
                 },
                 &workloads[0].id,
             )
         };
-        let isolated = [object(isolate.object)];
+        let isolated = [object(serde_json::to_value(isolate.object).unwrap())];
         assert_eq!(blocked(&isolated).map(|p| p.len()), Some(1));
         assert_eq!(blocked(&[isolated[0].clone(), open]), None);
         assert_eq!(blocked(&[]), None);
+    }
+
+    #[test]
+    fn the_egress_limit_says_its_ranges_only_for_the_pods_it_selects() {
+        let workloads = [workload("web", "web"), workload("api", "api")];
+        let limit = object(json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "web-egress-limit", "namespace": "shop"},
+            "spec": {"podSelector": {"matchLabels": {"app": "web"}}, "policyTypes": ["Egress"],
+                "egress": [{"to": [{"ipBlock": {"cidr": "10.0.0.0/8"}},
+                    {"ipBlock": {"cidr": "203.0.113.7/32"}}]}]}
+        }));
+        let r = reachability(Input {
+            namespace: "shop",
+            workloads: &workloads,
+            policies: &[limit],
+            connections: &[],
+            namespaces: &[],
+        });
+        assert_eq!(
+            r.services[0].egress_limit,
+            Some(vec!["10.0.0.0/8".to_owned(), "203.0.113.7/32".to_owned()])
+        );
+        assert_eq!(r.services[1].egress_limit, None);
     }
 
     #[test]
@@ -1212,8 +1516,9 @@ mod tests {
         let r = reachability(Input {
             namespace: "shop",
             workloads: &workloads,
-            policies: &[object(preset.object)],
+            policies: &[object(serde_json::to_value(preset.object).unwrap())],
             connections: &[(workloads[0].id.clone(), workloads[1].id.clone())],
+            namespaces: &[],
         });
         let api = &r.services[1];
         assert_eq!(r.connections[0].access, Access::Allowed);
@@ -1224,16 +1529,16 @@ mod tests {
     }
 
     #[test]
-    fn the_ingress_preset_admits_traefik_where_k3s_or_zeabur_installer_runs_it() {
+    fn the_ingress_preset_admits_traefik_where_k3s_or_the_platform_runs_it() {
         let workloads = [workload("web", "web")];
         let preset = |kind: &str| {
             let found = presets("shop", &workloads[0], &workloads)
                 .into_iter()
                 .find(|p| p.kind == kind)
                 .unwrap();
-            object(found.object)
+            object(serde_json::to_value(found.object).unwrap())
         };
-        let from_traefik = |policies: &[DynamicObject]| {
+        let from_traefik = |policies: &[NetworkPolicy]| {
             reachability(input(&workloads, policies, &[])).services[0].from_ingress_controller
         };
         let isolate = preset("isolate");
@@ -1254,7 +1559,7 @@ mod tests {
 
     fn input<'a>(
         workloads: &'a [Workload],
-        policies: &'a [DynamicObject],
+        policies: &'a [NetworkPolicy],
         connections: &'a [(String, String)],
     ) -> Input<'a> {
         Input {
@@ -1262,10 +1567,11 @@ mod tests {
             workloads,
             policies,
             connections,
+            namespaces: &[],
         }
     }
 
-    fn deny(name: &str, selector: &Value) -> DynamicObject {
+    fn deny(name: &str, selector: &Value) -> NetworkPolicy {
         object(json!({
             "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
             "metadata": {"name": name, "namespace": "shop"},
@@ -1313,10 +1619,24 @@ mod tests {
     }
 
     #[test]
+    fn the_project_policy_lets_node_port_and_load_balancer_traffic_in() {
+        // kube-proxy forwards a node port and a load balancer address the same way, from
+        // addresses outside the cluster's pods, so one check covers both.
+        let workloads = [workload("db", "db")];
+        let applied = [project_policy("shop")];
+        assert_eq!(
+            blocks_internet(input(&workloads, &applied, &[]), &workloads[0].id),
+            None
+        );
+        let isolated = [deny("deny-db", &json!({"matchLabels": {"app": "db"}}))];
+        assert!(blocks_internet(input(&workloads, &isolated, &[]), &workloads[0].id).is_some());
+    }
+
+    #[test]
     fn a_project_without_policies_is_one_finding_whose_plan_keeps_what_works() {
         let workloads = [workload("web", "web"), workload("api", "api")];
         let connections = [(workloads[0].id.clone(), workloads[1].id.clone())];
-        let finding = unprotected(
+        let gap = unprotected(
             input(&workloads, &[], &connections),
             Exposed {
                 routed: std::slice::from_ref(&workloads[0].id),
@@ -1324,17 +1644,15 @@ mod tests {
             },
         )
         .unwrap();
-        let gap = &finding.gap;
         assert_eq!(gap.rule, NO_NETWORK_POLICY);
         assert_eq!(gap.severity, Severity::Advice);
-        assert_eq!(gap.subject, Origin::object("Namespace", "shop"));
+        assert_eq!(gap.subject, ObjectReference::object("Namespace", "shop"));
         assert_eq!(gap.message.params["services"], "web,api");
         // Only other projects lose access: the internet, egress and the ingress controller stay.
         assert_eq!(gap.message.params["cuts"], "otherNamespaces");
         assert_eq!(gap.fix.kind, FixKind::Plan);
-        let objects: Vec<Value> = serde_json::from_str(&gap.fix.params["objects"]).unwrap();
-        assert_eq!(objects, [project_policy("shop")]);
-        let applied: Vec<DynamicObject> = objects.into_iter().map(object).collect();
+        let applied: Vec<NetworkPolicy> = serde_json::from_str(&gap.fix.params["objects"]).unwrap();
+        assert_eq!(applied, [project_policy("shop")]);
         let r = reachability(input(&workloads, &applied, &connections));
         assert!(r.project_policy);
         assert_eq!(r.connections[0].access, Access::Allowed);
@@ -1362,13 +1680,13 @@ mod tests {
     fn a_policy_selecting_some_pods_names_only_the_others() {
         let workloads = [workload("web", "web"), workload("api", "api")];
         let policies = [deny("deny-web", &json!({"matchLabels": {"app": "web"}}))];
-        let finding = unprotected(input(&workloads, &policies, &[]), Exposed::default()).unwrap();
-        assert_eq!(finding.gap.message.params["services"], "api");
-        let objects: Vec<Value> = serde_json::from_str(&finding.gap.fix.params["objects"]).unwrap();
+        let gap = unprotected(input(&workloads, &policies, &[]), Exposed::default()).unwrap();
+        assert_eq!(gap.message.params["services"], "api");
+        let objects: Vec<NetworkPolicy> = serde_json::from_str(&gap.fix.params["objects"]).unwrap();
         assert_eq!(objects, [project_policy("shop")]);
     }
 
-    fn allow_from(name: &str, from: &Value) -> DynamicObject {
+    fn allow_from(name: &str, from: &Value) -> NetworkPolicy {
         object(json!({
             "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
             "metadata": {"name": name, "namespace": "shop"},
@@ -1380,7 +1698,7 @@ mod tests {
     fn a_policy_that_lets_a_namespace_in_whole_is_listed() {
         let workloads = [workload("api", "api")];
         let policies = [
-            object(project_policy("shop")),
+            project_policy("shop"),
             allow_from(
                 "zeabur-allow-from-blog",
                 &json!([{"namespaceSelector": {"matchLabels": {NAMESPACE_NAME_LABEL: "blog"}}}]),
@@ -1415,8 +1733,8 @@ mod tests {
             "metadata": {"name": "egress", "namespace": "shop"},
             "spec": {"podSelector": {}, "policyTypes": ["Egress"]}
         }))];
-        let finding = unprotected(input(&workloads, &policies, &[]), Exposed::default()).unwrap();
-        assert_eq!(finding.gap.message.params["services"], "api");
+        let gap = unprotected(input(&workloads, &policies, &[]), Exposed::default()).unwrap();
+        assert_eq!(gap.message.params["services"], "api");
     }
 
     #[test]
@@ -1439,11 +1757,12 @@ mod tests {
             workloads: &workloads,
             policies: &[policy],
             connections: &[],
+            namespaces: &[],
         });
         assert_eq!(r.services[0].from_other_namespaces, Access::Limited);
     }
 
-    fn allow(name: &str, to: &str, from: &str, ports: Option<Value>) -> DynamicObject {
+    fn allow(name: &str, to: &str, from: &str, ports: Option<Value>) -> NetworkPolicy {
         let mut rule = json!({"from": [{"podSelector": {"matchLabels": {"app": from}}}]});
         if let Some(ports) = ports {
             rule["ports"] = ports;
@@ -1524,5 +1843,278 @@ mod tests {
         assert_eq!(via_of(&r, 1), [("web", Access::Blocked, vec!["web-out"])]);
         // Nothing isolates api's way out or web's way in.
         assert_eq!(via_of(&r, 0), [("api", Access::Allowed, vec![])]);
+    }
+
+    fn namespace(name: &str, labels: &[(&str, &str)]) -> Namespace {
+        serde_json::from_value(json!({
+            "apiVersion": "v1", "kind": "Namespace",
+            "metadata": {"name": name, "labels": labels.iter().copied().collect::<BTreeMap<_, _>>()}
+        }))
+        .unwrap()
+    }
+
+    /// An `api` workload behind a Service port that sends traffic to `target`.
+    fn api(target: PortRef, container_ports: &[(Option<&str>, i32)]) -> Workload {
+        Workload {
+            container_ports: container_ports
+                .iter()
+                .map(|(name, number)| ContainerPort {
+                    name: name.map(str::to_owned),
+                    number: *number,
+                    protocol: "TCP".to_owned(),
+                })
+                .collect(),
+            service_targets: vec![ServiceTarget {
+                target,
+                protocol: "TCP".to_owned(),
+            }],
+            ..workload("api", "api")
+        }
+    }
+
+    fn ingress_from_web(ports: &Value) -> NetworkPolicy {
+        object(json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "api-in", "namespace": "shop"},
+            "spec": {"podSelector": {"matchLabels": {"app": "api"}}, "policyTypes": ["Ingress"],
+                "ingress": [{"from": [{"podSelector": {"matchLabels": {"app": "web"}}}], "ports": ports}]}
+        }))
+    }
+
+    /// The connection from web to `api` under `policy`.
+    fn web_to(api: Workload, policy: NetworkPolicy) -> Access {
+        let workloads = [workload("web", "web"), api];
+        let connections = [(workloads[0].id.clone(), workloads[1].id.clone())];
+        reachability(input(&workloads, &[policy], &connections)).connections[0].access
+    }
+
+    fn from_traefik(policy: &NetworkPolicy, namespaces: &[Namespace]) -> Access {
+        let workloads = [workload("api", "api")];
+        reachability(Input {
+            namespaces,
+            ..input(&workloads, std::slice::from_ref(policy), &[])
+        })
+        .services[0]
+            .from_ingress_controller
+    }
+
+    #[test]
+    fn a_namespace_selector_on_a_custom_label_matches_the_labels_read() {
+        let policy = object(json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "api-in", "namespace": "shop"},
+            "spec": {"podSelector": {"matchLabels": {"app": "api"}}, "policyTypes": ["Ingress"],
+                "ingress": [{"from": [{"namespaceSelector": {"matchLabels": {"team": "edge"}}}]}]}
+        }));
+        // Traefik may run in `kube-system` or `traefik`; the answer is definite when the labels
+        // of both agree.
+        let labelled = [
+            namespace("kube-system", &[("team", "edge")]),
+            namespace("traefik", &[("team", "edge")]),
+        ];
+        let unlabelled = [namespace("kube-system", &[]), namespace("traefik", &[])];
+        assert_eq!(from_traefik(&policy, &labelled), Access::Allowed);
+        assert_eq!(from_traefik(&policy, &unlabelled), Access::Blocked);
+        // Not read: the label cannot be decided.
+        assert_eq!(from_traefik(&policy, &[]), Access::Limited);
+    }
+
+    #[test]
+    fn a_namespace_selector_with_match_expressions_reads_the_labels_too() {
+        let policy = object(json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "api-in", "namespace": "shop"},
+            "spec": {"podSelector": {"matchLabels": {"app": "api"}}, "policyTypes": ["Ingress"],
+                "ingress": [{"from": [{"namespaceSelector": {"matchExpressions": [
+                    {"key": "tier", "operator": "In", "values": ["system", "edge"]}]}}]}]}
+        }));
+        let namespaces = [
+            namespace("kube-system", &[("tier", "system")]),
+            namespace("traefik", &[("tier", "other")]),
+        ];
+        // One of the two places Traefik may run is admitted, the other is not.
+        assert_eq!(from_traefik(&policy, &namespaces), Access::Limited);
+        let both = [
+            namespace("kube-system", &[("tier", "edge")]),
+            namespace("traefik", &[("tier", "system")]),
+        ];
+        assert_eq!(from_traefik(&policy, &both), Access::Allowed);
+    }
+
+    #[test]
+    fn a_named_port_matches_the_container_port_of_that_name() {
+        let by_name = json!([{"port": "http"}]);
+        let open = api(PortRef::Number(8080), &[(Some("http"), 8080)]);
+        assert_eq!(web_to(open, ingress_from_web(&by_name)), Access::Allowed);
+        // The name is on another port: the policy does not admit 8080.
+        let other = api(PortRef::Number(8080), &[(Some("http"), 9090)]);
+        assert_eq!(web_to(other, ingress_from_web(&by_name)), Access::Blocked);
+    }
+
+    #[test]
+    fn a_service_target_port_by_name_resolves_through_the_container_ports() {
+        let service = api(PortRef::Name("web".to_owned()), &[(Some("web"), 3000)]);
+        assert_eq!(
+            web_to(service.clone(), ingress_from_web(&json!([{"port": 3000}]))),
+            Access::Allowed
+        );
+        assert_eq!(
+            web_to(service, ingress_from_web(&json!([{"port": 80}]))),
+            Access::Blocked
+        );
+        // No container port of that name: the port is not known.
+        let unresolved = api(PortRef::Name("web".to_owned()), &[]);
+        assert_eq!(
+            web_to(unresolved, ingress_from_web(&json!([{"port": 3000}]))),
+            Access::Limited
+        );
+    }
+
+    #[test]
+    fn an_end_port_admits_the_range_and_not_the_ports_outside_it() {
+        let range = ingress_from_web(&json!([{"port": 8000, "endPort": 8100}]));
+        assert_eq!(
+            web_to(api(PortRef::Number(8080), &[]), range.clone()),
+            Access::Allowed
+        );
+        assert_eq!(
+            web_to(api(PortRef::Number(8101), &[]), range),
+            Access::Blocked
+        );
+    }
+
+    #[test]
+    fn the_policy_sees_the_target_port_not_the_service_port() {
+        // The Service listens on 80 and sends to 8080: the policy lists the pod's port.
+        let policy = ingress_from_web(&json!([{"port": 8080}]));
+        assert_eq!(
+            web_to(api(PortRef::Number(8080), &[]), policy.clone()),
+            Access::Allowed
+        );
+        assert_eq!(
+            web_to(api(PortRef::Number(80), &[]), policy),
+            Access::Blocked
+        );
+    }
+
+    #[test]
+    fn the_protocol_defaults_to_tcp() {
+        let udp = json!([{"port": 8080, "protocol": "UDP"}]);
+        assert_eq!(
+            web_to(api(PortRef::Number(8080), &[]), ingress_from_web(&udp)),
+            Access::Blocked
+        );
+    }
+
+    #[test]
+    fn a_service_with_several_ports_is_limited_when_the_policy_admits_some() {
+        let mut service = api(PortRef::Number(8080), &[]);
+        service.service_targets.push(ServiceTarget {
+            target: PortRef::Number(9090),
+            protocol: "TCP".to_owned(),
+        });
+        assert_eq!(
+            web_to(service.clone(), ingress_from_web(&json!([{"port": 8080}]))),
+            Access::Limited
+        );
+        // Two rules, one port each, add up.
+        let policy = object(json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "api-in", "namespace": "shop"},
+            "spec": {"podSelector": {"matchLabels": {"app": "api"}}, "policyTypes": ["Ingress"],
+                "ingress": [
+                    {"ports": [{"port": 8080}]},
+                    {"ports": [{"port": 9090}]}]}
+        }));
+        assert_eq!(web_to(service, policy), Access::Allowed);
+    }
+
+    #[test]
+    fn ports_of_a_callee_no_service_selects_stay_limited() {
+        let policy = ingress_from_web(&json!([{"port": 8080}]));
+        assert_eq!(web_to(workload("api", "api"), policy), Access::Limited);
+    }
+
+    /// `api` behind Service ports 80 and 443.
+    fn api_on_two_ports() -> Workload {
+        Workload {
+            service_targets: [80, 443]
+                .map(|n| ServiceTarget {
+                    target: PortRef::Number(n),
+                    protocol: "TCP".to_owned(),
+                })
+                .to_vec(),
+            ..workload("api", "api")
+        }
+    }
+
+    fn port(n: i32) -> Value {
+        json!([{"port": n}])
+    }
+
+    #[test]
+    fn two_ingress_policies_on_different_ports_add_up() {
+        let mut second = ingress_from_web(&port(443));
+        second.metadata.name = Some("api-in-tls".to_owned());
+        let workloads = [workload("web", "web"), api_on_two_ports()];
+        let connections = [(workloads[0].id.clone(), workloads[1].id.clone())];
+        let r = reachability(input(
+            &workloads,
+            &[ingress_from_web(&port(80)), second],
+            &connections,
+        ));
+        assert_eq!(r.connections[0].access, Access::Allowed);
+    }
+
+    #[test]
+    fn egress_and_ingress_on_different_ports_block_the_connection_at_both() {
+        let egress = object(json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "web-out", "namespace": "shop"},
+            "spec": {"podSelector": {"matchLabels": {"app": "web"}}, "policyTypes": ["Egress"],
+                "egress": [{"to": [{"podSelector": {"matchLabels": {"app": "api"}}}], "ports": [{"port": 80}]}]}
+        }));
+        let workloads = [workload("web", "web"), api_on_two_ports()];
+        let connections = [(workloads[0].id.clone(), workloads[1].id.clone())];
+        let r = reachability(input(
+            &workloads,
+            &[egress, ingress_from_web(&port(443))],
+            &connections,
+        ));
+        assert_eq!(r.connections[0].access, Access::Blocked);
+        assert_eq!(r.connections[0].blocked_at, ["egress", "ingress"]);
+        assert_eq!(r.services[1].from_services[0].via, ["api-in", "web-out"]);
+        assert_eq!(gaps("shop", &r, &workloads).len(), 1);
+    }
+
+    fn dns_egress(ports: &Value) -> Access {
+        let policy = object(json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "web-dns", "namespace": "shop"},
+            "spec": {"podSelector": {}, "policyTypes": ["Egress"],
+                "egress": [{"ports": ports}]}
+        }));
+        let workloads = [workload("web", "web")];
+        reachability(input(&workloads, &[policy], &[])).services[0].to_dns
+    }
+
+    #[test]
+    fn dns_needs_port_53_on_udp_and_tcp() {
+        assert_eq!(
+            dns_egress(&json!([{"port": 53, "protocol": "UDP"}, {"port": 53}])),
+            Access::Allowed
+        );
+        assert_eq!(
+            dns_egress(&json!([{"port": 53, "protocol": "UDP"}])),
+            Access::Limited
+        );
+        assert_eq!(
+            dns_egress(&json!([{"port": 53, "protocol": "SCTP"}])),
+            Access::Blocked
+        );
+        assert_eq!(
+            dns_egress(&json!([{"port": "dns", "protocol": "UDP"}, {"port": "dns-tcp"}])),
+            Access::Allowed
+        );
     }
 }

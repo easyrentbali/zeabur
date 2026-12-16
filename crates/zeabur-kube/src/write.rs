@@ -1,23 +1,29 @@
-//! Writes as the person: one request per object. Creations and patches are built by hand, so the
-//! body is exactly what the plan computed and the query asks for strict field validation, which
-//! kube's `PostParams` cannot.
+//! Writes as the person: one request per object. Patches and deletions are built with kube's
+//! `Request`; the query, the creation and the send are in [`crate::request`]. Each answer's
+//! `Warning` headers come back in [`Written::warnings`].
 //!
-//! - **A change** is a `PATCH` with `application/json-patch+json` [rfc6902]; its `test` operations
-//!   make it all-or-nothing against what the plan read.
+//! - **A change** is a `PATCH` with `application/json-patch+json` [rfc6902] (kube's `Patch::Json`);
+//!   its `test` operations make it all-or-nothing against what the plan read.
 //! - **A debug container** is the same `PATCH` of a Pod's `ephemeralcontainers` subresource
 //!   [k8s-ephemeral], the only way to add one.
 //! - **A new object** is a `POST` to its collection.
-//! - **A deletion** is kube's `Api::delete` with `DeleteOptions` in its body [k8s-delete-options]:
+//! - **An applied object** is a server-side apply `PATCH` [k8s-ssa] (kube's `Patch::Apply`), never
+//!   forced.
+//! - **A deletion** is a `DELETE` with `DeleteOptions` in its body [k8s-delete-options]:
 //!   `propagationPolicy: Background`, as `kubectl delete` does by default, so kube-apiserver
 //!   removes the object at once and the garbage collector removes what it owns (a Deployment's
-//!   ReplicaSets and their Pods) afterwards [k8s-gc]; and `preconditions` on its `uid` and
-//!   `resourceVersion`, so an object changed or replaced since it was read is refused with `409
-//!   Conflict` instead of deleted.
+//!   ReplicaSets and their Pods) afterwards [k8s-gc], or `Foreground` when asked, so the object
+//!   stays until what it owns is gone; and `preconditions` on its `uid` and `resourceVersion`, so
+//!   an object changed or replaced since it was read is refused with `409 Conflict` instead of
+//!   deleted.
 //! - Creations and patches name `fieldManager=zeabur`, so `managedFields` records Zeabur as the one
 //!   who changed those fields [k8s-field-manager], and ask for `fieldValidation=Strict`: a field
 //!   the object's schema does not know fails the request instead of being dropped silently
 //!   [k8s-validation]. A dry run adds `dryRun=All`, which runs validation and admission without
 //!   persisting [k8s-dry-run].
+//! - The answer is the object as kube-apiserver stored it, or would store it in a dry run. A
+//!   Secret's answer is decoded without its values ([`crate::secrets`]): its `data` keeps the keys,
+//!   each with an empty string.
 //!
 //! [rfc6902]: https://www.rfc-editor.org/rfc/rfc6902
 //! [k8s-ephemeral]: https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#update-ephemeralcontainers-of-the-specified-pod
@@ -25,15 +31,14 @@
 //! [k8s-validation]: https://kubernetes.io/docs/reference/using-api/api-concepts/#field-validation
 //! [k8s-dry-run]: https://kubernetes.io/docs/reference/using-api/api-concepts/#dry-run
 //! [k8s-delete-options]: https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/delete-options/
+//! [k8s-ssa]: https://kubernetes.io/docs/reference/using-api/server-side-apply/
 //! [k8s-gc]: https://kubernetes.io/docs/concepts/architecture/garbage-collection/#background-deletion
 
-use kube::api::{Api, DeleteParams, DynamicObject};
-use kube::core::{ApiResource, GroupVersionKind};
+use kube::api::{DynamicObject, Patch, PatchParams};
+use kube::core::Request;
 
-use crate::names;
-use crate::port::{
-    ClusterError, FIELD_MANAGER, ObjectTarget, Preconditions, WriteBody, WriteRequest, Written,
-};
+use crate::port::{ClusterError, ObjectTarget, WriteBody, WriteRequest, Written};
+use crate::{names, request, secrets};
 
 /// The URL path of `target`'s collection: `/api/v1/…` for the core group,
 /// `/apis/{group}/{version}/…` otherwise; without `namespaces/{namespace}/` for a cluster-scoped
@@ -52,11 +57,6 @@ pub(crate) fn collection_path(target: &ObjectTarget) -> String {
         encode(&target.namespace),
         encode(&target.plural)
     )
-}
-
-/// The URL path of `target` itself.
-pub(crate) fn object_path(target: &ObjectTarget) -> String {
-    format!("{}/{}", collection_path(target), encode(&target.name))
 }
 
 /// Refuses a target whose path would leave its segments, as reads do ([`crate::names`]):
@@ -88,123 +88,153 @@ pub(crate) fn checked(target: &ObjectTarget, with_name: bool) -> Result<(), Clus
 
 /// Percent-encodes everything but the unreserved characters of RFC 3986 section 2.3.
 fn encode(segment: &str) -> String {
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push_str(&zeabur_core::crypto::hex(&[byte]).to_ascii_uppercase());
-        }
-    }
-    out
-}
-
-/// The query string of a creation or a patch. A deletion writes no fields, so it names no field
-/// manager and no field validation, and its dry run goes in its body ([`delete_params`]).
-pub(crate) fn query(request: &WriteRequest) -> String {
-    let mut parts = vec![
-        format!("fieldManager={FIELD_MANAGER}"),
-        "fieldValidation=Strict".to_owned(),
-    ];
-    if request.dry_run {
-        parts.push("dryRun=All".to_owned());
-    }
-    parts.join("&")
+    segment
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                char::from(byte).to_string()
+            } else {
+                format!(
+                    "%{}",
+                    zeabur_core::crypto::hex(&[byte]).to_ascii_uppercase()
+                )
+            }
+        })
+        .collect()
 }
 
 /// Sends `request` as the person `client` is bound to.
+///
+/// Edge: the object written and the answer are of any kind.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the object written and the answer are of any kind"
+)]
 pub(crate) async fn write(
     client: &kube::Client,
     request: &WriteRequest,
 ) -> Result<Written, ClusterError> {
     checked(
         &request.target,
-        !matches!(request.body, WriteBody::Create(_)),
+        !matches!(
+            request.body,
+            WriteBody::Create(_) | WriteBody::CreateAs { .. }
+        ),
     )?;
-    let (builder, content_type, body) = match &request.body {
-        WriteBody::Create(object) => (
-            http::Request::post(format!(
-                "{}?{}",
-                collection_path(&request.target),
-                query(request)
-            )),
-            "application/json",
-            object,
-        ),
-        WriteBody::JsonPatch(operations) => (
-            http::Request::patch(format!(
-                "{}?{}",
-                object_path(&request.target),
-                query(request)
-            )),
-            "application/json-patch+json",
-            operations,
-        ),
-        WriteBody::EphemeralContainers(operations) => (
-            http::Request::patch(format!(
-                "{}/ephemeralcontainers?{}",
-                object_path(&request.target),
-                query(request)
-            )),
-            "application/json-patch+json",
-            operations,
-        ),
-        WriteBody::Delete(preconditions) => {
-            let target = &request.target;
-            let (group, version) = target
-                .api_version
-                .split_once('/')
-                .unwrap_or(("", target.api_version.as_str()));
-            let resource = ApiResource::from_gvk_with_plural(
-                &GroupVersionKind::gvk(group, version, &target.kind),
-                &target.plural,
-            );
-            let api = if target.namespace.is_empty() {
-                Api::<DynamicObject>::all_with(client.clone(), &resource)
-            } else {
-                Api::<DynamicObject>::namespaced_with(client.clone(), &target.namespace, &resource)
-            };
-            let answer = api
-                .delete(&target.name, &delete_params(preconditions, request.dry_run))
-                .await?;
+    let built = built(request)?;
+    let (body, warnings) = request::send(client, built).await?;
+    let decoded = if is_secret(&request.target) {
+        secrets::one(&body)
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ClusterError::Decode(e.to_string()))
+    };
+    let answer: DynamicObject = match decoded {
+        Ok(answer) => answer,
+        // A deletion that kube-apiserver finished at once answers with a `Status`.
+        Err(_status) if matches!(request.body, WriteBody::Delete(_)) => {
             return Ok(Written {
-                resource_version: answer.left().and_then(|o| o.metadata.resource_version),
+                warnings,
+                ..Written::default()
             });
         }
+        Err(error) => return Err(error),
     };
-    let bytes = serde_json::to_vec(body).map_err(|e| ClusterError::Decode(e.to_string()))?;
-    let http_request = builder
-        .header(http::header::CONTENT_TYPE, content_type)
-        .header(http::header::ACCEPT, "application/json")
-        .body(bytes)
-        .map_err(|e| ClusterError::Transport(e.to_string()))?;
-    let answer: serde_json::Value = client.request(http_request).await?;
+    if matches!(request.body, WriteBody::Delete(_)) {
+        return Ok(Written {
+            resource_version: answer.metadata.resource_version,
+            warnings,
+            ..Written::default()
+        });
+    }
+    let object = serde_json::to_value(&answer).ok();
     Ok(Written {
-        resource_version: answer
-            .pointer("/metadata/resourceVersion")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
+        resource_version: answer.metadata.resource_version,
+        generation: answer.metadata.generation,
+        uid: answer.metadata.uid,
+        object,
+        warnings,
     })
 }
 
-/// The options of a deletion [k8s-delete-options], which kube sends as its body, the dry run
-/// included: kube-apiserver reads a deletion's options from its body when it has one and only
-/// otherwise from the query string [delete-handler], so a `dryRun=All` query beside a body would
-/// be ignored and the object deleted for real.
-///
-/// [k8s-delete-options]: https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/delete-options/
-/// [delete-handler]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go
-pub(crate) fn delete_params(preconditions: &Preconditions, dry_run: bool) -> DeleteParams {
-    DeleteParams {
-        dry_run,
-        preconditions: Some(kube::api::Preconditions {
-            uid: preconditions.uid.clone(),
-            resource_version: preconditions.resource_version.clone(),
-        }),
-        grace_period_seconds: preconditions.grace_period_seconds,
-        ..DeleteParams::background()
+fn is_secret(target: &ObjectTarget) -> bool {
+    target.api_version == "v1" && target.plural == "secrets"
+}
+
+fn built_wrong(error: &kube::core::request::Error) -> ClusterError {
+    ClusterError::Transport(error.to_string())
+}
+
+/// The HTTP request of `request`.
+fn built(request: &WriteRequest) -> Result<http::Request<Vec<u8>>, ClusterError> {
+    let path = Request::new(collection_path(&request.target));
+    let name = request.target.name.as_str();
+    let patch_params = request::patch_params(request.dry_run);
+    match &request.body {
+        WriteBody::Create(object) => request::create(
+            &collection_path(&request.target),
+            object,
+            crate::port::FIELD_MANAGER,
+            request.dry_run,
+        ),
+        WriteBody::CreateAs {
+            field_manager,
+            object,
+        } => request::create(
+            &collection_path(&request.target),
+            object,
+            field_manager,
+            request.dry_run,
+        ),
+        WriteBody::JsonPatch(operations) => path
+            .patch(name, &patch_params, &json_patch(operations)?)
+            .map_err(|e| built_wrong(&e)),
+        WriteBody::MergePatch(body) => path
+            .patch(name, &patch_params, &Patch::Merge(body))
+            .map_err(|e| built_wrong(&e)),
+        WriteBody::Apply(object) => path
+            .patch(name, &patch_params, &Patch::Apply(object))
+            .map_err(|e| built_wrong(&e)),
+        WriteBody::ApplyAs {
+            field_manager,
+            object,
+            force,
+        } => {
+            let params = PatchParams {
+                field_manager: Some((*field_manager).to_owned()),
+                force: *force,
+                ..patch_params
+            };
+            path.patch(name, &params, &Patch::Apply(object))
+                .map_err(|e| built_wrong(&e))
+        }
+        WriteBody::EphemeralContainers(operations) => path
+            .patch_subresource(
+                "ephemeralcontainers",
+                name,
+                &patch_params,
+                &json_patch(operations)?,
+            )
+            .map_err(|e| built_wrong(&e)),
+        WriteBody::Delete(preconditions) => path
+            .delete(
+                name,
+                &request::delete_params(preconditions, request.dry_run),
+            )
+            .map_err(|e| built_wrong(&e)),
     }
+}
+
+/// The operations of a plan as kube's JSON Patch.
+///
+/// Edge: the operations are a JSON Patch, whose values are JSON of any shape.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the operations are a JSON Patch, whose values are JSON of any shape"
+)]
+fn json_patch(operations: &serde_json::Value) -> Result<Patch<()>, ClusterError> {
+    serde_json::from_value(operations.clone())
+        .map(Patch::Json)
+        .map_err(|e| ClusterError::Decode(e.to_string()))
 }
 
 #[cfg(test)]
@@ -269,14 +299,10 @@ mod tests {
     }
 
     #[test]
-    fn paths_follow_the_api_group() {
+    fn a_creation_is_posted_to_its_collection() {
         assert_eq!(
-            object_path(&target("v1", "configmaps")),
-            "/api/v1/namespaces/shop/configmaps/web"
-        );
-        assert_eq!(
-            object_path(&target("apps/v1", "deployments")),
-            "/apis/apps/v1/namespaces/shop/deployments/web"
+            collection_path(&target("v1", "configmaps")),
+            "/api/v1/namespaces/shop/configmaps"
         );
         assert_eq!(
             collection_path(&target("networking.k8s.io/v1", "ingresses")),
@@ -287,43 +313,6 @@ mod tests {
             namespace: String::new(),
             ..target("v1", "namespaces")
         };
-        assert_eq!(object_path(&namespace), "/api/v1/namespaces/web");
-    }
-
-    #[test]
-    fn every_write_names_the_manager_and_asks_for_strict_validation() {
-        let mut request = WriteRequest {
-            target: target("apps/v1", "deployments"),
-            body: WriteBody::Create(serde_json::json!({})),
-            dry_run: true,
-        };
-        assert_eq!(
-            query(&request),
-            "fieldManager=zeabur&fieldValidation=Strict&dryRun=All"
-        );
-        request.body = WriteBody::JsonPatch(serde_json::json!([]));
-        request.dry_run = false;
-        assert_eq!(
-            query(&request),
-            "fieldManager=zeabur&fieldValidation=Strict"
-        );
-    }
-
-    #[test]
-    fn a_deletion_propagates_in_the_background_and_names_its_preconditions() {
-        let preconditions = Preconditions {
-            uid: Some("u-1".to_owned()),
-            resource_version: Some("42".to_owned()),
-            grace_period_seconds: None,
-        };
-        let body = |dry_run| serde_json::to_value(delete_params(&preconditions, dry_run)).unwrap();
-        let options = body(false);
-        assert_eq!(options["propagationPolicy"], "Background");
-        assert_eq!(
-            options["preconditions"],
-            serde_json::json!({"uid": "u-1", "resourceVersion": "42"})
-        );
-        assert_eq!(options.get("dryRun"), None);
-        assert_eq!(body(true)["dryRun"], serde_json::json!(["All"]));
+        assert_eq!(collection_path(&namespace), "/api/v1/namespaces");
     }
 }

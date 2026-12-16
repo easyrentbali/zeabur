@@ -2,18 +2,25 @@
 
 use std::collections::BTreeMap;
 
-use k8s_openapi::api::core::v1::{Probe, ResourceRequirements, Service as KubeService};
+use k8s_openapi::api::core::v1::{
+    ConfigMap, PersistentVolumeClaim, PodSpec, Probe, ResourceRequirements, Secret,
+    Service as KubeService,
+};
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
-use serde_json::Value;
 use zeabur_model::adapters::provenance::{detect_tool, managed_by};
-use zeabur_model::adapters::{Conventions, LABEL_SHARED_VARIABLES, error_pages, traefik};
+use zeabur_model::adapters::{Conventions, error_pages, traefik};
+use zeabur_model::http_route::{
+    HttpRoute, HttpRouteRules, HttpRouteRulesBackendRefs, PathMatchType,
+};
+use zeabur_model::kernel::names::public_port_of;
 use zeabur_model::{
-    Attribution, Container, ContainerResources, Endpoint, NamespaceAttribution, Origin, PageServer,
-    ProbeHandler, ProbeSummary, Probes, Project, Provenance, Quantities, Resource, ResourceKind,
-    Route, RouteMiddleware, RouteRule, RouteTls, Service, WorkloadRef, WorkloadSelector,
+    Attribution, Container, ContainerResources, Endpoint, NamespaceAttribution, ObjectReference,
+    OpenedPort, PageServer, ProbeHandler, ProbeSummary, Probes, Project, Provenance, Resource,
+    ResourceKind, ResourceList, Route, RouteMiddleware, RouteRule, RouteTls, RunAs, Service,
+    ServiceRole, WorkloadRef, WorkloadSelector,
 };
 
 use crate::attribution::{attribution_of, ingress_backends, relations_of};
@@ -40,13 +47,12 @@ pub fn provenance(meta: &ObjectMeta) -> Provenance {
 
 /// One namespace as a project.
 ///
-/// A service per workload with its containers; every Kubernetes Service and Ingress that reaches
-/// a workload, once, which the services name; and every ConfigMap, Secret, PVC, Service and
-/// Ingress with the workloads it belongs to.
+/// A service per workload with its containers, every Kubernetes Service
+/// and Ingress that reaches a workload (once, which the services name), and every ConfigMap,
+/// Secret, PVC, Service and Ingress with the workloads it belongs to.
 ///
-/// The references between workloads and resources ([`crate::relations`]) decide who owns what,
-/// but are not part of the project: the same edges are in the services' endpoint and route
-/// names, their containers' variables and mounts, and each resource's owners.
+/// The references between workloads and resources ([`crate::relations`]) decide who owns what, but
+/// are not part of the project.
 #[must_use]
 pub fn project(snapshot: &Snapshot) -> Project {
     project_with(snapshot, &Conventions::ZEABUR)
@@ -56,7 +62,8 @@ pub fn project(snapshot: &Snapshot) -> Project {
 #[must_use]
 pub fn project_with(snapshot: &Snapshot, conventions: &Conventions) -> Project {
     let all = workloads(snapshot);
-    let attribution = attribution_of(snapshot, &all, &relations_of(snapshot, &all));
+    let graph = crate::OwnerGraph::new(snapshot);
+    let attribution = attribution_of(snapshot, &all, &relations_of(snapshot, &all, &graph));
     let index = Index::new(snapshot, &attribution);
     let services: Vec<Service> = all
         .into_iter()
@@ -66,7 +73,7 @@ pub fn project_with(snapshot: &Snapshot, conventions: &Conventions) -> Project {
     let endpoints = snapshot
         .services
         .iter()
-        .filter(|o| owned(attribution.services.get(name_of(&o.metadata))))
+        .filter(|o| owned(attribution.of::<KubeService>(name_of(&o.metadata))))
         .map(endpoint);
     let mut maintained: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (owner, hosts) in snapshot
@@ -80,11 +87,12 @@ pub fn project_with(snapshot: &Snapshot, conventions: &Conventions) -> Project {
         .ingresses
         .iter()
         .filter(|o| error_pages::maintenance_of(o).is_none())
-        .filter(|o| owned(attribution.ingresses.get(name_of(&o.metadata))))
+        .filter(|o| owned(attribution.of::<Ingress>(name_of(&o.metadata))))
         .map(|o| {
             let hosts = maintained.remove(name_of(&o.metadata));
             route(o, hosts.unwrap_or_default())
         });
+    let owners = crate::owners(snapshot, &graph, &services);
     Project {
         namespace: snapshot.namespace.clone(),
         connections: connections(&snapshot.namespace, &services),
@@ -93,6 +101,7 @@ pub fn project_with(snapshot: &Snapshot, conventions: &Conventions) -> Project {
         routes: by_name(routes, |r| &r.name),
         resources: resources(snapshot, &attribution),
         page_server: page_server(snapshot),
+        owners,
     }
 }
 
@@ -144,7 +153,7 @@ impl<'a> Index<'a> {
         let mut endpoints: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for object in &snapshot.services {
             let name = name_of(&object.metadata);
-            if let Some(owners) = attribution.services.get(name) {
+            if let Some(owners) = attribution.of::<KubeService>(name) {
                 for owner in &owners.owners {
                     endpoints.entry(owner).or_default().push(name);
                 }
@@ -153,7 +162,7 @@ impl<'a> Index<'a> {
         let mut routes: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for object in &snapshot.ingresses {
             let name = name_of(&object.metadata);
-            if let Some(owners) = attribution.ingresses.get(name) {
+            if let Some(owners) = attribution.of::<Ingress>(name) {
                 for owner in &owners.owners {
                     routes.entry(owner).or_default().push(name);
                 }
@@ -181,28 +190,52 @@ impl<'a> Index<'a> {
     }
 }
 
+/// The user and groups `spec`'s pods run as, and whether the kubelet checks that it is not root:
+/// its first container's security context, else the pod's; `None` when it sets none.
+fn run_as(spec: &PodSpec) -> Option<RunAs> {
+    let pod = spec.security_context.as_ref();
+    let container = spec
+        .containers
+        .first()
+        .and_then(|c| c.security_context.as_ref());
+    let run_as = RunAs {
+        user: container
+            .and_then(|c| c.run_as_user)
+            .or_else(|| pod.and_then(|p| p.run_as_user)),
+        group: container
+            .and_then(|c| c.run_as_group)
+            .or_else(|| pod.and_then(|p| p.run_as_group)),
+        fs_group: pod.and_then(|p| p.fs_group),
+        non_root: container
+            .and_then(|c| c.run_as_non_root)
+            .or_else(|| pod.and_then(|p| p.run_as_non_root)),
+    };
+    (run_as != RunAs::default()).then_some(run_as)
+}
+
 /// A Kubernetes Service as an endpoint, as [`project`] lists it. It reads the Service alone, so
 /// one endpoint serves every workload the Service selects.
 #[must_use]
 pub fn endpoint(object: &KubeService) -> Endpoint {
     let name = name_of(&object.metadata);
+    let type_ = object.spec.as_ref().and_then(|spec| spec.type_.clone());
+    let opens = public_port_of(name)
+        .filter(|_| type_.as_deref() == Some("LoadBalancer"))
+        .map(|(service, port)| OpenedPort {
+            service: service.to_owned(),
+            port,
+        });
     Endpoint {
         name: name.to_owned(),
-        type_: object.spec.as_ref().and_then(|spec| spec.type_.clone()),
+        type_,
         cluster_ip: object
             .spec
             .as_ref()
             .and_then(|spec| spec.cluster_ip.clone()),
         ports: ports(object),
-        external_addresses: object
-            .status
-            .iter()
-            .filter_map(|status| status.load_balancer.as_ref())
-            .flat_map(|lb| lb.ingress.iter().flatten())
-            .filter_map(|i| i.ip.clone().or_else(|| i.hostname.clone()))
-            .collect(),
+        opens,
         provenance: provenance(&object.metadata),
-        origin: Origin::object("Service", name),
+        origin: ObjectReference::object("Service", name),
     }
 }
 
@@ -232,7 +265,7 @@ fn route(object: &Ingress, mut maintenance: Vec<String>) -> Route {
         .flat_map(|entry| {
             entry.hosts.iter().flatten().map(|host| RouteTls {
                 host: host.clone(),
-                secret: entry.secret_name.clone(),
+                secret_name: entry.secret_name.clone(),
             })
         })
         .collect();
@@ -304,8 +337,9 @@ fn route(object: &Ingress, mut maintenance: Vec<String>) -> Route {
         },
         issuer,
         tls,
+        errors: Vec::new(),
         provenance: provenance(&object.metadata),
-        origin: Origin::object("Ingress", name),
+        origin: ObjectReference::object("Ingress", name),
     }
 }
 
@@ -313,7 +347,7 @@ fn route(object: &Ingress, mut maintenance: Vec<String>) -> Route {
 ///
 /// Each is named by the services whose Kubernetes Services it sends to. A route named as an Ingress
 /// is left out: the document names routes by name alone.
-pub fn with_http_routes(project: &mut Project, http_routes: &[Value]) {
+pub fn with_http_routes(project: &mut Project, http_routes: &[HttpRoute]) {
     let page = project.page_server.as_ref().map(|p| p.service.clone());
     for route in http_routes
         .iter()
@@ -331,6 +365,7 @@ pub fn with_http_routes(project: &mut Project, http_routes: &[Value]) {
                 service.route_names.push(route.name.clone());
                 service.route_names.sort();
                 service.route_names.dedup();
+                service.role = service.role_now();
             }
         }
         project.routes.push(route);
@@ -340,34 +375,20 @@ pub fn with_http_routes(project: &mut Project, http_routes: &[Value]) {
 
 /// An `HTTPRoute` as a route. While it shows the maintenance page of page server `page`, its
 /// other `backendRefs` have weight 0 and still name the services it returns to.
-fn http_route(object: &Value, page: Option<&str>) -> Option<Route> {
-    let meta: ObjectMeta = serde_json::from_value(object.get("metadata")?.clone()).ok()?;
+fn http_route(object: &HttpRoute, page: Option<&str>) -> Option<Route> {
+    let meta = &object.metadata;
     let name = meta.name.clone()?;
-    let strings = |at: &str| -> Vec<String> {
-        object
-            .pointer(at)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect()
-    };
-    let hostnames = strings("/spec/hostnames");
-    let rules: Vec<Value> = object
-        .pointer("/spec/rules")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let page_refs: Vec<&Value> = rules
+    let hostnames = object.spec.hostnames.clone().unwrap_or_default();
+    let rules = object.spec.rules.as_deref().unwrap_or_default();
+    let page_refs: Vec<&HttpRouteRulesBackendRefs> = rules
         .iter()
-        .filter_map(|rule| rule.get("backendRefs").and_then(Value::as_array))
-        .flat_map(|refs| page_refs(refs, page))
+        .flat_map(|rule| page_refs(rule.backend_refs.as_deref().unwrap_or_default(), page))
         .collect();
-    let route_rules = http_route_rules(&name, &hostnames, &rules, &|b| page_refs.contains(&b));
+    let route_rules = http_route_rules(&name, &hostnames, rules, &|b| page_refs.contains(&b));
     let mut backends: Vec<String> = route_rules.iter().map(|r| r.service.clone()).collect();
     backends.sort();
     backends.dedup();
-    let redirects = http_route_redirects(&name, &hostnames, &rules);
+    let redirects = http_route_redirects(&name, &hostnames, rules);
     Some(Route {
         maintenance: if page_refs.is_empty() {
             Vec::new()
@@ -385,19 +406,24 @@ fn http_route(object: &Value, page: Option<&str>) -> Option<Route> {
         error_pages: None,
         issuer: None,
         tls: Vec::new(),
-        provenance: provenance(&meta),
-        origin: Origin::object("HTTPRoute", &name),
+        errors: object.errors.clone(),
+        provenance: provenance(meta),
+        origin: ObjectReference::object("HTTPRoute", &name),
         name,
     })
 }
 
 /// The `backendRefs` among `refs` that send to page server `page`. When the page server is not
 /// known, it is the one of weight 1 next to others of weight 0, as maintenance leaves them.
-fn page_refs<'v>(refs: &'v [Value], page: Option<&str>) -> Vec<&'v Value> {
-    let weight = |b: &Value| b.get("weight").and_then(Value::as_i64).unwrap_or(1);
+fn page_refs<'v>(
+    refs: &'v [HttpRouteRulesBackendRefs],
+    page: Option<&str>,
+) -> Vec<&'v HttpRouteRulesBackendRefs> {
+    let weight = |b: &HttpRouteRulesBackendRefs| b.weight.unwrap_or(1);
     page.map_or_else(
         || {
-            let shown: Vec<&Value> = refs.iter().filter(|b| weight(b) != 0).collect();
+            let shown: Vec<&HttpRouteRulesBackendRefs> =
+                refs.iter().filter(|b| weight(b) != 0).collect();
             match shown.as_slice() {
                 [one] if refs.len() > 1 && weight(one) == 1 => vec![*one],
                 _ => Vec::new(),
@@ -405,7 +431,7 @@ fn page_refs<'v>(refs: &'v [Value], page: Option<&str>) -> Vec<&'v Value> {
         },
         |page| {
             refs.iter()
-                .filter(|b| b.get("name").and_then(Value::as_str) == Some(page))
+                .filter(|b| b.name.as_deref() == Some(page))
                 .collect()
         },
     )
@@ -416,8 +442,8 @@ fn page_refs<'v>(refs: &'v [Value], page: Option<&str>) -> Vec<&'v Value> {
 fn http_route_rules(
     name: &str,
     hostnames: &[String],
-    rules: &[Value],
-    skipped: &dyn Fn(&Value) -> bool,
+    rules: &[HttpRouteRules],
+    skipped: &dyn Fn(&HttpRouteRulesBackendRefs) -> bool,
 ) -> Vec<RouteRule> {
     let hosts: Vec<Option<String>> = if hostnames.is_empty() {
         vec![None]
@@ -426,20 +452,14 @@ fn http_route_rules(
     };
     let mut route_rules = Vec::new();
     for (r, rule) in rules.iter().enumerate() {
-        let refs = rule.get("backendRefs");
         let paths: Vec<(String, String)> = rule
-            .get("matches")
-            .and_then(Value::as_array)
-            .into_iter()
+            .matches
+            .iter()
             .flatten()
-            .filter_map(|m| m.get("path"))
+            .filter_map(|m| m.path.as_ref())
             .map(|p| {
-                let kind = p
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("PathPrefix");
-                let value = p.get("value").and_then(Value::as_str).unwrap_or("/");
-                (value.to_owned(), path_type(kind).to_owned())
+                let value = p.value.as_deref().unwrap_or("/");
+                (value.to_owned(), path_type(p.r#type).to_owned())
             })
             .collect();
         let paths = if paths.is_empty() {
@@ -447,31 +467,17 @@ fn http_route_rules(
         } else {
             paths
         };
-        for (b, backend) in refs
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            let local = !skipped(backend)
-                && backend.get("namespace").is_none()
-                && backend
-                    .get("group")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .is_empty()
-                && backend
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Service")
-                    == "Service";
-            let Some(service) = backend
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|_| local)
-            else {
+        for (b, backend) in rule.backend_refs.iter().flatten().enumerate() {
+            let Some(service) = backend.name.as_deref().filter(|n| !n.is_empty()) else {
                 continue;
             };
+            let local = !skipped(backend)
+                && backend.namespace.is_none()
+                && backend.group.as_deref().unwrap_or_default().is_empty()
+                && backend.kind.as_deref().unwrap_or("Service") == "Service";
+            if !local {
+                continue;
+            }
             for host in &hosts {
                 for (path, kind) in &paths {
                     route_rules.push(RouteRule {
@@ -479,8 +485,8 @@ fn http_route_rules(
                         path: Some(path.clone()),
                         path_type: Some(kind.clone()),
                         service: service.to_owned(),
-                        port: backend.get("port").map(Value::to_string),
-                        origin: Origin::field(
+                        port: backend.port.map(|p| p.to_string()),
+                        origin: ObjectReference::field(
                             "HTTPRoute",
                             name,
                             format!("spec.rules[{r}].backendRefs[{b}]"),
@@ -494,41 +500,35 @@ fn http_route_rules(
 }
 
 /// The redirect of each hostname of an `HTTPRoute` whose rules redirect.
-fn http_route_redirects(name: &str, hostnames: &[String], rules: &[Value]) -> Vec<RouteMiddleware> {
+fn http_route_redirects(
+    name: &str,
+    hostnames: &[String],
+    rules: &[HttpRouteRules],
+) -> Vec<RouteMiddleware> {
     let redirect = rules
         .iter()
-        .flat_map(|rule| {
-            rule.get("filters")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .find_map(|f| f.get("requestRedirect"));
+        .flat_map(|rule| rule.filters.iter().flatten())
+        .find_map(|f| f.request_redirect.as_ref());
     redirect.map_or_else(Vec::new, |redirect| {
         hostnames
             .iter()
             .map(|host| RouteMiddleware {
                 host: Some(host.clone()),
                 middleware: name.to_owned(),
-                to: redirect
-                    .get("hostname")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                permanent: Some(matches!(
-                    redirect.get("statusCode").and_then(Value::as_i64),
-                    Some(301 | 308)
-                )),
+                to: redirect.hostname.clone(),
+                permanent: Some(matches!(redirect.status_code, Some(301 | 308))),
             })
             .collect()
     })
 }
 
-/// The Ingress `pathType` for a Gateway API path match type.
-fn path_type(kind: &str) -> &'static str {
+/// The Ingress `pathType` for a Gateway API path match type. An absent type is `PathPrefix`; a
+/// type Zeabur does not know is left to the implementation, as `ImplementationSpecific` is.
+const fn path_type(kind: Option<PathMatchType>) -> &'static str {
     match kind {
-        "Exact" => "Exact",
-        "PathPrefix" => "Prefix",
-        _ => "ImplementationSpecific",
+        Some(PathMatchType::Exact) => "Exact",
+        None | Some(PathMatchType::PathPrefix) => "Prefix",
+        Some(PathMatchType::RegularExpression | PathMatchType::Unknown) => "ImplementationSpecific",
     }
 }
 
@@ -567,13 +567,21 @@ fn service(
             })
         })
         .collect();
+    // The first container is the service's own; a screen that takes `containers[0]` must not get
+    // an init container.
+    projected.sort_by_key(|c| c.init);
     crate::restart::mark(snapshot, &index.objects, workload, &mut projected);
     let me = workload.reference();
     let summary = summarise_with(snapshot, workload, conventions);
     let pods = crate::pods::pods_of(snapshot, workload);
     let mut service = Service {
         id: zeabur_model::id::service(&snapshot.namespace, me.kind, &me.name),
-        status: crate::health::status(&summary, &pods, snapshot.now),
+        status: crate::health::status(
+            &summary,
+            crate::workload::stage(snapshot, workload),
+            &pods,
+            snapshot.now,
+        ),
         workload: summary,
         pods,
         containers: projected,
@@ -585,8 +593,8 @@ fn service(
             .annotations
             .as_ref()
             .and_then(zeabur_model::ConfigReload::from_annotations),
-        pod_security: workload.pod_spec().map(crate::pod_security::level),
-        run_as: workload.pod_spec().and_then(crate::pod_security::run_as),
+        image_updates: None,
+        run_as: workload.pod_spec().and_then(run_as),
         selector: workload.selector().map(|selector| WorkloadSelector {
             match_labels: selector.match_labels.clone().unwrap_or_default(),
             expressions: selector
@@ -595,9 +603,33 @@ fn service(
                 .is_some_and(|e| !e.is_empty()),
         }),
         diagnoses: Vec::new(),
+        role: ServiceRole::default(),
+        verdict: None,
     };
+    service.image_updates = image_updates(workload, &service.containers);
     service.data_store = data_store(&service);
+    service.role = service.role_now();
     service
+}
+
+/// A long-running workload's Keel setting, and the policies its regular containers' images allow.
+fn image_updates(
+    workload: Workload<'_>,
+    containers: &[Container],
+) -> Option<zeabur_model::ImageUpdates> {
+    if matches!(
+        workload.kind(),
+        zeabur_model::WorkloadKind::Job | zeabur_model::WorkloadKind::CronJob
+    ) {
+        return None;
+    }
+    Some(zeabur_model::ImageUpdates::read(
+        workload.meta().annotations.iter().flatten(),
+        containers
+            .iter()
+            .filter(|c| !c.init)
+            .filter_map(|c| c.image.as_deref()),
+    ))
 }
 
 /// A declared port, without the default protocol.
@@ -613,7 +645,7 @@ fn container_port(port: &k8s_openapi::api::core::v1::ContainerPort) -> zeabur_mo
 /// neither.
 fn container_resources(resources: &ResourceRequirements) -> Option<ContainerResources> {
     let pick = |map: Option<&BTreeMap<String, Quantity>>| {
-        Quantities::new(
+        ResourceList::written(
             map.and_then(|m| m.get("cpu")).map(|q| q.0.clone()),
             map.and_then(|m| m.get("memory")).map(|q| q.0.clone()),
         )
@@ -698,16 +730,11 @@ fn resources(snapshot: &Snapshot, attribution: &NamespaceAttribution) -> Vec<Res
             attribution: owners.clone(),
             provenance: provenance(meta),
             key_count: keys,
-            shared_variables: meta
-                .labels
-                .as_ref()
-                .and_then(|l| l.get(LABEL_SHARED_VARIABLES))
-                .is_some_and(|v| v == "true"),
-            origin: Origin::object(kind.as_str(), name),
+            origin: ObjectReference::object(kind.as_str(), name),
         });
     };
     for object in &snapshot.config_maps {
-        if let Some(owners) = attribution.config_maps.get(name_of(&object.metadata)) {
+        if let Some(owners) = attribution.of::<ConfigMap>(name_of(&object.metadata)) {
             let keys = key_count(object);
             push(
                 ResourceKind::ConfigMap,
@@ -719,16 +746,13 @@ fn resources(snapshot: &Snapshot, attribution: &NamespaceAttribution) -> Vec<Res
     }
     for object in &snapshot.secrets {
         let name = name_of(&object.metadata);
-        if let Some(owners) = attribution.secrets.get(name) {
+        if let Some(owners) = attribution.of::<Secret>(name) {
             let keys = snapshot.secret_key_counts.get(name).copied();
             push(ResourceKind::Secret, &object.metadata, owners, keys);
         }
     }
     for object in &snapshot.persistent_volume_claims {
-        if let Some(owners) = attribution
-            .persistent_volume_claims
-            .get(name_of(&object.metadata))
-        {
+        if let Some(owners) = attribution.of::<PersistentVolumeClaim>(name_of(&object.metadata)) {
             push(
                 ResourceKind::PersistentVolumeClaim,
                 &object.metadata,
@@ -738,15 +762,47 @@ fn resources(snapshot: &Snapshot, attribution: &NamespaceAttribution) -> Vec<Res
         }
     }
     for object in &snapshot.services {
-        if let Some(owners) = attribution.services.get(name_of(&object.metadata)) {
+        if let Some(owners) = attribution.of::<KubeService>(name_of(&object.metadata)) {
             push(ResourceKind::Service, &object.metadata, owners, None);
         }
     }
     for object in &snapshot.ingresses {
-        if let Some(owners) = attribution.ingresses.get(name_of(&object.metadata)) {
+        if let Some(owners) = attribution.of::<Ingress>(name_of(&object.metadata)) {
             push(ResourceKind::Ingress, &object.metadata, owners, None);
         }
     }
     out.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use k8s_openapi::api::core::v1::PodSpec;
+    use serde_json::json;
+    use zeabur_model::RunAs;
+
+    use super::run_as;
+
+    #[test]
+    fn a_container_user_wins_over_the_pod_and_the_groups_come_along() {
+        let spec: PodSpec = serde_json::from_value(json!({
+            "securityContext": {"runAsUser": 1000, "fsGroup": 1000, "runAsNonRoot": true},
+            "containers": [{"name": "app", "image": "app", "securityContext": {
+                "runAsUser": 1001, "runAsGroup": 1002}}]
+        }))
+        .unwrap();
+        assert_eq!(
+            run_as(&spec),
+            Some(RunAs {
+                user: Some(1001),
+                group: Some(1002),
+                fs_group: Some(1000),
+                non_root: Some(true),
+            })
+        );
+        let plain: PodSpec =
+            serde_json::from_value(json!({"containers": [{"name": "app", "image": "app"}]}))
+                .unwrap();
+        assert_eq!(run_as(&plain), None);
+    }
 }

@@ -1,0 +1,59 @@
+{
+  "impact": [
+    {
+      "kind": "Deployment",
+      "name": "web"
+    }
+  ],
+  "objects": [
+    {
+      "target": {
+        "kind": "Deployment",
+        "name": "web"
+      },
+      "write": {
+        "type": "delete",
+        "uid": "d-web",
+        "resourceVersion": "20"
+      }
+    }
+  ],
+  "warnings": [
+    {
+      "type": "deletesDependents",
+      "dependents": [
+        {
+          "kind": "ReplicaSet",
+          "name": "web-5d8f7c6b9"
+        },
+        {
+          "kind": "Pod",
+          "name": "web-5d8f7c6b9-k2x8p"
+        }
+      ],
+      "target": {
+        "kind": "Deployment",
+        "name": "web"
+      }
+    },
+    {
+      "type": "stays",
+      "object": {
+        "kind": "Secret",
+        "name": "keys"
+      },
+      "reason": "notSelected"
+    },
+    {
+      "type": "stays",
+      "object": {
+        "kind": "ConfigMap",
+        "name": "settings"
+      },
+      "pods": [
+        "debug"
+      ],
+      "reason": "shared"
+    }
+  ]
+}

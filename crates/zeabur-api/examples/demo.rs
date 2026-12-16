@@ -13,6 +13,10 @@
 //!
 //! `ZEABUR_DEMO_NOW=2026-10-26T09:00:00Z` (RFC 3339) is the "now" of every relative object time and
 //! of plan expiry.
+//!
+//! `ZEABUR_DEMO_SCENES=crashloop` adds each named scene of `fixtures/scenes/` as a project: objects
+//! captured from a real cluster (see `zeabur_test_support::scene`).
+//!
 //! `ZEABUR_DEMO_FORBID=events.events.k8s.io,pods` refuses those cluster-wide reads (`nodes`,
 //! `pods`, `nodes.metrics.k8s.io`, `events.events.k8s.io`, `plans.upgrade.cattle.io`), to see a
 //! section's permission state; the listed kinds but `pods` are also refused in every namespace
@@ -28,18 +32,36 @@
 //! holds the projects as the demo starts and `wiki`, deleted since. A store on 127.0.0.1 answers
 //! the `DownloadRequest`s, so restore plans list what a backup holds.
 //!
+//! `ZEABUR_DEMO_WARN=Deployment/web=<text>` makes kube-apiserver warn with each write of
+//! `Deployment/web`, so plans show the warning; `;` separates more objects.
+//!
+//! `ZEABUR_DEMO_WRONG_PORT=1` adds `lab/checkout`, a built service whose app does not listen on
+//! its port 8080 while its image declares 3000; `no-expose` makes the image declare none.
+//!
+//! `ZEABUR_DEMO_BUILD_AGENT=1` builds `blog/docs` with the `agent` builder, whose newest run
+//! reports the Dockerfile the model wrote; `stopped` reports a plan that found no app.
+//!
 //! `ZEABUR_DEMO_DELETING=1` adds a project, `archive`, that a database's finalizer keeps from
 //! being deleted.
 //!
-//! K8up backs up shop's Redis volume nightly to R2; the newest run failed. `ZEABUR_DEMO_K8UP=none`
-//! leaves it uninstalled. The cluster lists one S3 destination, `r2-backups`.
+//! K8up backs up shop's Redis volume nightly to R2; the newest run failed. It also backs up
+//! billing's `db-data` with a `Schedule` whose Backup and Prune runs each own a Job.
+//! `ZEABUR_DEMO_K8UP=none` leaves it uninstalled. The cluster lists one S3 destination,
+//! `r2-backups`.
+//! lab's object store `files` answers through an in-memory S3 gateway, so its Files tab browses
+//! and changes bucket `uploads` (uploads in parts are not played).
 //!
 //! Alerting sends shop's deploy failures to Slack and the cluster's node alerts to Telegram; a
 //! second shop channel was rejected by Alertmanager. `ZEABUR_DEMO_ALERTING=none` leaves it
 //! uninstalled.
 //!
+//! `ZEABUR_DEMO_IDENTITY=none` leaves Zeabur Identity uninstalled; the API tokens stay.
+//!
+//! `ZEABUR_DEMO_MEMBER=shop,blog` acts as a member with a role in those projects only: every other
+//! namespace's objects are refused, and so is creating a namespace.
+//!
 //! `storageclasses.storage.k8s.io` and `persistentvolumes` in `ZEABUR_DEMO_FORBID` refuse
-//! reading the storage classes (local-path, the default, and Longhorn) and the volumes behind
+//! reading the storage classes (local-path, the default, and Longhorn's) and the volumes behind
 //! claims.
 //!
 //! `ZEABUR_DEMO_KEEL=1` installs Keel, so a project offers Deploy from Git and Upload a folder;
@@ -52,28 +74,30 @@
 //! at the start: it is installed on `acme` and `bob`, and `acme` is granted to `shop`.
 //! `ZEABUR_DEMO_GITHUB=uninstalled` makes the App at the start, installed nowhere.
 //!
-//! The Error pages template has a made-up idle use of 9 MiB, so turning on a domain's error pages
-//! says the cluster has room; `ZEABUR_DEMO_TEMPLATE_IDLE=large` makes it 24 GiB, to see it tight.
-//!
 //! `namespaces` in `ZEABUR_DEMO_FORBID` refuses creating projects. New public URLs are suggested
 //! under `apps.example.com` with HTTPS from the `ClusterIssuer` `letsencrypt`;
 //! `ZEABUR_DEMO_NO_DOMAINS=1` leaves both unset.
 //!
-//! `ZEABUR_DEMO_RKE2=1` makes the cluster an RKE2 one installed by Zeabur Installer: the nodes
-//! have addresses and a location, the control plane runs as static pods, and the installer's
-//! record `kube-system/zeabur-installer` exists, so install steps name the installer.
+//! `ZEABUR_DEMO_RKE2=1` makes the cluster an RKE2 one: the nodes have addresses and a location,
+//! and the control plane runs as static pods.
 //!
 //! The `web` pods have no shell, so their terminal offers a debug container, which starts a moment
 //! after it is added, as do tools pods and node shells. With `ZEABUR_DEMO_RKE2=1`, `vps-2` also has
 //! a node shell Bob left behind, which ended when its time ran out; a node shell's terminal is the
 //! in-memory cluster's echo shell, with a root prompt. `ZEABUR_DEMO_TOOLS=1` hands the session a
 //! made-up token, so the kubectl terminal is offered: a project's, and the whole cluster's from the
-//! Cluster page's header.
+//! Cluster page's header. `ZEABUR_DEMO_EDITED=1` adds Trivy Operator's `HelmChart` as Zeabur wrote
+//! it, with `.spec.version` changed by kubectl, so its plan shows the field conflict.
 //!
 //! Node maintenance: `vps-3` holds Zeabur itself, a bare pod (`lab/debug-toolbox`) and `shop`'s
 //! `db-0` on a local-path volume pinned to it, so the node list counts what a drain would move and
 //! what it would leave.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "example, not shipped"
+)]
 #![expect(
     clippy::expect_used,
     reason = "fixed example data; a typo should stop the demo"
@@ -95,19 +119,23 @@ use sha2::{Digest as _, Sha256};
 use zeabur_api::access::{ClusterAccess, Handoff};
 use zeabur_api::images::registry::{Answer, Get, Transport};
 use zeabur_core::problem::Problem;
-use zeabur_kube::k8s_openapi::api::apps::v1::ReplicaSet;
-use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, Node, Pod, Secret};
-use zeabur_kube::k8s_openapi::api::events::v1::Event;
+use zeabur_kube::k8s_openapi::api::core::v1::{Namespace, Pod};
 use zeabur_kube::k8s_openapi::api::storage::v1::StorageClass;
+use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
 use zeabur_kube::k8s_openapi::jiff::{SignedDuration, Timestamp};
-use zeabur_kube::memory::{MemoryCluster, State};
+use zeabur_kube::memory::{MemoryCluster, PrinterColumn, State};
 use zeabur_kube::{
     Cluster, ClusterFacts, DynamicObject, Identity, NamespaceObjects, SecretSummary, ServedResource,
 };
 use zeabur_modules::alertmanager as am;
+use zeabur_test_support::scene::Scene;
 
 fn from<T: serde::de::DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).expect("valid example object")
+}
+
+fn from_typed(object: impl serde::Serialize) -> DynamicObject {
+    from(serde_json::to_value(object).expect("serialisable example object"))
 }
 
 /// One of Zeabur Identity's objects in `zeabur-identity`, labelled with its user when it has one.
@@ -145,7 +173,7 @@ fn people() -> Vec<DynamicObject> {
             "Credential",
             name,
             created,
-            &json!({"user": user, "type": "Passkey",
+            &json!({"user": user,
             "passkey": {"credentialId": name, "record": "{}", "backupEligible": false,
                         "label": label}}),
             extra,
@@ -220,7 +248,7 @@ fn people() -> Vec<DynamicObject> {
             "Credential",
             "cred-carol-github",
             "2026-07-22T02:00:00Z",
-            &json!({"user": "carol", "type": "GitHub",
+            &json!({"user": "carol",
                     "external": {"issuer": "https://github.com", "subject": "1048576"}}),
             &json!({}),
         ),
@@ -232,29 +260,51 @@ fn people() -> Vec<DynamicObject> {
 }
 
 /// What Bob and Carol may do: Bob develops `shop` and views `blog`, Carol views five projects.
+/// The API token `github-actions` develops `shop`, `grafana` views `shop` and `blog`, and
+/// `backup-bot` develops `billing`.
 fn member_roles() -> Vec<DynamicObject> {
-    use zeabur_api::members::access::{ProjectRole, baseline_binding, role_binding};
+    use zeabur_api::members::access::{Holder, ProjectRole, baseline_binding, role_binding};
     let roles = [
-        ("bob", "shop", ProjectRole::Developer),
-        ("bob", "blog", ProjectRole::Viewer),
-        ("carol", "shop", ProjectRole::Viewer),
-        ("carol", "blog", ProjectRole::Viewer),
-        ("carol", "billing", ProjectRole::Viewer),
-        ("carol", "payments", ProjectRole::Viewer),
-        ("carol", "analytics", ProjectRole::Viewer),
+        (Holder::member("bob"), "shop", ProjectRole::Developer),
+        (Holder::member("bob"), "blog", ProjectRole::Viewer),
+        (Holder::member("carol"), "shop", ProjectRole::Viewer),
+        (Holder::member("carol"), "blog", ProjectRole::Viewer),
+        (Holder::member("carol"), "billing", ProjectRole::Viewer),
+        (Holder::member("carol"), "payments", ProjectRole::Viewer),
+        (Holder::member("carol"), "analytics", ProjectRole::Viewer),
+        (
+            Holder::token("github-actions"),
+            "shop",
+            ProjectRole::Developer,
+        ),
+        (Holder::token("grafana"), "shop", ProjectRole::Viewer),
+        (Holder::token("grafana"), "blog", ProjectRole::Viewer),
+        (
+            Holder::token("backup-bot"),
+            "billing",
+            ProjectRole::Developer,
+        ),
     ];
-    roles
+    let baselines = [
+        Holder::member("alice"),
+        Holder::member("bob"),
+        Holder::member("carol"),
+        Holder::member("dan"),
+        Holder::token("github-actions"),
+        Holder::token("grafana"),
+        Holder::token("backup-bot"),
+    ];
+    let mut objects: Vec<_> = roles
         .into_iter()
-        .map(|(user, project, role)| from(role_binding(project, user, role)))
-        .chain(["alice", "bob", "carol", "dan"].map(|user| {
-            // The memory cluster keeps a cluster-scoped object in namespace "".
-            let mut binding = baseline_binding(user);
-            if let Some(metadata) = binding.get_mut("metadata").and_then(Value::as_object_mut) {
-                metadata.insert("namespace".to_owned(), "".into());
-            }
-            from(binding)
-        }))
-        .collect()
+        .map(|(holder, project, role)| from_typed(role_binding(project, &holder, role)))
+        .collect();
+    objects.extend(baselines.into_iter().map(|holder| {
+        // The memory cluster keeps a cluster-scoped object in namespace "".
+        let mut binding = baseline_binding(&holder);
+        binding.metadata.namespace = Some(String::new());
+        from_typed(binding)
+    }));
+    objects
 }
 
 /// The address Traefik writes into every Ingress's status.
@@ -345,17 +395,19 @@ fn dns() -> zeabur_api::resolve::Fixed {
 }
 
 /// Blog's docs, deployed from Git: its first image is still being built
-/// (`ZEABUR_DEMO_BUILD_FAILED=1`: the build failed; `ZEABUR_DEMO_BUILD_OOM=1`: it ran out of
+/// (`ZEABUR_DEMO_BUILD_FAILED=1`: `npm ci` failed; `ZEABUR_DEMO_BUILD_OOM=1`: it ran out of
 /// memory).
 fn docs_build() -> [DynamicObject; 2] {
     let oom = std::env::var_os("ZEABUR_DEMO_BUILD_OOM").is_some();
     let failed = oom || std::env::var_os("ZEABUR_DEMO_BUILD_FAILED").is_some();
+    let agent = std::env::var("ZEABUR_DEMO_BUILD_AGENT").ok();
+    let builder = if agent.is_some() { "agent" } else { "railpack" };
     let build = json!({
         "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
-        "metadata": {"name": "docs", "namespace": "blog"},
-        "spec": {"builderRef": "railpack",
-            "source": {"git": {"url": "https://github.com/example/docs.git", "ref": "main",
-                "contextDir": "site"}},
+        "metadata": {"name": "docs", "namespace": "blog", "resourceVersion": "12"},
+        "spec": {"builderRef": builder,
+            "source": {"type": "git", "git": {"url": "https://github.com/example/docs.git", "ref": "main"},
+                "contextDir": "site"},
             "output": {"image": "zot.zot.svc:5000/blog/docs"},
             "env": [{"name": "NPM_TOKEN", "valueFrom": {"secretKeyRef":
                 {"name": "docs-build-env", "key": "NPM_TOKEN"}}}],
@@ -365,7 +417,8 @@ fn docs_build() -> [DynamicObject; 2] {
             json!({})
         } else if failed {
             json!({"conditions": [{"type": "Ready", "status": "False", "reason": "BuildFailed",
-                "message": "railpack: no start command found"}]})
+                "message": "[4/6] RUN npm ci: exit code: 1",
+                "lastTransitionTime": "2026-10-23T08:01:00Z"}]})
         } else {
             json!({})
         }
@@ -376,20 +429,286 @@ fn docs_build() -> [DynamicObject; 2] {
             "creationTimestamp": "2026-10-23T08:00:00Z"},
         "spec": {"buildRef": "docs", "revision": "3f9a1c2b7d4e5f60718293a4b5c6d7e8f9012345",
             "trigger": "poll"},
-        "status": if oom {
+        "status": if agent.as_deref() == Some("stopped") {
+            json!({"phase": "Failed", "reason": "PlanFailed",
+                "message": "No app found in site. Set the root directory to the folder that holds the app.",
+                "steps": [{"name": "plan", "state": "Failed", "startTime": "2026-10-23T08:00:07Z",
+                    "completionTime": "2026-10-23T08:00:29Z", "message": "No app found in site."}],
+                "failedStep": {"name": "plan", "state": "Failed", "startTime": "2026-10-23T08:00:07Z",
+                    "completionTime": "2026-10-23T08:00:29Z", "message": "No app found in site."},
+                "plan": {"stopped": "NoAppFound", "modelCalled": true,
+                    "detail": "No app found in site. Set the root directory to the folder that holds the app.",
+                    "inputTokens": 18_204, "outputTokens": 412}})
+        } else if agent.is_some() {
+            json!({"phase": "Succeeded", "startTime": "2026-10-23T08:00:05Z",
+                "completionTime": "2026-10-23T08:02:41Z", "steps": docs_status_steps(),
+                "planSource": "generated", "cacheStats": {"total": 10, "cached": 3},
+                "phaseDurations": {"fetch": "2.0s", "plan": "24.0s", "build": "127.0s"},
+                "plan": {"dockerfile": "agent", "modelCalled": true, "port": 4321,
+                    "language": "Node.js", "version": "24.9",
+                    "buildVariables": ["NPM_TOKEN"], "runtimeVariables": [],
+                    "inputTokens": 41_877, "outputTokens": 2_318}})
+        } else if oom {
             json!({"phase": "Failed", "reason": "OutOfMemory",
                 "message": "buildkitd was killed for its memory. Set the annotation builder.zeabur.com/build-memory on the namespace to raise the limit."})
         } else if failed {
-            json!({"phase": "Failed", "reason": "PlanFailed",
-                "message": "railpack: no start command found. Add a start script to package.json."})
+            json!({"phase": "Failed", "reason": "BuildFailed", "startTime": "2026-10-23T08:00:05Z",
+                "completionTime": "2026-10-23T08:00:41Z", "planSource": "generated",
+                "phaseDurations": {"fetch": "2.0s", "plan": "6.0s", "build": "11.0s"},
+                "cacheStats": {"total": 7, "cached": 3},
+                "message": "[4/6] RUN npm ci: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1"})
         } else {
-            json!({"phase": "Building", "startTime": "2026-10-23T08:00:05Z"})
+            json!({"phase": "Building", "startTime": minutes_ago(1)})
         }
     });
     [
         serde_json::from_value(build).expect("a Build"),
         serde_json::from_value(run).expect("a BuildRun"),
     ]
+}
+
+/// The steps a finished docs build recorded in `status.steps`, its pod gone.
+fn docs_status_steps() -> Value {
+    let step = |name: &str, start: &str, end: &str, cached: bool| {
+        json!({"name": name, "state": "Succeeded", "cached": cached,
+            "startTime": format!("2026-10-23T08:{start}Z"),
+            "completionTime": format!("2026-10-23T08:{end}Z")})
+    };
+    json!([
+        step(
+            "[internal] load build definition from Dockerfile",
+            "00:31",
+            "00:31",
+            false
+        ),
+        step(
+            "[internal] load metadata for docker.io/library/node:24-slim",
+            "00:31",
+            "00:33",
+            false
+        ),
+        step(
+            "[1/6] FROM docker.io/library/node:24-slim",
+            "00:33",
+            "00:33",
+            true
+        ),
+        step("[internal] load build context", "00:33", "00:34", false),
+        step("[2/6] WORKDIR /app", "00:34", "00:34", true),
+        step(
+            "[3/6] COPY package.json package-lock.json ./",
+            "00:34",
+            "00:34",
+            true
+        ),
+        step("[4/6] RUN npm ci", "00:34", "00:34", true),
+        step("[5/6] COPY . .", "00:34", "00:35", false),
+        step("[6/6] RUN npm run build", "00:35", "02:21", false),
+        step("exporting to image", "02:21", "02:38", false),
+    ])
+}
+
+/// The build container's log of the docs build, as Zeabur Builder's job prints it: the steps
+/// so far while it builds, or the `npm ci` that failed (`ZEABUR_DEMO_BUILD_FAILED=1`).
+fn docs_build_log(failed: bool) -> String {
+    let event = |vertex: u32, name: &str, rest: Value| {
+        let mut line = json!({"vertex": vertex, "name": name});
+        if let (Some(line), Some(rest)) = (line.as_object_mut(), rest.as_object()) {
+            line.extend(rest.clone());
+        }
+        line.to_string()
+    };
+    let started = |vertex, name, second: u32| {
+        event(
+            vertex,
+            name,
+            json!({"event": "started", "time": format!("2026-10-23T08:00:{second:02}Z")}),
+        )
+    };
+    let done = |vertex, name, seconds: f64| {
+        event(vertex, name, json!({"event": "done", "seconds": seconds}))
+    };
+    let cached = |vertex, name| event(vertex, name, json!({"event": "cached"}));
+    let log = |vertex, name, text: &str| {
+        event(
+            vertex,
+            name,
+            json!({"event": "log", "stream": "stderr", "text": text}),
+        )
+    };
+    let definition = "[internal] load build definition from Dockerfile";
+    let metadata = "[internal] load metadata for docker.io/library/node:24-slim";
+    let from = "[1/6] FROM docker.io/library/node:24-slim";
+    let context = "[internal] load build context";
+    let workdir = "[2/6] WORKDIR /app";
+    let manifest = "[3/6] COPY package.json package-lock.json ./";
+    let install = "[4/6] RUN npm ci";
+    let mut lines = vec![
+        started(1, definition, 31),
+        done(1, definition, 0.1),
+        started(2, metadata, 31),
+        done(2, metadata, 1.6),
+        started(3, from, 33),
+        cached(3, from),
+        started(4, context, 33),
+        log(4, context, "transferring context: 2.41MB 0.3s done"),
+        done(4, context, 0.4),
+        started(5, workdir, 34),
+        cached(5, workdir),
+        started(6, manifest, 34),
+        cached(6, manifest),
+        started(7, install, 34),
+    ];
+    if failed {
+        lines.extend([
+            log(7, install, "npm error code ERESOLVE"),
+            log(7, install, "npm error ERESOLVE could not resolve"),
+            log(7, install, "npm error While resolving: @astrojs/starlight@0.36.2"),
+            log(7, install, "npm error Found: astro@6.1.0"),
+            log(7, install, "npm error Could not resolve dependency:"),
+            log(7, install, "npm error peer astro@\"^5.5.0\" from @astrojs/starlight@0.36.2"),
+            event(7, install, json!({"event": "error", "seconds": 6.8,
+                "message": "process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1"})),
+            json!({"event": "message", "text": "error: failed to solve: process \"/bin/sh -c npm ci\" did not complete successfully: exit code: 1"}).to_string(),
+        ]);
+    } else {
+        let build = "[6/6] RUN npm run build";
+        let copy = "[5/6] COPY . .";
+        lines.extend([
+            log(
+                7,
+                install,
+                "added 412 packages, and audited 413 packages in 18s",
+            ),
+            log(7, install, "found 0 vulnerabilities"),
+            done(7, install, 18.4),
+            started(8, copy, 52),
+            done(8, copy, 0.4),
+            started(9, build, 53),
+            log(9, build, "> docs@1.4.0 build"),
+            log(9, build, "> astro build"),
+            log(9, build, "08:00:55 [build] output: \"static\""),
+            log(9, build, "08:00:55 [build] Collecting build info..."),
+            log(9, build, "08:01:02 [build] Building static entrypoints..."),
+            log(9, build, "08:01:19 [build] generating static routes"),
+        ]);
+    }
+    lines.join("\n")
+}
+
+/// The pod of the docs build run, with its build container's log.
+fn docs_build_pod(s: &mut State) {
+    if std::env::var_os("ZEABUR_DEMO_BUILD_AGENT").is_some()
+        || std::env::var_os("ZEABUR_DEMO_BUILD_OOM").is_some()
+    {
+        return;
+    }
+    let failed = std::env::var_os("ZEABUR_DEMO_BUILD_FAILED").is_some();
+    let name = "docs-x7k2p-4lq9s";
+    let Some(blog) = s.objects.get_mut("blog") else {
+        return;
+    };
+    let state = if failed {
+        json!({"terminated": {"exitCode": 1, "reason": "Error",
+            "startedAt": "2026-10-23T08:00:30Z", "finishedAt": "2026-10-23T08:00:41Z"}})
+    } else {
+        json!({"running": {"startedAt": "2026-10-23T08:00:30Z"}})
+    };
+    let init = |name: &str, from: &str, to: &str| {
+        json!({"name": name, "ready": false, "restartCount": 0, "image": "example",
+            "imageID": "", "state": {"terminated": {"exitCode": 0, "reason": "Completed",
+                "startedAt": format!("2026-10-23T08:00:{from}Z"),
+                "finishedAt": format!("2026-10-23T08:00:{to}Z")}}})
+    };
+    blog.pods.push(from(json!({
+        "metadata": {"name": name, "namespace": "blog",
+            "creationTimestamp": "2026-10-23T08:00:00Z",
+            "labels": {"builder.zeabur.com/buildrun": "docs-x7k2p"},
+            "ownerReferences": [{"apiVersion": "batch/v1", "kind": "Job", "name": "docs-x7k2p",
+                "uid": "docs-x7k2p", "controller": true}]},
+        "spec": {"nodeName": "vps-3",
+            "initContainers": [{"name": "fetch", "image": "example"}, {"name": "plan", "image": "example"}],
+            "containers": [{"name": "build", "image": "example"}]},
+        "status": {"phase": if failed { "Failed" } else { "Running" },
+            "initContainerStatuses": [init("fetch", "22", "24"), init("plan", "24", "30")],
+            "containerStatuses": [{"name": "build", "ready": !failed, "restartCount": 0,
+                "image": "example", "imageID": "", "state": state}]}
+    })));
+    let fetch = "Fetching 3f9a1c2b7d4e5f60718293a4b5c6d7e8f9012345 from https://github.com/example/docs.git";
+    let plan = [
+        "",
+        "  Railpack 0.15.1",
+        "  ",
+        "  ↳ Detected Node",
+        "  ↳ Using npm package manager",
+        "  ",
+        "  Packages",
+        "  ──────────",
+        "  node  │  24.9.0  │  package.json > engines > node (>=24)",
+        "  ",
+        "  Steps",
+        "  ──────────",
+        "  ▸ install",
+        "    $ npm ci",
+        "  ",
+        "  ▸ build",
+        "    $ npm run build",
+        "  ",
+        "  Deploy",
+        "  ──────────",
+        "    $ npm run start",
+    ]
+    .join("\n");
+    s.logs
+        .insert(format!("blog/{name}/fetch"), fetch.to_owned());
+    s.logs.insert(format!("blog/{name}/plan"), plan);
+    s.logs
+        .insert(format!("blog/{name}/build"), docs_build_log(failed));
+}
+
+/// The `agent` builder, ready, signing in with the key in each project's Secret `model`.
+/// A key of the object storage `files` that can only read `uploads`.
+fn cdn_key() -> Vec<DynamicObject> {
+    let store = json!({"name": "files"});
+    let meta = json!({"name": "files-cdn", "namespace": "lab",
+        "labels": {"zeabur.com/access-key": "files-cdn"}});
+    [
+        json!({"kind": "S3Identity", "spec": {"seaweedRef": store}}),
+        json!({"kind": "S3Policy", "spec": {"seaweedRef": store, "statements": [
+            {"effect": "Allow", "actions": ["s3:ListBucket", "s3:GetBucketLocation"],
+                "resources": ["uploads"]},
+            {"effect": "Allow", "actions": ["s3:GetObject"], "resources": ["uploads/*"]}]}}),
+        json!({"kind": "S3PolicyBinding", "spec": {"seaweedRef": store,
+            "policyRef": {"name": "files-cdn"},
+            "subjects": [{"kind": "S3Identity", "name": "files-cdn"}]}}),
+        json!({"kind": "S3Credentials", "spec": {"seaweedRef": store,
+                "identityRef": {"name": "files-cdn"}},
+            "status": {"phase": "Ready", "accessKey": "ZK7P3D9V5HTC",
+                "identityName": "files-cdn", "secretName": "files-cdn"}}),
+    ]
+    .into_iter()
+    .map(|mut object| {
+        if let Some(fields) = object.as_object_mut() {
+            fields.insert("apiVersion".into(), json!("seaweed.seaweedfs.com/v1"));
+            fields.insert("metadata".into(), meta.clone());
+        }
+        from(object)
+    })
+    .collect()
+}
+
+fn agent_builder() -> DynamicObject {
+    serde_json::from_value(json!({
+        "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "ClusterBuilder",
+        "metadata": {"name": "agent"},
+        "spec": {"type": "agent", "agent": {"image": "ghcr.io/zeabur-oss/builder-job:v0.3.2",
+            "model": {"provider": "anthropic", "model": "claude-sonnet-5-5",
+            "auth": {"type": "apiKey", "apiKey": {"name": "model", "key": "api-key"}}}},
+            "frontend": {"type": "dockerfile.v0"}},
+        "status": {"conditions": [{"type": "Ready", "status": "True", "reason": "Ready",
+            "lastTransitionTime": "2026-10-23T08:00:00Z"}]}
+    }))
+    .expect("a ClusterBuilder")
 }
 
 /// Lab's storefront, built from its Dockerfile, whose image declares a port the service has no
@@ -399,14 +718,81 @@ fn storefront_build() -> DynamicObject {
         "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
         "metadata": {"name": "storefront", "namespace": "lab"},
         "spec": {"builderRef": "dockerfile",
-            "source": {"git": {"url": "https://github.com/example/storefront.git", "ref": "main"}},
+            "source": {"type": "git", "git": {"url": "https://github.com/example/storefront.git", "ref": "main"}},
             "output": {"image": "zot.zot.svc:5000/lab/storefront"}},
         "status": {"latestImage": "zot.zot.svc:5000/lab/storefront:main-12-c81e4a0",
             "exposedPorts": ["3000/tcp"],
-            "conditions": [{"type": "SourceReady", "status": "True", "reason": "Git"},
-                {"type": "Ready", "status": "True", "reason": "Succeeded"}]}
+            "conditions": [{"type": "SourceReady", "status": "True", "reason": "Resolved",
+                    "lastTransitionTime": "2026-10-23T08:00:00Z"},
+                {"type": "Ready", "status": "True", "reason": "Succeeded",
+                    "lastTransitionTime": "2026-10-23T08:00:00Z"}]}
     }))
     .expect("a Build")
+}
+
+/// `ZEABUR_DEMO_WRONG_PORT`: `1` adds lab's checkout, built from a Dockerfile that declares 3000
+/// while the service uses 8080, whose readiness check keeps being refused; `no-expose` makes its
+/// image declare no port.
+fn wrong_port() -> Option<String> {
+    std::env::var("ZEABUR_DEMO_WRONG_PORT").ok()
+}
+
+/// `ZEABUR_DEMO_WARN=Deployment/web=<text>;Namespace/shop=<text>`: the `Warning` kube-apiserver
+/// sends with each write of that object, dry runs included.
+fn write_warnings() -> BTreeMap<String, Vec<String>> {
+    let mut warnings = BTreeMap::<String, Vec<String>>::new();
+    for (object, text) in std::env::var("ZEABUR_DEMO_WARN")
+        .unwrap_or_default()
+        .split(';')
+        .filter_map(|pair| pair.split_once('='))
+    {
+        warnings
+            .entry(object.to_owned())
+            .or_default()
+            .push(text.to_owned());
+    }
+    warnings
+}
+
+/// Lab's MongoDB made with MongoDB Controllers for Kubernetes, which Zeabur does not create.
+fn mongodb_community() -> DynamicObject {
+    from(json!({
+        "apiVersion": "mongodbcommunity.mongodb.com/v1", "kind": "MongoDBCommunity",
+        "metadata": {"name": "events", "namespace": "lab", "creationTimestamp": created("events")},
+        "spec": {"members": 3, "type": "ReplicaSet", "version": "8.0.12",
+            "users": [{"name": "app", "db": "admin",
+                "passwordSecretRef": {"name": "events-app-password"},
+                "roles": [{"name": "readWrite", "db": "events"}],
+                "scramCredentialsSecretName": "events-app"}]},
+        "status": {"phase": "Running", "version": "8.0.12", "currentMongoDBMembers": 3}
+    }))
+}
+
+fn checkout_build() -> Vec<DynamicObject> {
+    let Some(variant) = wrong_port() else {
+        return Vec::new();
+    };
+    let ports = if variant == "no-expose" {
+        json!([])
+    } else {
+        json!(["3000/tcp"])
+    };
+    vec![
+        serde_json::from_value(json!({
+            "apiVersion": "builder.zeabur.com/v1alpha1", "kind": "Build",
+            "metadata": {"name": "checkout", "namespace": "lab"},
+            "spec": {"builderRef": "dockerfile",
+                "source": {"type": "git", "git": {"url": "https://github.com/example/checkout.git", "ref": "main"}},
+                "output": {"image": "zot.zot.svc:5000/lab/checkout"}},
+            "status": {"latestImage": "zot.zot.svc:5000/lab/checkout:main-1-5d41402",
+                "exposedPorts": ports,
+                "conditions": [{"type": "SourceReady", "status": "True", "reason": "Resolved",
+                        "lastTransitionTime": "2026-10-23T08:00:00Z"},
+                    {"type": "Ready", "status": "True", "reason": "Succeeded",
+                        "lastTransitionTime": "2026-10-23T08:00:00Z"}]}
+        }))
+        .expect("a Build"),
+    ]
 }
 
 /// One namespace's hand-written objects in `demo-data/<namespace>.yaml`: a manifest each, split
@@ -430,122 +816,43 @@ const DEMO_DATA: [(&str, &str); 11] = [
     ("", include_str!("demo-data/cluster.yaml")),
 ];
 
-struct DemoData {
-    objects: Vec<NamespaceObjects>,
-    events: BTreeMap<String, Vec<Event>>,
-    replica_sets: BTreeMap<String, Vec<ReplicaSet>>,
-    nodes: Vec<Node>,
-}
-
-impl DemoData {
-    fn load() -> Self {
-        Self::parse(&DEMO_DATA, clock())
-    }
-
-    fn parse(files: &[(&str, &str)], now: Timestamp) -> Self {
-        let mut data = Self {
-            objects: Vec::new(),
-            events: BTreeMap::new(),
-            replica_sets: BTreeMap::new(),
-            nodes: Vec::new(),
-        };
-        for (namespace, source) in files {
-            let mut objects = NamespaceObjects {
-                namespace: (*namespace).to_owned(),
-                ..NamespaceObjects::default()
-            };
-            for mut manifest in
-                serde_saphyr::from_multiple::<Value>(source).expect("valid demo-data YAML")
-            {
-                resolve_times(&mut manifest, now);
-                let kind = manifest
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                match kind.as_str() {
-                    "Deployment" => objects.deployments.push(from(manifest)),
-                    "StatefulSet" => objects.stateful_sets.push(from(manifest)),
-                    "DaemonSet" => objects.daemon_sets.push(from(manifest)),
-                    "Job" => objects.jobs.push(from(manifest)),
-                    "CronJob" => objects.cron_jobs.push(from(manifest)),
-                    "Pod" => objects.pods.push(from(manifest)),
-                    "Service" => objects.services.push(from(manifest)),
-                    "ConfigMap" => objects.config_maps.push(from(manifest)),
-                    "PersistentVolumeClaim" => {
-                        objects.persistent_volume_claims.push(from(manifest));
-                    }
-                    "Ingress" => objects.ingresses.push(from(manifest)),
-                    "HTTPRoute" => objects.http_routes.push(manifest),
-                    "Secret" => {
-                        let mut secret: Secret = from(manifest);
-                        let key_count = secret.data.take().map_or(0, |data| data.len());
-                        objects.secrets.push(SecretSummary { secret, key_count });
-                    }
-                    "ReplicaSet" => data
-                        .replica_sets
-                        .entry((*namespace).to_owned())
-                        .or_default()
-                        .push(from(manifest)),
-                    "Event" => data
-                        .events
-                        .entry((*namespace).to_owned())
-                        .or_default()
-                        .push(from(manifest)),
-                    "Node" => data.nodes.push(from(manifest)),
-                    other => unreachable!("demo-data/{namespace}.yaml: unknown kind {other}"),
-                }
-            }
-            if !namespace.is_empty() {
-                data.objects.push(objects);
+/// The demo's own objects, then the scenes `ZEABUR_DEMO_SCENES` names (`crashloop,…`), each in
+/// the namespace of its name.
+fn demo_data() -> Scene {
+    let mut files: Vec<(&str, String)> = DEMO_DATA
+        .iter()
+        .map(|(namespace, source)| (*namespace, (*source).to_owned()))
+        .collect();
+    if wrong_port().is_some() {
+        for (namespace, source) in &mut files {
+            if *namespace == "lab" {
+                source.push_str("\n---\n");
+                source.push_str(include_str!("demo-data/lab-wrong-port.yaml"));
             }
         }
-        data
     }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(namespace, source)| (*namespace, source.as_str()))
+        .collect();
+    let mut data = Scene::parse(&files, clock()).expect("valid demo-data");
+    for name in scenes() {
+        let scene = Scene::load(&name, clock()).expect("a scene in fixtures/scenes");
+        data.objects.extend(scene.objects);
+        data.events.extend(scene.events);
+        data.replica_sets.extend(scene.replica_sets);
+    }
+    data
 }
 
-/// The time `text` names, if it is `now` with an optional signed offset.
-fn relative_time(text: &str, now: Timestamp) -> Option<String> {
-    let rest = text.strip_prefix("now")?;
-    if rest.is_empty() {
-        return Some(now.to_string());
-    }
-    let (sign, mut rest) = match rest.strip_prefix('-') {
-        Some(rest) => (-1, rest),
-        None => (1, rest.strip_prefix('+')?),
-    };
-    let mut seconds = 0_i64;
-    while !rest.is_empty() {
-        let (count, tail) = rest.split_at(rest.find(|c: char| !c.is_ascii_digit())?);
-        let mut chars = tail.chars();
-        let unit = match chars.next()? {
-            'd' => 86_400,
-            'h' => 3_600,
-            'm' => 60,
-            's' => 1,
-            _ => return None,
-        };
-        seconds += count.parse::<i64>().ok()? * unit;
-        rest = chars.as_str();
-    }
-    now.checked_add(SignedDuration::from_secs(sign * seconds))
-        .ok()
-        .map(|time| time.to_string())
-}
-
-fn resolve_times(value: &mut Value, now: Timestamp) {
-    match value {
-        Value::String(text) => {
-            if let Some(time) = relative_time(text, now) {
-                *text = time;
-            }
-        }
-        Value::Array(items) => items.iter_mut().for_each(|item| resolve_times(item, now)),
-        Value::Object(fields) => fields
-            .values_mut()
-            .for_each(|item| resolve_times(item, now)),
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-    }
+/// The scenes `ZEABUR_DEMO_SCENES` names, comma-separated.
+fn scenes() -> Vec<String> {
+    std::env::var("ZEABUR_DEMO_SCENES")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn state() -> State {
@@ -595,7 +902,7 @@ fn state() -> State {
             ]),
         ));
     }
-    let data = DemoData::load();
+    let data = demo_data();
     let mut objects = BTreeMap::new();
     for mut project in data.objects {
         place(&mut project.pods);
@@ -618,8 +925,9 @@ fn state() -> State {
         identity: Identity {
             username: "zeabur:alice".to_owned(),
             groups: vec!["zeabur:admins".to_owned()],
+            ..Identity::default()
         },
-        namespaces: vec![
+        namespaces: [
             namespace("shop", true),
             namespace("blog", true),
             namespace("lab", true),
@@ -630,16 +938,41 @@ fn state() -> State {
             namespace("edge", true),
             namespace("default", false),
             namespace("kube-system", false),
-        ],
+            namespace("zeabur-api-tokens", false),
+        ]
+        .into_iter()
+        .chain(scenes().iter().map(|name| namespace(name, true)))
+        .collect(),
         objects,
+        printer_columns: printer_columns(),
         events: data.events,
         nodes: data.nodes,
         replica_sets: data.replica_sets,
         // metrics-server and system-upgrade-controller, read through their modules; and
         // NetworkPolicy, so a ready-made policy shows among the objects and can be deleted; k3s's
-        // HelmChart, which the components page reads.
+        // HelmChart, which the components page reads, and HelmChartConfig, which holds a
+        // component's values.
         served: vec![
             ServedResource::readable("helm.cattle.io", "v1", "helmcharts", "HelmChart", true),
+            ServedResource {
+                verbs: ["create", "delete", "get", "list", "patch"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                ..ServedResource::readable(
+                    "helm.cattle.io",
+                    "v1",
+                    "helmchartconfigs",
+                    "HelmChartConfig",
+                    true,
+                )
+            },
+            ServedResource::readable(
+                "apiextensions.k8s.io",
+                "v1",
+                "customresourcedefinitions",
+                "CustomResourceDefinition",
+                false,
+            ),
             ServedResource::readable("metrics.k8s.io", "v1beta1", "nodes", "NodeMetrics", false),
             ServedResource::readable("metrics.k8s.io", "v1beta1", "pods", "PodMetrics", true),
             ServedResource::readable(
@@ -650,6 +983,16 @@ fn state() -> State {
                 true,
             ),
             ServedResource::readable("upgrade.cattle.io", "v1", "plans", "Plan", true),
+            ServedResource {
+                verbs: ["create", "delete", "get", "list"].map(str::to_owned).to_vec(),
+                ..ServedResource::readable(
+                    "autoscaling.k8s.io",
+                    "v1",
+                    "verticalpodautoscalers",
+                    "VerticalPodAutoscaler",
+                    true,
+                )
+            },
             ServedResource {
                 verbs: ["create", "delete", "get", "list", "patch"]
                     .map(str::to_owned)
@@ -745,6 +1088,7 @@ fn state() -> State {
                 true,
             ),
             ServedResource::readable("batch", "v1", "jobs", "Job", true),
+            ServedResource::readable("", "v1", "serviceaccounts", "ServiceAccount", true),
             ServedResource::readable(
                 "postgresql.cnpg.io",
                 "v1",
@@ -758,6 +1102,13 @@ fn state() -> State {
                 "v1",
                 "objectstores",
                 "ObjectStore",
+                true,
+            ),
+            ServedResource::readable(
+                "mongodbcommunity.mongodb.com",
+                "v1",
+                "mongodbcommunity",
+                "MongoDBCommunity",
                 true,
             ),
             ServedResource::readable(
@@ -781,6 +1132,13 @@ fn state() -> State {
                 "buildruns",
                 "BuildRun",
                 true,
+            ),
+            ServedResource::readable(
+                "builder.zeabur.com",
+                "v1alpha1",
+                "clusterbuilders",
+                "ClusterBuilder",
+                false,
             ),
             ServedResource::readable("identity.zeabur.com", "v1alpha1", "users", "User", true),
             ServedResource::readable(
@@ -819,6 +1177,7 @@ fn state() -> State {
                 "Gateway",
                 true,
             ),
+            ServedResource::readable("", "v1", "serviceaccounts", "ServiceAccount", true),
         ]
         .into_iter()
         .chain(velero_served())
@@ -834,6 +1193,7 @@ fn state() -> State {
                 false,
             )
         }])
+        .filter(|r| identity_installed() || r.group != "identity.zeabur.com")
         .collect(),
         dynamic: [
             // The Gateway of the shop's HTTPRoute, which accepts routes from every namespace.
@@ -849,7 +1209,7 @@ fn state() -> State {
                 ]}
             })),
             // billing is isolated, and lets payments in.
-            from(zeabur_core::isolation::project_policy("billing")),
+            from_typed(zeabur_core::isolation::project_policy("billing")),
             from(json!({
                 "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
                 "metadata": {"name": "zeabur-allow-from-payments", "namespace": "billing"},
@@ -950,15 +1310,35 @@ fn state() -> State {
             from(json!({
                 "apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
                 "metadata": {"name": "orders", "namespace": "shop",
+                    "uid": "20000000-0000-0000-0000-000000000001", "resourceVersion": "1",
                     "creationTimestamp": created("orders")},
                 "spec": {"instances": 1, "imageName": "ghcr.io/cloudnative-pg/postgresql:17-standard-trixie",
-                    "storage": {"size": "5Gi"}},
+                    "storage": {"size": "5Gi"},
+                    "resources": {"requests": {"cpu": "100m", "memory": "512Mi"},
+                        "limits": {"cpu": "1", "memory": "512Mi"}}},
                 "status": {"phase": "Cluster in healthy state", "readyInstances": 1,
                     "currentPrimary": "orders-1", "writeService": "orders-rw"}
+            })),
+            // Orders' backups: one done, and one the plugin never wrote back, stuck in `started`.
+            from(json!({
+                "apiVersion": "postgresql.cnpg.io/v1", "kind": "Backup",
+                "metadata": {"name": "orders-20261025-020000", "namespace": "shop",
+                    "creationTimestamp": minutes_ago(60 * 31)},
+                "spec": {"cluster": {"name": "orders"}, "method": "plugin"},
+                "status": {"phase": "completed", "startedAt": minutes_ago(60 * 31),
+                    "stoppedAt": minutes_ago(60 * 31 - 4), "backupId": "20261025T020000"}
+            })),
+            from(json!({
+                "apiVersion": "postgresql.cnpg.io/v1", "kind": "Backup",
+                "metadata": {"name": "orders-20261026-020000", "namespace": "shop",
+                    "creationTimestamp": minutes_ago(60 * 7)},
+                "spec": {"cluster": {"name": "orders"}, "method": "plugin"},
+                "status": {"phase": "started", "startedAt": minutes_ago(60 * 7)}
             })),
             from(json!({
                 "apiVersion": "psmdb.percona.com/v1", "kind": "PerconaServerMongoDB",
                 "metadata": {"name": "sessions", "namespace": "shop",
+                    "uid": "20000000-0000-0000-0000-000000000002",
                     "creationTimestamp": created("sessions")},
                 "spec": {"image": "percona/percona-server-mongodb:8.0.12-4",
                     "replsets": [{"name": "rs0", "size": 3}]},
@@ -968,6 +1348,7 @@ fn state() -> State {
             from(json!({
                 "apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
                 "metadata": {"name": "pg", "namespace": "lab",
+                    "uid": "00000000-0000-0000-0000-000000000001",
                     "creationTimestamp": created("pg")},
                 "spec": {"instances": 1, "imageName": "ghcr.io/cloudnative-pg/postgresql:17-standard-trixie",
                     "storage": {"size": "5Gi"}},
@@ -978,6 +1359,7 @@ fn state() -> State {
             from(json!({
                 "apiVersion": "psmdb.percona.com/v1", "kind": "PerconaServerMongoDB",
                 "metadata": {"name": "mongo", "namespace": "lab",
+                    "uid": "00000000-0000-0000-0000-000000000001",
                     "creationTimestamp": created("mongo")},
                 "spec": {"image": "percona/percona-server-mongodb:7.0.43-23",
                     "replsets": [{"name": "rs0", "size": 1}],
@@ -989,6 +1371,7 @@ fn state() -> State {
             from(json!({
                 "apiVersion": "moco.cybozu.com/v1beta2", "kind": "MySQLCluster",
                 "metadata": {"name": "mysql", "namespace": "lab",
+                    "uid": "00000000-0000-0000-0000-000000000001",
                     "creationTimestamp": created("mysql"),
                     "annotations": {"zeabur.com/app-database": "app",
                         "zeabur.com/app-secret": "mysql-app"}},
@@ -1007,12 +1390,21 @@ fn state() -> State {
                         "gtidSet": "", "dumpSize": 1, "binlogSize": 1, "workDirUsage": 1, "warnings": []}}
             })),
             from(json!({
+                "apiVersion": "v1", "kind": "ServiceAccount",
+                "metadata": {"name": "mysql-backup", "namespace": "lab", "resourceVersion": "1"}
+            })),
+            from(json!({
                 "apiVersion": "moco.cybozu.com/v1beta2", "kind": "BackupPolicy",
-                "metadata": {"name": "mysql-backups", "namespace": "lab"},
-                "spec": {"schedule": "0 3 * * *", "jobConfig": {"serviceAccountName": "mysql-backup",
+                "metadata": {"name": "mysql-backups", "namespace": "lab", "resourceVersion": "1",
+                    "labels": {"zeabur.com/database": "mysql"}},
+                "spec": {"schedule": "0 3 * * *", "concurrencyPolicy": "Forbid",
+                    "jobConfig": {"serviceAccountName": "mysql-backup",
                     "bucketConfig": {"bucketName": "lab-backups", "endpointURL": "https://s3.example.com", "usePathStyle": true},
                     "envFrom": [{"secretRef": {"name": "mysql-backups-s3"}}],
-                    "workVolume": {"emptyDir": {}}}}
+                    "threads": 2, "cpu": "500m", "memory": "1Gi",
+                    "workVolume": {"ephemeral": {"volumeClaimTemplate": {"spec": {
+                        "accessModes": ["ReadWriteOnce"], "storageClassName": "local-path",
+                        "resources": {"requests": {"storage": "10Gi"}}}}}}}}
             })),
             from(json!({
                 "apiVersion": "batch/v1", "kind": "Job",
@@ -1031,6 +1423,7 @@ fn state() -> State {
             from(json!({
                 "apiVersion": "moco.cybozu.com/v1beta2", "kind": "MySQLCluster",
                 "metadata": {"name": "mysql-restored-1022", "namespace": "lab",
+                    "uid": "00000000-0000-0000-0000-000000000001",
                     "creationTimestamp": created("mysql-restored-1022"),
                     "annotations": {"zeabur.com/app-database": "app",
                         "zeabur.com/app-secret": "mysql-app",
@@ -1051,6 +1444,7 @@ fn state() -> State {
             from(json!({
                 "apiVersion": "k8s.mariadb.com/v1alpha1", "kind": "MariaDB",
                 "metadata": {"name": "mariadb", "namespace": "lab",
+                    "uid": "00000000-0000-0000-0000-000000000001",
                     "creationTimestamp": created("mariadb")},
                 "spec": {"image": "mariadb:11.8.3", "replicas": 1, "database": "app", "username": "app",
                     "passwordSecretKeyRef": {"name": "mariadb-app", "key": "password"},
@@ -1063,6 +1457,7 @@ fn state() -> State {
             from(json!({
                 "apiVersion": "dragonflydb.io/v1alpha1", "kind": "Dragonfly",
                 "metadata": {"name": "dragonfly", "namespace": "lab",
+                    "uid": "00000000-0000-0000-0000-000000000001",
                     "creationTimestamp": created("dragonfly")},
                 "spec": {"image": "docker.dragonflydb.io/dragonflydb/dragonfly:v1.34.1", "replicas": 1,
                     "authentication": {"passwordFromSecret": {"name": "dragonfly-auth", "key": "password"}},
@@ -1075,6 +1470,7 @@ fn state() -> State {
             from(json!({
                 "apiVersion": "seaweed.seaweedfs.com/v1", "kind": "Seaweed",
                 "metadata": {"name": "files", "namespace": "lab",
+                    "uid": "00000000-0000-0000-0000-000000000001",
                     "creationTimestamp": created("files")},
                 "spec": {"image": "chrislusf/seaweedfs:4.48", "volumeServerDiskCount": 1,
                     "master": {"replicas": 1, "persistence": {"enabled": true}},
@@ -1124,20 +1520,27 @@ fn state() -> State {
             from(json!({
                 "apiVersion": "upgrade.cattle.io/v1", "kind": "Plan",
                 "metadata": {"name": "server", "namespace": "system-upgrade"},
-                "spec": {"channel": "https://update.k3s.io/v1-release/channels/v1.34"},
+                "spec": {"channel": "https://update.k3s.io/v1-release/channels/v1.34",
+                         "upgrade": {"image": "rancher/k3s-upgrade"}},
                 "status": {"latestVersion": "v1.34.12+k3s1"}
             })),
         ]
         .into_iter()
         .chain(live)
         .chain(docs_build())
-        .chain([storefront_build()])
+        .chain(cdn_key())
+        .chain([storefront_build(), agent_builder()])
+        .chain([mongodb_community()])
+        .chain(checkout_build())
         .chain(people())
         .chain(member_roles())
+        .chain(api_tokens())
         .chain(velero())
         .chain(k8up())
         .chain(alerting())
         .chain(cluster_issuers())
+        .chain(edited_chart())
+        .chain([helm_chart_config_crd()])
         .collect(),
         // The metrics store where Zeabur's recommendation installs it.
         proxied: BTreeMap::from([(
@@ -1214,8 +1617,42 @@ fn state() -> State {
             ),
         ]),
         facts,
+        now: clock().as_second(),
+        write_warnings: write_warnings(),
         ..State::default()
     }
+}
+
+/// API tokens' ServiceAccounts, and the CA their kubeconfigs carry.
+fn api_tokens() -> Vec<DynamicObject> {
+    vec![
+        api_token("github-actions", "zeabur:alice", 20),
+        api_token("grafana", "zeabur:alice", -2),
+        api_token("backup-bot", "zeabur:alice", 300),
+        from(json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "kube-root-ca.crt", "namespace": "zeabur-api-tokens", "resourceVersion": "1"},
+            "data": {"ca.crt": "-----BEGIN CERTIFICATE-----\nMIIBdzCCAR2gAwIBAgIBADAKBggqhkjOPQQDAjAjMSEwHwYDVQQDDBhrM3Mtc2Vy\ndmVyLWNhQDE3NjE0NjkyMDAwHhcNMjYxMDI2MDkwMDAwWhcNMzYxMDIzMDkwMDAw\n-----END CERTIFICATE-----\n"}
+        })),
+    ]
+}
+
+/// An API token's ServiceAccount, made `days_left` days before it expires (negative: expired).
+fn api_token(name: &str, by: &str, days_left: i64) -> DynamicObject {
+    use zeabur_plan::api_token;
+    let expires = Timestamp::from_second(clock().as_second() + days_left * 86_400)
+        .expect("a time")
+        .to_string();
+    let mut account = api_token::service_account(name, by);
+    let metadata = &mut account.metadata;
+    metadata.uid = Some(format!("uid-sa-{name}"));
+    metadata.resource_version = Some("1".to_owned());
+    metadata.creation_timestamp = Some(Time("2026-10-01T09:00:00Z".parse().expect("a time")));
+    metadata
+        .annotations
+        .get_or_insert_default()
+        .insert(api_token::EXPIRES_AT_ANNOTATION.to_owned(), expires);
+    from_typed(account)
 }
 
 /// What one of billing's API replicas wrote: requests, and a slow one now and then.
@@ -1259,7 +1696,7 @@ fn alerting() -> Vec<DynamicObject> {
         return Vec::new();
     }
     let channel = |namespace: &str, name: &str, settings: &S, events: &[E], status: Value| {
-        let mut object: DynamicObject = from(am::config(namespace, name, settings, events));
+        let mut object = from_typed(am::config(namespace, name, settings, events));
         object.metadata.resource_version = Some("4".to_owned());
         if let Some(data) = object.data.as_object_mut() {
             data.insert("status".to_owned(), status);
@@ -1274,12 +1711,7 @@ fn alerting() -> Vec<DynamicObject> {
             &S::Slack {
                 webhook_url: "https://hooks.slack.com/services/demo".to_owned(),
             },
-            &[
-                E::DeployFailed,
-                E::BuildFailed,
-                E::CrashLoop,
-                E::OutOfMemory,
-            ],
+            &[E::BuildFailed, E::CrashLoop, E::OutOfMemory],
             operational.clone(),
         ),
         channel(
@@ -1304,12 +1736,30 @@ fn alerting() -> Vec<DynamicObject> {
             &[E::NodeNotReady, E::RuntimeSecurity, E::BackupFailed],
             operational,
         ),
-        from(json!({
-            "apiVersion": am::RULES.resource().api_version(), "kind": am::RULES.kind,
-            "metadata": {"name": am::RULES_NAME, "namespace": am::CLUSTER_NAMESPACE},
-            "spec": {"groups": []}
-        })),
+        zeabur_catalog::zeabur::objects("victoria-metrics", "zeabur")
+            .expect("Zeabur's alert rules")
+            .remove(0),
     ]
+}
+
+/// The shop's web has measured use; its api is still being measured.
+fn autoscalers(state: &mut State) {
+    state.dynamic.push(from(json!({
+        "apiVersion": "autoscaling.k8s.io/v1", "kind": "VerticalPodAutoscaler",
+        "metadata": {"name": "web", "namespace": "shop", "resourceVersion": "1",
+            "labels": {"app.kubernetes.io/name": "web"}},
+        "spec": {"targetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+            "updatePolicy": {"updateMode": "Off"}},
+        "status": {"recommendation": {"containerRecommendations": [
+            {"containerName": "web", "target": {"cpu": "35m", "memory": "183500800"}}]}}
+    })));
+    state.dynamic.push(from(json!({
+        "apiVersion": "autoscaling.k8s.io/v1", "kind": "VerticalPodAutoscaler",
+        "metadata": {"name": "api", "namespace": "shop", "resourceVersion": "1",
+            "labels": {"app.kubernetes.io/name": "api"}},
+        "spec": {"targetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "api"},
+            "updatePolicy": {"updateMode": "Off"}}
+    })));
 }
 
 /// A project `archive` whose Namespace is being deleted, held by a database's finalizer.
@@ -1334,6 +1784,54 @@ fn deleting(state: &mut State) {
 }
 
 /// K8up, unless `ZEABUR_DEMO_K8UP` is `none`.
+/// The `additionalPrinterColumns` of the CRDs in the upstream charts: k8up's `Restore` and the
+/// External Secrets Operator's `ExternalSecret`.
+fn printer_columns() -> BTreeMap<String, Vec<PrinterColumn>> {
+    let column = |name: &str, type_: &str, json_path: &str| PrinterColumn {
+        name: name.to_owned(),
+        type_: type_.to_owned(),
+        json_path: json_path.to_owned(),
+        priority: 0,
+    };
+    BTreeMap::from([
+        (
+            "restores.k8up.io".to_owned(),
+            vec![
+                column(
+                    "Schedule Ref",
+                    "string",
+                    r#".metadata.ownerReferences[?(@.kind == "Schedule")].name"#,
+                ),
+                column(
+                    "Completion",
+                    "string",
+                    r#".status.conditions[?(@.type == "Completed")].reason"#,
+                ),
+                column("Age", "date", ".metadata.creationTimestamp"),
+            ],
+        ),
+        (
+            "externalsecrets.external-secrets.io".to_owned(),
+            vec![
+                column("StoreType", "string", ".spec.secretStoreRef.kind"),
+                column("Store", "string", ".spec.secretStoreRef.name"),
+                column("Refresh Interval", "string", ".spec.refreshInterval"),
+                column(
+                    "Status",
+                    "string",
+                    r#".status.conditions[?(@.type=="Ready")].reason"#,
+                ),
+                column(
+                    "Ready",
+                    "string",
+                    r#".status.conditions[?(@.type=="Ready")].status"#,
+                ),
+                column("Last Sync", "date", ".status.refreshTime"),
+            ],
+        ),
+    ])
+}
+
 fn k8up_installed() -> bool {
     std::env::var("ZEABUR_DEMO_K8UP").unwrap_or_default() != "none"
 }
@@ -1345,6 +1843,7 @@ fn k8up_served() -> Vec<ServedResource> {
     [
         ("schedules", "Schedule"),
         ("backups", "Backup"),
+        ("prunes", "Prune"),
         ("snapshots", "Snapshot"),
         ("restores", "Restore"),
     ]
@@ -1423,6 +1922,62 @@ fn k8up() -> Vec<DynamicObject> {
                 "reason": "Succeeded", "lastTransitionTime": minutes_ago(88)}]}
         })),
     ]
+    .into_iter()
+    .chain(billing_k8up())
+    .collect()
+}
+
+/// billing's `db-data` schedule and the runs it made, each with the Job in `billing.yaml`: the
+/// newest backup and prune succeeded, the backup before failed.
+fn billing_k8up() -> Vec<DynamicObject> {
+    let schedule_uid = "10000000-0000-0000-0000-000000000001";
+    let run = |kind: &str, name: &str, uid: &str, minutes: i64, reason: &str| {
+        from(json!({
+            "apiVersion": "k8up.io/v1", "kind": kind,
+            "metadata": {"name": name, "namespace": "billing", "uid": uid, "resourceVersion": "52",
+                "creationTimestamp": minutes_ago(minutes),
+                "ownerReferences": [{"apiVersion": "k8up.io/v1", "kind": "Schedule",
+                    "name": "db-data", "uid": schedule_uid, "controller": true,
+                    "blockOwnerDeletion": true}]},
+            "spec": {},
+            "status": {"conditions": [{"type": "Completed", "status": "True", "reason": reason,
+                "lastTransitionTime": minutes_ago(minutes - 2)}]}
+        }))
+    };
+    vec![
+        from(json!({
+            "apiVersion": "k8up.io/v1", "kind": "Schedule",
+            "metadata": {"name": "db-data", "namespace": "billing", "uid": schedule_uid,
+                "resourceVersion": "51", "creationTimestamp": minutes_ago(60 * 24 * 30)},
+            "spec": {"backup": {"schedule": "0 3 * * *"}, "prune": {"schedule": "0 5 * * *",
+                "retention": {"keepDaily": 7}}}
+        })),
+        run(
+            "Backup",
+            "db-data-backup-k7m2p",
+            "10000000-0000-0000-0000-000000000002",
+            180,
+            "Succeeded",
+        ),
+        run(
+            "Backup",
+            "db-data-backup-q9x4t",
+            "10000000-0000-0000-0000-000000000003",
+            60 * 27,
+            "Failed",
+        ),
+        run(
+            "Prune",
+            "db-data-prune-drhxr",
+            "10000000-0000-0000-0000-000000000004",
+            120,
+            "Succeeded",
+        ),
+    ]
+}
+
+fn identity_installed() -> bool {
+    std::env::var("ZEABUR_DEMO_IDENTITY").as_deref() != Ok("none")
 }
 
 /// Velero, unless `ZEABUR_DEMO_VELERO` is `none`; `location` has a location and nothing else.
@@ -1464,8 +2019,14 @@ fn velero() -> Vec<DynamicObject> {
                 "s3Url": "https://4f1c.r2.cloudflarestorage.com"}},
         "status": {"phase": "Available", "lastValidationTime": minutes_ago(1)}
     }));
+    let server = from(json!({
+        "apiVersion": "apps/v1", "kind": "Deployment",
+        "metadata": {"name": "velero", "namespace": "velero",
+            "labels": {"app.kubernetes.io/name": "velero"}},
+        "status": {"replicas": 1, "readyReplicas": 1, "availableReplicas": 1}
+    }));
     if mode == "location" {
-        return vec![location];
+        return vec![server, location];
     }
     let schedule = from(json!({
         "apiVersion": "velero.io/v1", "kind": "Schedule",
@@ -1506,6 +2067,7 @@ fn velero() -> Vec<DynamicObject> {
         }))
     };
     let mut objects = vec![
+        server,
         location,
         schedule,
         backup(
@@ -1948,11 +2510,11 @@ struct Run {
     clippy::cast_possible_truncation,
     reason = "sample restart times, rounded to a second"
 )]
-fn store(path: &str) -> Result<Value, zeabur_core::problem::KubernetesStatus> {
+fn store(path: &str) -> Result<Value, zeabur_core::problem::Status> {
     if std::env::var("ZEABUR_DEMO_FORBID")
         .is_ok_and(|list| list.split(',').any(|r| r == "services/proxy"))
     {
-        return Err(zeabur_core::problem::KubernetesStatus::new(
+        return Err(zeabur_core::problem::Status::new(
             403,
             "Forbidden",
             "services \"vmsingle-vm-victoria-metrics-k8s-stack:8428\" is forbidden: User \
@@ -2177,6 +2739,20 @@ fn disks(objects: &mut BTreeMap<String, NamespaceObjects>) -> Vec<Value> {
 }
 
 /// k3s's own pods in kube-system.
+/// `ZEABUR_DEMO_EDITED`: Trivy Operator's `HelmChart`, whose version kubectl changed.
+fn edited_chart() -> Option<DynamicObject> {
+    std::env::var_os("ZEABUR_DEMO_EDITED")?;
+    Some(from(json!({
+        "apiVersion": "helm.cattle.io/v1", "kind": "HelmChart",
+        "metadata": {"name": "trivy-operator", "namespace": "kube-system", "managedFields": [
+            {"manager": "zeabur", "operation": "Apply", "apiVersion": "helm.cattle.io/v1",
+             "fieldsType": "FieldsV1", "fieldsV1": {"f:spec": {"f:chart": {}}}},
+            {"manager": "kubectl-edit", "operation": "Update", "apiVersion": "helm.cattle.io/v1",
+             "fieldsType": "FieldsV1", "fieldsV1": {"f:spec": {"f:version": {}}}}]},
+        "spec": {"chart": "trivy-operator", "version": "0.30.0", "targetNamespace": "trivy-system"}
+    })))
+}
+
 /// The `ClusterIssuers`: `letsencrypt` answers HTTP-01 challenges through Traefik, and
 /// `letsencrypt-dns` answers DNS-01 challenges through Cloudflare, which wildcard domains need.
 fn cluster_issuers() -> Vec<DynamicObject> {
@@ -2203,6 +2779,28 @@ fn cluster_issuers() -> Vec<DynamicObject> {
                 {"name": "letsencrypt-dns-dns-credentials", "key": "api-token"}}}}),
         ),
     ]
+}
+
+/// The `HelmChartConfig` CRD of K3s's helm-controller, with `spec.values` (v0.16.27 and later).
+fn helm_chart_config_crd() -> DynamicObject {
+    from(json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": "helmchartconfigs.helm.cattle.io", "resourceVersion": "3"},
+        "spec": {
+            "group": "helm.cattle.io",
+            "names": {"kind": "HelmChartConfig", "plural": "helmchartconfigs"},
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                    "spec": {"type": "object", "properties": {
+                        "valuesContent": {"type": "string"},
+                        "values": {"x-kubernetes-preserve-unknown-fields": true},
+                    }},
+                }}},
+            }],
+        },
+    }))
 }
 
 /// Puts each pod on a node (control plane first) and gives the example pods the requests of
@@ -2261,7 +2859,6 @@ impl ClusterAccess for Demo {
 }
 
 /// Starts what the in-memory cluster leaves waiting: added debug containers and tools pods.
-/// The demo as an RKE2 cluster from Zeabur Installer (`ZEABUR_DEMO_RKE2`).
 /// A node shell Bob opened on `vps-2` earlier, which ended when its half hour ran out.
 fn leftover_shell(s: &mut State) {
     let image = zeabur_api::settings::DEBUG_IMAGE;
@@ -2292,6 +2889,7 @@ fn leftover_shell(s: &mut State) {
         .push(pod);
 }
 
+/// The demo as an RKE2 cluster (`ZEABUR_DEMO_RKE2`).
 fn rke2(s: &mut State) {
     leftover_shell(s);
     let rke2 = |v: &str| v.replace("+k3s1", "+rke2r1").replace("-k3s1", "");
@@ -2328,10 +2926,6 @@ fn rke2(s: &mut State) {
             namespace: "kube-system".to_owned(),
             ..NamespaceObjects::default()
         });
-    system.config_maps.push(from(json!({
-        "metadata": {"name": "zeabur-installer", "namespace": "kube-system"},
-        "data": {"version": "v0.1.0"}
-    })));
     // RKE2 runs the control plane as static pods; kube-apiserver shows each as a mirror pod.
     for component in ["etcd", "kube-apiserver"] {
         system.pods.push(from(json!({
@@ -2572,7 +3166,7 @@ fn maintenance(s: &mut State) {
     }
 }
 
-/// k3s's local-path as the default class and Longhorn beside it. Every claim gets a
+/// k3s's local-path as the default class and Longhorn's two classes beside it. Every claim gets a
 /// PersistentVolume; a local-path one is pinned to the node of the pod that mounts it.
 fn storage(s: &mut State) {
     let class = |name: &str, provisioner: &str, expands: bool, default: bool, binding: &str| {
@@ -2594,6 +3188,10 @@ fn storage(s: &mut State) {
                 "WaitForFirstConsumer",
             ),
             class("longhorn", "driver.longhorn.io", true, false, "Immediate"),
+            from::<StorageClass>(json!({"metadata": {"name": "longhorn-local"},
+                "provisioner": "driver.longhorn.io", "allowVolumeExpansion": true,
+                "reclaimPolicy": "Delete", "volumeBindingMode": "Immediate",
+                "parameters": {"numberOfReplicas": "1", "dataLocality": "strict-local"}})),
         ]
     });
     let first = s
@@ -2751,7 +3349,12 @@ fn answer_uploads(s: &mut State, registry: &str) {
         .iter_mut()
         .filter(|o| o.types.as_ref().is_some_and(|t| t.kind == "Build"))
     {
-        if build.data.pointer("/spec/source/archive").is_none() {
+        if build
+            .data
+            .pointer("/spec/source/type")
+            .and_then(Value::as_str)
+            != Some("archive")
+        {
             continue;
         }
         let name = build.metadata.name.clone().unwrap_or_default();
@@ -2816,7 +3419,8 @@ fn answer_uploads(s: &mut State, registry: &str) {
     finish_builds(s, now);
 }
 
-/// A run that has been building for eight seconds succeeds, and its `Build` has an image.
+/// A run of an uploaded folder that has been building for eight seconds succeeds, and its `Build`
+/// has an image. Runs of a Git commit keep building.
 fn finish_builds(s: &mut State, now: Timestamp) {
     let mut images = Vec::new();
     for run in s
@@ -2829,8 +3433,13 @@ fn finish_builds(s: &mut State, now: Timestamp) {
             .pointer("/status/startTime")
             .and_then(Value::as_str)
             .and_then(|t| t.parse::<Timestamp>().ok());
-        let building =
-            run.data.pointer("/status/phase").and_then(Value::as_str) == Some("Building");
+        let building = run.data.pointer("/status/phase").and_then(Value::as_str)
+            == Some("Building")
+            && run
+                .data
+                .pointer("/spec/revision")
+                .and_then(Value::as_str)
+                .is_some_and(|r| r.starts_with("sha256:"));
         let late = started.is_some_and(|t| now.duration_since(t) >= SignedDuration::from_secs(8));
         if building && late {
             let digest = run
@@ -2840,7 +3449,7 @@ fn finish_builds(s: &mut State, now: Timestamp) {
                 .unwrap_or_default()
                 .to_owned();
             set_status(run, "phase", json!("Succeeded"));
-            // A run from the fixtures, started days ago, took a few minutes, not until now.
+            // A run from the fixtures started days ago and took a few minutes.
             let finished = started
                 .and_then(|t| t.checked_add(SignedDuration::from_secs(215)).ok())
                 .map_or(now, |t| t.min(now));
@@ -2874,8 +3483,10 @@ fn finish_builds(s: &mut State, now: Timestamp) {
             set_status(
                 build,
                 "conditions",
-                json!([{"type": "SourceReady", "status": "True", "reason": "Archive"},
-                    {"type": "Ready", "status": "True", "reason": "Succeeded"}]),
+                json!([{"type": "SourceReady", "status": "True", "reason": "Archive",
+                        "lastTransitionTime": now.to_string()},
+                    {"type": "Ready", "status": "True", "reason": "Succeeded",
+                        "lastTransitionTime": now.to_string()}]),
             );
         }
     }
@@ -2950,18 +3561,6 @@ fn start(pod: &mut Pod, now: &str) {
     if changed {
         pod.status = Some(from(status));
     }
-}
-
-/// Made-up idle use for the Error pages template; `ZEABUR_DEMO_TEMPLATE_IDLE=large` makes it more
-/// than the cluster has free.
-fn template_idle(id: &str) -> Option<zeabur_catalog::IdleUse> {
-    let large = std::env::var("ZEABUR_DEMO_TEMPLATE_IDLE").is_ok_and(|v| v == "large");
-    (id == "error-pages").then(|| zeabur_catalog::IdleUse {
-        memory_bytes: if large { 24 << 30 } else { 9 << 20 },
-        cpu_millicores: if large { 6000 } else { 1 },
-        environment: "single-node-amd64-v1.36.4".to_owned(),
-        measured_at: "2026-10-24".to_owned(),
-    })
 }
 
 /// The demo's GitHub App: its key, and the installations of `ZEABUR_DEMO_GITHUB`.
@@ -3204,9 +3803,30 @@ fn github_app(s: &mut State, fake: &FakeGitHub) {
     }
 }
 
+/// A member with a role in `projects` (comma-separated) only: every other namespace's objects are
+/// refused, and so is creating a namespace.
+fn member(state: &mut State, projects: &str) {
+    let allowed: Vec<&str> = projects.split(',').collect();
+    let refused: Vec<String> = state
+        .namespaces
+        .iter()
+        .filter_map(|n| n.metadata.name.clone())
+        .filter(|n| !allowed.contains(&n.as_str()))
+        .collect();
+    state.forbidden_namespaces.extend(refused);
+    state.refused_rights.insert("create namespaces".to_owned());
+}
+
 #[tokio::main]
+#[expect(
+    clippy::print_stdout,
+    reason = "scripts/shots reads the address from the first line"
+)]
 async fn main() -> std::io::Result<()> {
     let mut state = state();
+    object_storage_keys(&mut state);
+    autoscalers(&mut state);
+    docs_build_pod(&mut state);
     if std::env::var_os("ZEABUR_DEMO_DELETING").is_some() {
         deleting(&mut state);
     }
@@ -3254,6 +3874,9 @@ async fn main() -> std::io::Result<()> {
         .is_ok_and(|list| list.split(',').any(|r| r == "namespaces"))
     {
         cluster.update(|s| s.cluster_wide_denied = true);
+    }
+    if let Ok(projects) = std::env::var("ZEABUR_DEMO_MEMBER") {
+        cluster.update(|s| member(s, &projects));
     }
     if std::env::var_os("ZEABUR_DEMO_RKE2").is_some() {
         cluster.update(rke2);
@@ -3304,21 +3927,248 @@ async fn main() -> std::io::Result<()> {
         }),
         ..zeabur_api::Settings::default()
     };
+    let origin = settings.github.web_origin();
     let images = zeabur_api::images::Inspector::new(Arc::new(Registry::new()), Vec::new());
-    let app = zeabur_api::router_for_demo(
-        Arc::new(access),
-        clock,
+    let options = zeabur_api::Options {
         settings,
-        Arc::new(dns()),
-        Arc::new(images),
-        template_idle,
+        clock,
+        resolver: Arc::new(dns()),
+        images: Some(Arc::new(images)),
         terminals,
-    )
-    .fallback_service(zeabur_ui::router_for(zeabur_ui::assets(), zeabur_ui::CSP));
-    // Another port when 8080 is taken: ZEABUR_DEMO_ADDR=127.0.0.1:8090.
+        catalog: Some(Arc::new(zeabur_api::cluster::catalog::Fixture::default())),
+        s3_endpoint: Some(fake_s3().await?),
+        ..zeabur_api::Options::default()
+    };
+    let app = zeabur_api::router_with(Arc::new(access), options).fallback_service(
+        zeabur_ui::router_with_form_page(
+            zeabur_ui::assets(),
+            zeabur_api::cluster::github_app::CONTINUE_PATH,
+            origin.as_deref(),
+        ),
+    );
+    // Another port when 8080 is taken: ZEABUR_DEMO_ADDR=127.0.0.1:8090, or port 0 for any free one.
     let addr = std::env::var("ZEABUR_DEMO_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    println!("listening on http://{}", listener.local_addr()?);
     axum::serve(listener, app).await
+}
+
+/// The keys of lab's `files` store, which Zeabur reads to reach the gateway [`fake_s3`] plays.
+fn object_storage_keys(s: &mut State) {
+    s.secret_values.insert(
+        "lab/files-app".to_owned(),
+        BTreeMap::from([
+            ("accessKey".to_owned(), b"ZK4Q8N2M7RXW".to_vec()),
+            ("secretKey".to_owned(), b"demo-only-secret-key".to_vec()),
+        ]),
+    );
+}
+
+/// A 1×1 PNG, for the avatars a bucket holds.
+const PIXEL: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60, 0x68, 0xD8, 0xF0,
+    0x1F, 0x00, 0x05, 0x01, 0x02, 0x80, 0x4F, 0x9C, 0x9C, 0x2B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+/// Plays the S3 gateway of lab's `files` store for bucket `uploads`, in memory: listings by
+/// folder, reads, writes, copies and deletes. It takes any signature; uploads in parts are not
+/// played.
+async fn fake_s3() -> std::io::Result<String> {
+    use std::fmt::Write as _;
+    use std::sync::{Mutex, PoisonError};
+
+    use axum::body::Bytes;
+    use axum::extract::{Path, RawQuery, State as Shared};
+    use axum::http::{HeaderMap, Method, StatusCode};
+    use axum::response::{IntoResponse as _, Response};
+
+    type Objects = Arc<Mutex<BTreeMap<String, (Vec<u8>, &'static str, &'static str)>>>;
+
+    fn escape(text: &str) -> String {
+        text.replace('&', "&amp;").replace('<', "&lt;")
+    }
+
+    fn list(
+        objects: &BTreeMap<String, (Vec<u8>, &str, &str)>,
+        query: &BTreeMap<String, String>,
+    ) -> String {
+        let prefix = query.get("prefix").cloned().unwrap_or_default();
+        let grouped = query.contains_key("delimiter");
+        let mut contents = String::new();
+        let mut folders = std::collections::BTreeSet::new();
+        for (key, (bytes, _, modified)) in objects.range(prefix.clone()..) {
+            let Some(rest) = key.strip_prefix(&prefix) else {
+                break;
+            };
+            match rest.split_once('/').filter(|_| grouped) {
+                Some((folder, _)) => {
+                    folders.insert(format!("{prefix}{folder}/"));
+                }
+                None => {
+                    let _ignored = write!(
+                        contents,
+                        "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{modified}</LastModified></Contents>",
+                        escape(key),
+                        bytes.len()
+                    );
+                }
+            }
+        }
+        for folder in folders {
+            let _ignored = write!(
+                contents,
+                "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                escape(&folder)
+            );
+        }
+        format!("<ListBucketResult>{contents}<IsTruncated>false</IsTruncated></ListBucketResult>")
+    }
+
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the gateway holds its objects for the whole request"
+    )]
+    async fn gateway(
+        Shared(held): Shared<Objects>,
+        method: Method,
+        Path(path): Path<String>,
+        RawQuery(raw): RawQuery,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let query: BTreeMap<String, String> =
+            form_urlencoded::parse(raw.unwrap_or_default().as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+        let key = path.split_once('/').map_or("", |(_, key)| key).to_owned();
+        let mut objects = held.lock().unwrap_or_else(PoisonError::into_inner);
+        let missing = || {
+            (
+                StatusCode::NOT_FOUND,
+                "<Error><Code>NoSuchKey</Code></Error>",
+            )
+                .into_response()
+        };
+        match (method, key.as_str()) {
+            (Method::GET, "") => list(&objects, &query).into_response(),
+            (Method::POST, "") => {
+                let text = String::from_utf8_lossy(&body);
+                for part in text.split("<Key>").skip(1) {
+                    if let Some((key, _)) = part.split_once("</Key>") {
+                        objects.remove(&key.replace("&lt;", "<").replace("&amp;", "&"));
+                    }
+                }
+                "<DeleteResult></DeleteResult>".into_response()
+            }
+            (Method::PUT, _) => {
+                let copied = headers
+                    .get("x-amz-copy-source")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|source| {
+                        form_urlencoded::parse(
+                            format!(
+                                "k={}",
+                                source
+                                    .trim_start_matches('/')
+                                    .trim_start_matches("uploads/")
+                            )
+                            .as_bytes(),
+                        )
+                        .map(|(_, v)| v.into_owned())
+                        .collect::<String>()
+                    });
+                let object = match copied {
+                    Some(source) => match objects.get(&source) {
+                        Some(object) => object.clone(),
+                        None => return missing(),
+                    },
+                    None => (
+                        body.to_vec(),
+                        "binary/octet-stream",
+                        "2026-10-26T09:00:00.000Z",
+                    ),
+                };
+                objects.insert(key, object);
+                (
+                    [("etag", "\"demo\"")],
+                    "<CopyObjectResult><ETag>\"demo\"</ETag></CopyObjectResult>",
+                )
+                    .into_response()
+            }
+            (Method::GET | Method::HEAD, _) => match objects.get(&key) {
+                Some((bytes, kind, _)) => (
+                    [("content-type", *kind), ("etag", "\"demo\"")],
+                    bytes.clone(),
+                )
+                    .into_response(),
+                None => missing(),
+            },
+            (Method::DELETE, _) => {
+                objects.remove(&key);
+                StatusCode::NO_CONTENT.into_response()
+            }
+            _ => StatusCode::NOT_IMPLEMENTED.into_response(),
+        }
+    }
+
+    let readme = b"# uploads\n\nFiles the storefront keeps: avatars people upload, monthly order exports\nand invoices. The storefront writes them; nothing here is edited by hand.\n";
+    let orders = b"order,placed,total\n10421,2026-10-01,42.50\n10422,2026-10-01,18.00\n10423,2026-10-02,96.20\n";
+    let held: Objects = Arc::new(Mutex::new(BTreeMap::from([
+        (
+            "README.md".to_owned(),
+            (readme.to_vec(), "text/markdown", "2026-09-14T08:12:00.000Z"),
+        ),
+        (
+            "avatars/".to_owned(),
+            (
+                Vec::new(),
+                "binary/octet-stream",
+                "2026-09-14T08:12:00.000Z",
+            ),
+        ),
+        (
+            "avatars/ana.png".to_owned(),
+            (PIXEL.to_vec(), "image/png", "2026-10-20T16:40:00.000Z"),
+        ),
+        (
+            "avatars/ben.png".to_owned(),
+            (PIXEL.to_vec(), "image/png", "2026-10-22T11:05:00.000Z"),
+        ),
+        (
+            "exports/orders-2026-09.csv".to_owned(),
+            (orders.repeat(40), "text/csv", "2026-10-01T00:05:00.000Z"),
+        ),
+        (
+            "exports/orders-2026-10.csv".to_owned(),
+            (orders.to_vec(), "text/csv", "2026-10-26T00:05:00.000Z"),
+        ),
+        (
+            "invoices/2026/INV-1042.pdf".to_owned(),
+            (
+                [0x25, 0x50, 0x44, 0x46, 0xFF, 0x00].repeat(9000),
+                "application/pdf",
+                "2026-10-03T10:00:00.000Z",
+            ),
+        ),
+        (
+            "robots.txt".to_owned(),
+            (
+                b"User-agent: *\nDisallow: /\n".to_vec(),
+                "text/plain",
+                "2026-09-14T08:12:00.000Z",
+            ),
+        ),
+    ])));
+    let router = axum::Router::new()
+        .route("/{*path}", axum::routing::any(gateway))
+        .with_state(held);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    Ok(url)
 }
 
 #[cfg(test)]
@@ -3330,28 +4180,16 @@ mod tests {
     }
 
     #[test]
-    fn relative_times_count_from_the_clock() {
-        let now = at_noon();
-        assert_eq!(
-            relative_time("now", now).as_deref(),
-            Some("2026-10-26T12:00:00Z")
-        );
-        assert_eq!(
-            relative_time("now-2d4h30m", now).as_deref(),
-            Some("2026-10-24T07:30:00Z")
-        );
-        assert_eq!(
-            relative_time("now+90s", now).as_deref(),
-            Some("2026-10-26T12:01:30Z")
-        );
-        assert_eq!(relative_time("nowhere", now), None);
-        assert_eq!(relative_time("now-3w", now), None);
-        assert_eq!(relative_time("2026-10-26T12:00:00Z", now), None);
+    fn the_agent_builder_reads_as_its_definition() {
+        let builders =
+            zeabur_modules::try_parsed_all(&[agent_builder()]).expect("a ClusterBuilder");
+        let agent = zeabur_modules::zeabur_builder::agent_builder(&builders).expect("the agent");
+        assert_eq!(agent.health, zeabur_model::Health::Ok);
     }
 
     #[test]
     fn manifests_parse_into_kubernetes_types() {
-        let data = DemoData::parse(&DEMO_DATA, at_noon());
+        let data = Scene::parse(&DEMO_DATA, at_noon()).expect("valid demo-data");
         let shop = data
             .objects
             .iter()
@@ -3370,10 +4208,12 @@ mod tests {
 
     #[test]
     fn times_follow_the_clock() {
-        let load = |now: &str| DemoData::parse(&DEMO_DATA, now.parse().expect("a time"));
+        let load = |now: &str| {
+            Scene::parse(&DEMO_DATA, now.parse().expect("a time")).expect("valid demo-data")
+        };
         let earlier = load("2026-10-26T12:00:00Z");
         let later = load("2026-10-27T12:00:00Z");
-        let created = |data: &DemoData| {
+        let created = |data: &Scene| {
             data.nodes
                 .iter()
                 .find_map(|node| node.metadata.creation_timestamp.clone())
@@ -3384,7 +4224,7 @@ mod tests {
             created(&later).duration_since(created(&earlier)),
             SignedDuration::from_hours(24)
         );
-        let event_time = |data: &DemoData| {
+        let event_time = |data: &Scene| {
             data.events["shop"]
                 .iter()
                 .find_map(|event| event.event_time.clone())

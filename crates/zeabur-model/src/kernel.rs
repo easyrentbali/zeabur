@@ -1,10 +1,11 @@
 pub mod data_store;
 pub mod denied;
 pub mod digest;
+pub mod dns;
 pub mod isolation;
-pub mod json_patch;
 pub mod message;
 pub mod names;
 pub mod origin;
 pub mod quantity;
+pub mod s3;
 pub mod tool;

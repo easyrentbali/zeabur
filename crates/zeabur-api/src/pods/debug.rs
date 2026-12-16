@@ -1,23 +1,23 @@
 //! Whether a pod has a debug container of Zeabur's for a container, and how it is doing.
 //!
-//! A debug container is added by a plan (the `debugContainer` change; see
-//! `zeabur_plan::terminal`), then the terminal opens in it through `pods/exec` like any other
-//! container (`…/exec?container=zeabur-debug-…`). Between the two, its image is pulled and it
-//! starts; this says when it runs, and in plain words why it does not.
+//! A debug container is added by a plan (the `debugContainer` change; see `zeabur_plan::terminal`),
+//! then the terminal opens in it through `pods/exec` like any other container
+//! (`…/exec?container=zeabur-debug-…`). Between the two, its image is pulled and it starts; this
+//! says when it runs, and in plain words why it does not.
 
 #![expect(
     unused_qualifications,
     reason = "utoipa's `path` macro expands `params(DebugParams)` to a qualified path"
 )]
 
-use axum::Json;
-use axum::extract::{Path, RawQuery};
+use axum::extract::RawQuery;
 use serde::Serialize;
 use utoipa::{IntoParams, ToSchema};
-use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::{Kind, Problem};
 use zeabur_plan::terminal::{self, ContainerState, DebugContainer};
 
-use crate::error::ApiError;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path};
 use crate::handlers::Person;
 use crate::projects::writes::plan_problem;
 use crate::projects::writes::terminal::read_pod;
@@ -170,10 +170,10 @@ fn status(container: &DebugContainer) -> (DebugContainerStatus, Option<Box<Probl
 /// image cannot be pulled or it cannot start.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/pods/{pod}/debug", tag = "pods",
     operation_id = "getDebugContainer",
-    params(("project" = String, Path), ("pod" = String, Path), DebugParams),
+    params(("project" = crate::rules::ProjectName, Path), ("pod" = String, Path), DebugParams),
     responses((status = 200, body = DebugStatus),
-              (status = 403, body = Problem, content_type = PROBLEM),
-              (status = 404, body = Problem, content_type = PROBLEM)))]
+              Problems<403>,
+              Problems<404>))]
 pub(crate) async fn get(
     Person(cluster): Person,
     Path((project, pod)): Path<(String, String)>,

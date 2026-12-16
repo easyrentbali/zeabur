@@ -12,7 +12,7 @@ mod tests {
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{Identity, NamespaceObjects, WriteBody};
 
-    use crate::common::{app, send};
+    use crate::common::{app, apply_body, send};
 
     const CERT: &str = include_str!("../../src/projects/writes/testdata/shop.crt");
     const KEY: &str = include_str!("../../src/projects/writes/testdata/shop.key");
@@ -37,6 +37,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: Vec::new(),
+                ..Identity::default()
             },
             namespaces: vec![namespace],
             objects: BTreeMap::from([(
@@ -63,21 +64,20 @@ mod tests {
         let app = app(&cluster);
         let request = json!({"changes": [{"op": "addDomain",
             "workload": {"kind": "Deployment", "name": "web"}, "hostname": "shop.example.test",
-            "certificate": {"from": "own", "certificate": CERT, "key": KEY}}]});
+            "certificate": {"type": "own", "certificate": CERT, "key": KEY}}]});
         let (status, planned) =
             send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
-        assert!(!planned.to_string().contains(key_line()));
         assert_eq!(
             planned["warnings"],
-            json!([{"code": "ownCertificate", "hostname": "shop.example.test",
+            json!([{"type": "ownCertificate", "hostname": "shop.example.test",
                     "notAfter": "2126-01-01T00:00:00Z"}])
         );
         let (status, applied) = send(
             &app,
             "POST",
             "/api/v1/projects/shop/apply",
-            Some(&json!({"token": planned["token"]})),
+            Some(&apply_body(&request["changes"], &planned)),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
@@ -115,7 +115,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{dates}");
         assert_eq!(
             dates,
-            json!({"secret": "web-shop-example-test-cert",
+            json!({"secretName": "web-shop-example-test-cert",
                    "notBefore": "2026-01-01T00:00:00Z", "notAfter": "2126-01-01T00:00:00Z"})
         );
         assert!(!dates.to_string().contains(key_line()));
@@ -129,7 +129,7 @@ mod tests {
         let other = include_str!("../../src/projects/writes/testdata/other.key");
         let request = json!({"changes": [{"op": "addDomain",
             "workload": {"kind": "Deployment", "name": "web"}, "hostname": "shop.example.test",
-            "certificate": {"from": "own", "certificate": CERT, "key": other}}]});
+            "certificate": {"type": "own", "certificate": CERT, "key": other}}]});
         let (status, problem) =
             send(&app, "POST", "/api/v1/projects/shop/plan", Some(&request)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");

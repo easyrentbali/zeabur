@@ -3,42 +3,51 @@
     "catalog": {
       "inputs": {
         "flake-utils": "flake-utils",
-        "nixpkgs": "nixpkgs",
-        "oss": "oss"
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "oss": [
+          "oss"
+        ],
+        "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1793710713,
-        "narHash": "sha256-HdpLyBDsVrYbMgv5pbLcS42v6tZ1Ycmh6zpxkI68VTE=",
+        "lastModified": 1796995002,
+        "narHash": "sha256-AWmHGmNaQRmYpnV/o9rZse7b5ZKGb83ZR5hMfQhHWq4=",
         "owner": "zeabur-oss",
         "repo": "catalog",
-        "rev": "7fb1f2ef9516af6eb5d1ef3a6cdf972507301d70",
+        "rev": "63a18beefee5dde167549e2d21ba85825cc31244",
         "type": "github"
       },
       "original": {
         "owner": "zeabur-oss",
+        "ref": "v0.7.11",
         "repo": "catalog",
         "type": "github"
       }
     },
-    "fenix": {
-      "inputs": {
-        "nixpkgs": [
-          "zhtw-mcp",
-          "nixpkgs"
-        ],
-        "rust-analyzer-src": "rust-analyzer-src"
-      },
+    "catalog-api": {
+      "flake": false,
       "locked": {
-        "lastModified": 1790858958,
-        "narHash": "sha256-am3DS8g9vyeQLKk9QQvmJoZLHGBUB1rtd6zVaGeq2Mc=",
-        "rev": "025bf5b6b0293c5ee3a3506a7e43ba64bc8bb1b7",
-        "revCount": 2805,
+        "narHash": "sha256-zpjzlZIiPzcPB6A99q5nwOIjd9/K/IeFVZvl7lG4tk8=",
         "type": "tarball",
-        "url": "https://api.flakehub.com/f/pinned/nix-community/fenix/0.1.2805%2Brev-025bf5b6b0293c5ee3a3506a7e43ba64bc8bb1b7/01a0f7fd-201c-7141-9966-113030740054/source.tar.gz"
+        "url": "https://github.com/zeabur-oss/catalog/releases/download/v0.7.11/api-v3.tar.gz"
       },
       "original": {
         "type": "tarball",
-        "url": "https://flakehub.com/f/nix-community/fenix/0.1"
+        "url": "https://github.com/zeabur-oss/catalog/releases/download/v0.7.11/api-v3.tar.gz"
+      }
+    },
+    "catalog-bundle": {
+      "flake": false,
+      "locked": {
+        "narHash": "sha256-m8DR0xsFjnA5nrVs/UkAxXpKsicVjzhEJCBMtYZa4VI=",
+        "type": "tarball",
+        "url": "https://github.com/zeabur-oss/catalog/releases/download/v0.7.11/bundle.tar.gz"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://github.com/zeabur-oss/catalog/releases/download/v0.7.11/bundle.tar.gz"
       }
     },
     "flake-utils": {
@@ -46,11 +55,11 @@
         "systems": "systems"
       },
       "locked": {
-        "lastModified": 1791914995,
-        "narHash": "sha256-Zf/xfQEAasnwnmEfHqW/4hjDE/s44yn2hD4RuVIZRjA=",
+        "lastModified": 1794427683,
+        "narHash": "sha256-o7ey9gEilsxaifqJWnBDlYSKbNWYQYtKwDyXeZU2kaU=",
         "owner": "numtide",
         "repo": "flake-utils",
-        "rev": "b7a79d3fea1e214f6d668d521cecec0c01e26544",
+        "rev": "cd489559845d81f673a12885576016c65cbe9363",
         "type": "github"
       },
       "original": {
@@ -62,38 +71,16 @@
     "nix-bun": {
       "inputs": {
         "nixpkgs": [
-          "catalog",
           "oss",
           "nixpkgs"
         ]
       },
       "locked": {
-        "lastModified": 1793455789,
-        "narHash": "sha256-E9NBwcMeAn8r1QFGzsY6hmMpR/Jmjg17cgLys9H0/8U=",
+        "lastModified": 1795792267,
+        "narHash": "sha256-mXEjcF9eokJ9gKZ+jnz8cKhX8ogGR5pktXR1BQ4+uN0=",
         "owner": "zeabur-oss",
         "repo": "nix-bun",
-        "rev": "8cc67ab1d93ab5c5ccd8a04c1dcaad205e93e180",
-        "type": "github"
-      },
-      "original": {
-        "owner": "zeabur-oss",
-        "repo": "nix-bun",
-        "type": "github"
-      }
-    },
-    "nix-bun_2": {
-      "inputs": {
-        "nixpkgs": [
-          "oss",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1793455789,
-        "narHash": "sha256-E9NBwcMeAn8r1QFGzsY6hmMpR/Jmjg17cgLys9H0/8U=",
-        "owner": "zeabur-oss",
-        "repo": "nix-bun",
-        "rev": "8cc67ab1d93ab5c5ccd8a04c1dcaad205e93e180",
+        "rev": "965f350c9b7db13f3cba23db0ec4621222167714",
         "type": "github"
       },
       "original": {
@@ -104,27 +91,11 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1793582901,
-        "narHash": "sha256-WDValiY9se78X2Wh7aWWaq/c7HN29U555+OKbHEzYrw=",
+        "lastModified": 1795371335,
+        "narHash": "sha256-oa2P5WZer1A4wuhatl92JyHHEjrrOdIyuvTuI5LUi9Q=",
         "owner": "NixOS",
         "repo": "nixpkgs",
-        "rev": "5c9de89ec55bff981cb8da1a4ee92b10f1438ffc",
-        "type": "github"
-      },
-      "original": {
-        "owner": "NixOS",
-        "ref": "nixpkgs-unstable",
-        "repo": "nixpkgs",
-        "type": "github"
-      }
-    },
-    "nixpkgs_2": {
-      "locked": {
-        "lastModified": 1793345420,
-        "narHash": "sha256-e/yiZ31gXRROBDcnOtT3YwDQ73NVG9Cepccbt86LIn8=",
-        "owner": "NixOS",
-        "repo": "nixpkgs",
-        "rev": "885ba4d038f10c3d17d7a92e8c3cc185b99c9158",
+        "rev": "619c39f6eac5d1ed6b8f073a9414baf7034b2356",
         "type": "github"
       },
       "original": {
@@ -138,104 +109,67 @@
       "inputs": {
         "nix-bun": "nix-bun",
         "nixpkgs": [
-          "catalog",
           "nixpkgs"
         ]
       },
       "locked": {
-        "lastModified": 1793633888,
-        "narHash": "sha256-sU+MYwhvoOk1qX1itJ/y/6qPRBkxUe2OMmTZOiaRwYs=",
+        "lastModified": 1796839634,
+        "narHash": "sha256-KYNGqHi5KU69gLYU936O1lasuOvcyIdh8vOsOiZPNro=",
         "owner": "zeabur-oss",
         "repo": ".github",
-        "rev": "6ab106525ce16169ab0ecfebe4b0248e096797fa",
+        "rev": "d0a0da9d56dee86beba7b02f933b47f80def9555",
         "type": "github"
       },
       "original": {
         "owner": "zeabur-oss",
         "repo": ".github",
-        "type": "github"
-      }
-    },
-    "oss-skills": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1793633868,
-        "narHash": "sha256-qODxdDNXxZWg3vnVU1aIGy/7lqTLacwewp9SGqDqOBA=",
-        "owner": "zeabur-oss",
-        "repo": "skills",
-        "rev": "0d35b57004c8082ff6f612d91096d608c03f70c1",
-        "type": "github"
-      },
-      "original": {
-        "owner": "zeabur-oss",
-        "repo": "skills",
-        "type": "github"
-      }
-    },
-    "oss_2": {
-      "inputs": {
-        "nix-bun": "nix-bun_2",
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1793633888,
-        "narHash": "sha256-sU+MYwhvoOk1qX1itJ/y/6qPRBkxUe2OMmTZOiaRwYs=",
-        "owner": "zeabur-oss",
-        "repo": ".github",
-        "rev": "6ab106525ce16169ab0ecfebe4b0248e096797fa",
-        "type": "github"
-      },
-      "original": {
-        "owner": "zeabur-oss",
-        "repo": ".github",
+        "rev": "d0a0da9d56dee86beba7b02f933b47f80def9555",
         "type": "github"
       }
     },
     "root": {
       "inputs": {
         "catalog": "catalog",
-        "nixpkgs": "nixpkgs_2",
-        "oss": "oss_2",
-        "oss-skills": "oss-skills",
-        "rust-overlay": "rust-overlay",
-        "zhtw-mcp": "zhtw-mcp"
-      }
-    },
-    "rust-analyzer-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1790532271,
-        "narHash": "sha256-j8y/AO3AMDF9p+11aIDhnA21JnNj5PjvcejTI43vI8Q=",
-        "owner": "rust-lang",
-        "repo": "rust-analyzer",
-        "rev": "03fcb77246f2568adb0e9b2fa60d19c6cc1686f4",
-        "type": "github"
-      },
-      "original": {
-        "owner": "rust-lang",
-        "ref": "nightly",
-        "repo": "rust-analyzer",
-        "type": "github"
+        "catalog-api": "catalog-api",
+        "catalog-bundle": "catalog-bundle",
+        "nixpkgs": "nixpkgs",
+        "oss": "oss",
+        "rust-overlay": "rust-overlay_2"
       }
     },
     "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "catalog",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796551691,
+        "narHash": "sha256-6bXEjVZ9ZLtXiCQEyTBYIllCpCq3DokJT1bHLCYoWbw=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "3634862b2b099c01fad1fad1be7896458f22a279",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "rust-overlay_2": {
       "inputs": {
         "nixpkgs": [
           "nixpkgs"
         ]
       },
       "locked": {
-        "lastModified": 1793434469,
-        "narHash": "sha256-+sgVNI2c67di+XIeMaz5KSei4T65kX68s5Nl0E5Gzbc=",
+        "lastModified": 1796151532,
+        "narHash": "sha256-63hPYv/hYH04y0RhFwlmJSgnT9QKLQ26Uza3GWH0x5U=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "6ecf534a7c16e7c969f26838fdd8c93597ae93f3",
+        "rev": "5543c39be2dcdd4e126736a764789e7ed7af4f74",
         "type": "github"
       },
       "original": {
@@ -246,38 +180,16 @@
     },
     "systems": {
       "locked": {
-        "lastModified": 1681028828,
-        "narHash": "sha256-Vy1rq5AaRuLzOxct8nz4T6wlgyUR7zLU309k9mBC768=",
+        "lastModified": 1791244623,
+        "narHash": "sha256-uuanbkFk8a313Zfrxdcz8Us/yQtaxNnKJtX8v0ZPpd8=",
         "owner": "nix-systems",
         "repo": "default",
-        "rev": "da67096a3b9bf56a91d16901293e51ba5b49a27e",
+        "rev": "d36eeed142f88b5a636f2e3856a53c61654cf29b",
         "type": "github"
       },
       "original": {
         "owner": "nix-systems",
         "repo": "default",
-        "type": "github"
-      }
-    },
-    "zhtw-mcp": {
-      "inputs": {
-        "fenix": "fenix",
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1791166685,
-        "narHash": "sha256-ncvYESRSMGUNSs+gviiSKxJiyFd+CpBNlAAddgPGLjI=",
-        "owner": "sysprog21",
-        "repo": "zhtw-mcp",
-        "rev": "5b385b3d66b1554f6f9ae036017ef06dd8ec0da6",
-        "type": "github"
-      },
-      "original": {
-        "owner": "sysprog21",
-        "repo": "zhtw-mcp",
-        "rev": "5b385b3d66b1554f6f9ae036017ef06dd8ec0da6",
         "type": "github"
       }
     }

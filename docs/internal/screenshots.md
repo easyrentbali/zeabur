@@ -1,18 +1,23 @@
 # Screenshots
 
-Every screenshot is a Playwright test in `web/e2e/shots`, taken from the demo server with Chromium
+Every screenshot is a Playwright test in `scripts/shots`, taken from the demo server with Chromium
 from nixpkgs by `scripts/docs-shots.sh`. Each spec is one image set, with its settings in
-`web/e2e/shots/sets.ts`:
+`scripts/shots/sets.ts`:
 
 | Set      | Spec                      | Images                                 | Where                                    |
 | -------- | ------------------------- | -------------------------------------- | ---------------------------------------- |
-| `docs`   | `web/e2e/shots/docs.ts`   | The documentation and oss.zeabur.com   | `docs/[<locale>/]images/shots/<id>.avif` |
-| `readme` | `web/e2e/shots/readme.ts` | The README, English, 1×, at most 30 KB | `docs/images/<id>-<theme>.avif`          |
-| `cover`  | `web/e2e/shots/cover.ts`  | The plate of the README cover          | design-system's `covers/zeabur`          |
+| `docs`   | `scripts/shots/docs.ts`   | The documentation and oss.zeabur.com   | `docs/[<locale>/]images/shots/<id>.avif` |
+| `readme` | `scripts/shots/readme.ts` | The README, English, 1×, at most 30 KB | `docs/images/<id>-<theme>.avif`          |
+| `desktop` | `scripts/shots/desktop.ts` | The Desktop app's pages, 2×, light and dark | `docs/[<locale>/]images/desktop/<id>-<theme>.avif` |
+| `cover`  | `scripts/shots/cover.ts`  | The plate of the README cover          | design-system's `covers/zeabur`          |
 
 All of them are kept in git. Run the script after changing a page a shot covers, and commit the
-images. After each change on main that can move a screen, `.github/workflows/shots.yml` takes the
-`docs` set again and opens a pull request, `update/shots`, with the images that changed.
+images. For each release, knope's `prepare-release` takes the `docs` set again, so the release pull
+request's commit carries the images that changed. Look at them in its diff.
+
+The `docs` set empties `images/shots` before it writes, so an image no spec takes, such as a
+screenshot of another product's dashboard, goes in its own folder beside it, like
+`docs/[<locale>/]images/bunny/`.
 
 Each locale's screenshots sit in its docs folder: `docs/images/shots` for English,
 `docs/zh-TW/images/shots` for Traditional Chinese. A page shows them by a relative path, which
@@ -28,7 +33,7 @@ GitHub and the website both follow; from `docs/zh-TW/deploy/databases.mdx`:
 nix develop -c scripts/docs-shots.sh                  # docs into docs/[<locale>/]images/shots
 nix develop -c scripts/docs-shots.sh readme           # into docs/images
 nix develop -c scripts/docs-shots.sh cover ../design-system/covers/zeabur
-nix develop -c scripts/docs-shots.sh docs target/try -- -g installer   # some of them, elsewhere
+nix develop -c scripts/docs-shots.sh docs target/try -- -g <title>   # some of them, elsewhere
 ```
 
 The script builds the web interface and the demo (`crates/zeabur-api/examples/demo.rs`), runs the
@@ -72,12 +77,12 @@ The demo a shot runs on is set with `test.use`, in a `test.describe` around the 
 
 ```ts
 test.describe(() => {
-  test.use({ app: "installer", demo: { ZEABUR_DEMO_INSTALL: "done" } })
+  test.use({ demo: { ZEABUR_DEMO_VELERO: "none" } })
   // …
 })
 ```
 
-- `app`: `zeabur` (default) or `installer`.
+- `app`: `zeabur` (default) or `desktop`.
 - `demo`: the demo's `ZEABUR_DEMO_*` variables, listed at the top of
   `crates/zeabur-api/examples/demo.rs`. The shots with the same `app` and `demo` share a server in
   each Playwright worker.
@@ -87,10 +92,6 @@ test.describe(() => {
 A shot ends where its content does. The window grows or shrinks to the height of the page, or of
 `clip` when it is a scroll area such as `main`, so the image shows all of it and no empty space
 below. To stop higher, at the end of a section, name that section in `until`.
-
-With `app: "installer"` the shots use the installer's pages, served by `vite preview` with the
-captured responses in `crates/zeabur-installer/web/scripts/dev-api.ts`. `ZEABUR_DEMO_INSTALL` shows
-the install as `running`, `done` or `fail` at once.
 
 ## Same input, same pixels
 
@@ -108,7 +109,7 @@ Two runs give the same files, so a run changes in git only the images whose page
 
 ## Sets
 
-A set in `web/e2e/shots/sets.ts` has `out`, where its images are kept from the repository's root;
+A set in `scripts/shots/sets.ts` has `out`, where its images are kept from the repository's root;
 `file`, the path in `<out>`, with `{id}`, `{locale}`, `{docs}` (the locale's docs folder, empty for
 `en`, else `<locale>/`) and `{theme}`; `scale`, 1 or 2 pixels for each CSS pixel; `budget`, the
 largest AVIF in KB; `clean`; its `locales` and `themes`; and the `apps` its shots use, which the
@@ -120,5 +121,12 @@ script builds. The Playwright config makes a project for each set, locale and th
   removes images whose shot is gone.
 - **README** (`readme`): one pixel for each CSS pixel, light and dark, English only, at most 30 KB
   each. The fonts of macOS make some of them larger; take them on Linux.
+- **Desktop** (`desktop`): the pages of `desktop/web` (the chooser and the cluster error page) built
+  and served by `vite preview`, in a 1100×720 window at twice the pixel density, in all three
+  locales, light and dark. There is no native title bar or window frame. The Tauri commands are
+  mocked in the page with `mockIPC`, and `desktop/web/scripts/shots-demo.ts` holds their answers, so
+  the app has no code for screenshots and `web` needs no Tauri package. The other sets never build
+  or install `desktop/web`; `scripts/docs-shots.sh desktop` does. `clean`
+  removes images whose shot is gone.
 - **Cover** (`cover`): the plate of the README cover, at 544×544. It has no `out`: pass
   design-system's `covers/zeabur`, then render the cover there (its `covers/README.md`).

@@ -1,10 +1,10 @@
-# Zeabur's in-cluster server. docs/get-started/install.mdx walks through an installation; values.schema.json
+# Zeabur's in-cluster server. docs/install/existing-cluster.mdx walks through an installation; values.schema.json
 # checks these values.
 
 image:
   # Published for linux/amd64 and linux/arm64 by the release workflow, signed (docs/reference/releases.mdx).
   repository: ghcr.io/zeabur-oss/zeabur
-  # Defaults to the chart's appVersion. Ignored when digest is set.
+  # Defaults to the chart's version. Ignored when digest is set.
   tag: ""
   # The image by content: sha256:<64 hex digits>. A released chart sets it to the image index
   # published with it, so the chart installs exactly the image that was signed.
@@ -13,9 +13,21 @@ image:
 
 imagePullSecrets: []
 
-# The address people open, with no path: https://zeabur.example.com. Required. Sign-in comes
-# back to <publicUrl>/auth/callback, the redirect URI registered at Zeabur Identity; Ingress and HTTPRoute
-# take their host name from it.
+global:
+  # The domain the addresses are under: Zeabur is zeabur.<domain> and Zeabur Identity
+  # identity.<domain>; point both (or *.<domain>) at the cluster's ingress. Empty: <ip>.sslip.io,
+  # where <ip> is the first node's ExternalIP, else its InternalIP, which needs no DNS.
+  domain: ""
+
+# Zeabur Identity, installed with Zeabur into the namespace zeabur-identity (its chart's values go
+# under `identity`, such as identity.admin.user). The chart registers Zeabur as a client there.
+# Off: bring your own issuer with issuer.url and issuer.clientSecret.existingSecret.
+identity:
+  enabled: true
+
+# The address people open, with no path: https://zeabur.example.com. Sign-in comes back to
+# <publicUrl>/auth/callback; Ingress and HTTPRoute take their host name from it.
+# Empty: https://zeabur.<global.domain>.
 publicUrl: ""
 
 # What the interface calls this cluster, so people with several can tell them apart, such as
@@ -24,19 +36,22 @@ clusterName: ""
 
 issuer:
   # Zeabur Identity's public URL (its issuer), exactly as Zeabur Identity's discovery document states it.
-  # Required.
+  # Empty: the Zeabur Identity this chart installs.
   url: ""
-  # The client registered with `zeabur-identityctl client create`.
+  # The client's ID at the issuer.
   clientId: zeabur
   clientSecret:
-    # The Secret holding the client secret `zeabur-identityctl client create` printed. Required; create
-    # it before installing (docs/get-started/install.mdx). The chart never takes the secret as a value, so it
-    # stays out of Helm's release records.
+    # The Secret holding the client secret. The chart never takes the secret as a value, so it
+    # stays out of Helm's release records. Empty, with identity.enabled: the chart makes the Secret
+    # <release>-client with a random secret, kept on upgrades.
     existingSecret: ""
     key: client-secret
-  # A ConfigMap with extra CA certificates (PEM) to trust for the issuer only. zeabur-installer
-  # sets it to its local CA; set extraTrustedCA for your own private CA. Empty: extraTrustedCA
-  # and the image's Mozilla CA bundle.
+    # With identity.enabled and existingSecret: the secret's SHA-256 as `sha256:<64 hex digits>`,
+    # which the chart registers in Zeabur Identity. For Argo CD and `helm template`, which can't
+    # read a random secret back.
+    hash: ""
+  # A ConfigMap with extra CA certificates (PEM) to trust for the issuer only; set extraTrustedCA
+  # for a CA every connection trusts. Empty: extraTrustedCA and the image's Mozilla CA bundle.
   caBundle:
     configMap: ""
     key: ca.crt
@@ -47,35 +62,44 @@ issuer:
 # New public URLs. suffixes: the domains a new service's URL is suggested under, as
 # <service>-<project>.<suffix>, such as apps.example.com, the first by default; point a wildcard
 # DNS record (*.apps.example.com) at the cluster's ingress. An administrator can change them on
-# the cluster page. Empty: people type the whole host.
+# the cluster page. Empty: the <ip>.sslip.io domain when global.domain is empty, else people type
+# the whole host.
 # clusterIssuer: the cert-manager ClusterIssuer that signs a new URL's certificate; Zeabur adds its
 # annotation and a tls block to the Ingress, shown in the plan. Empty: new URLs are HTTP only.
 domains:
   suffixes: []
-  clusterIssuer: ""
+  clusterIssuer: letsencrypt
 
 # Services deployed from Git. registry: where Zeabur Builder pushes and nodes pull, the same as the
 # Builder's default registry; a new service runs <registry>/<project>/<service>. The default is the
-# catalog's Zot. Empty: "Deploy from Git" is turned off.
-# caBundle: a ConfigMap in this namespace with the CA (PEM) that signed the registry's certificate,
-# which Zeabur trusts when it reads an image from the registry. Zot serves HTTPS, so without it
-# the image form cannot read the registry. zeabur-installer copies zot's CA here. Empty: the
-# image's Mozilla CA bundle only.
+# catalog's Zot. Empty: "Deploy from Git" is turned off. For this registry, Zeabur also trusts the
+# CA that Zeabur Builder puts in a Build's upload Secret, read as the person.
 builds:
   registry: zot.zot.svc:5000
-  caBundle:
-    configMap: ""
-    key: ca.crt
 
 # Extra CA certificates (PEM) Zeabur trusts, on top of the image's Mozilla CA bundle, for every
 # HTTPS connection it makes: signing in with the issuer, reading images from registries, reading
 # backups from object stores, and GitHub. Use it when one of them, or a proxy that inspects TLS, presents a certificate a
 # private CA signed. Name a ConfigMap or a Secret in this namespace, not both; Zeabur reads it when
-# it starts. issuer.caBundle and builds.caBundle, which zeabur-installer sets, are trusted on top. Empty: the Mozilla CA bundle only.
+# it starts. issuer.caBundle is trusted on top. Empty: the Mozilla CA bundle only.
 extraTrustedCA:
   configMap: ""
   secret: ""
   key: ca.crt
+
+# A proxy for Zeabur's own outbound HTTP and HTTPS (reading images from registries, backups from
+# object stores, GitHub), for a network that only lets a proxy out. It does not touch `proxy.*`,
+# which is Zeabur Proxy for logs and metrics, and it is not used for the Kubernetes API, the issuer
+# or the other Zeabur components. Zeabur tunnels HTTPS through an `http://` proxy with CONNECT and
+# never sends a local address to it. `noProxy` is added to the built-in bypass list, which holds
+# localhost, `.svc`, `.cluster.local` and `clusterNetwork`. Off: no proxy, nothing changes.
+outboundProxy:
+  enabled: false
+  httpProxy: ""
+  httpsProxy: ""
+  noProxy: []
+  # The pod and Service ranges of the cluster (k3s and RKE2 defaults), reached directly.
+  clusterNetwork: [10.42.0.0/16, 10.43.0.0/16]
 
 # Members who are not admins: the ClusterRoles zeabur-member (node names and status, every
 # project's name), zeabur-project-developer and zeabur-project-viewer (files/member-roles.yaml).
@@ -86,6 +110,15 @@ extraTrustedCA:
 memberRoles:
   enabled: true
 
+# The ValidatingAdmissionPolicy zeabur-system-hosts (Kubernetes 1.30+): a domain of an Ingress in
+# a system namespace, this one or one in `namespaces`, or of Zeabur's HTTPRoute, is that
+# namespace's only, and each Ingress or HTTPRoute in another namespace names its domains, so a
+# project cannot take over Zeabur's address.
+# A namespace labelled zeabur.com/platform=true is a system namespace too, and is not checked.
+systemHosts:
+  enabled: true
+  namespaces: [zeabur-identity]
+
 # The key that signs plan tokens. Empty `existingSecret`: the chart creates a Secret with a random
 # key on install and keeps it on upgrades. A new key only invalidates plans not yet applied.
 planKey:
@@ -95,6 +128,8 @@ planKey:
 # The metrics store usage history, node disk and volume use are read from, until someone
 # chooses another in Settings (kept in the ConfigMap zeabur-settings of this namespace, by
 # whoever may change it): a Service port serving the Prometheus HTTP API, namespace/name:port.
+# Zeabur reads this store at its Service address after checking that the person may `get` its
+# `services/proxy`; with a port name instead of a number, it reads through that proxy.
 # Empty: where Zeabur Catalog installs VictoriaMetrics
 # (observability/vmsingle-vm-victoria-metrics-k8s-stack:8428).
 metricsStore:
@@ -103,6 +138,14 @@ metricsStore:
   # system:authenticated), so every page uses the store chosen in Settings. Off: whoever cannot
   # read the ConfigMap gets the default store, and the page says why.
   everyoneReads: true
+
+# The log store log history is read from when Zeabur has no Zeabur Proxy (proxy.enabled off): a
+# Service port serving VictoriaLogs' HTTP API, namespace/name:port. Zeabur reads it at its Service
+# address after checking that the person may `get` its `services/proxy`, which is reading every
+# project's logs; with a port name instead of a number, it reads through that proxy. Empty: where Zeabur Catalog installs VictoriaLogs
+# (observability/vlsingle-victoria-logs:9428).
+logsStore:
+  service: ""
 
 # Terminals in containers without a shell, and the tools pod with kubectl and helm. Zeabur adds a
 # debug container as the person who asks. It creates tools pods with its own service account, in
@@ -141,7 +184,7 @@ proxy:
   image:
     # Published next to Zeabur's image, from the same commit.
     repository: ghcr.io/zeabur-oss/proxy
-    # Defaults to the chart's appVersion. Ignored when digest is set.
+    # Defaults to the chart's version. Ignored when digest is set.
     tag: ""
     # A released chart sets it to the image index published with it, as image.digest.
     digest: ""
@@ -157,9 +200,8 @@ proxy:
       app.kubernetes.io/name: vlsingle
       app.kubernetes.io/instance: victoria-logs
     port: 9428
-    # The most lines one query returns, and the longest range it covers in hours.
+    # The most lines one query returns.
     maxLimit: 1000
-    maxHours: 168
   # Usage history for project members: the proxy reads the metrics store Zeabur reads by default
   # (metricsStore.service, or Zeabur Catalog's VictoriaMetrics) for one namespace at a time. Its
   # Service port must be a number, the same as its pods' port. A store chosen later in Settings
@@ -170,8 +212,6 @@ proxy:
     podLabels:
       app.kubernetes.io/name: vmsingle
       app.kubernetes.io/instance: vm-victoria-metrics-k8s-stack
-    # The longest range one query covers, in hours.
-    maxHours: 168
   # Zeabur reaches the proxy over TLS. Empty `existingSecret`: the chart makes a CA and a
   # certificate for the proxy's Service (ten years), keeps them on upgrades, and gives Zeabur the
   # CA; to replace them, delete the Secret, upgrade and restart both Deployments. Otherwise a
@@ -196,13 +236,17 @@ service:
   port: 80
 
 ingress:
-  enabled: false
+  enabled: true
+  # Empty: the cluster's default IngressClass (Traefik on K3s).
   className: ""
+  # The cert-manager ClusterIssuer that signs the certificate in tls.secretName. Empty: no
+  # annotation; bring the TLS Secret yourself.
+  clusterIssuer: letsencrypt
   annotations: {}
   tls:
-    # A TLS Secret for the public URL's host name (for example from cert-manager). Empty: the
-    # Ingress has no `tls` section, and TLS ends in front of it.
-    secretName: ""
+    # The TLS Secret for the public URL's host name. Empty: the Ingress has no `tls` section, and
+    # TLS ends in front of it.
+    secretName: zeabur-tls
 
 # A Gateway API route (gateway.networking.k8s.io/v1) instead of, or next to, the Ingress.
 httpRoute:
@@ -211,8 +255,8 @@ httpRoute:
   # The Gateway listeners to attach to, for example [{name: public, namespace: gateway}].
   parentRefs: []
 
-# The budget is 30 MiB working set when idle (scripts/e2e-l2.sh checks it); it idles near 6Mi with
-# 35 pods in the cluster. The limit leaves room for open terminals and large projects.
+# The budget is 30 MiB of anonymous memory when idle (scripts/e2e.sh checks it); it idles near 6Mi
+# with 35 pods in the cluster. The limit leaves room for open terminals and large projects.
 resources:
   requests:
     cpu: 10m
@@ -220,16 +264,88 @@ resources:
   limits:
     memory: 128Mi
 
-# The experience program (docs/reference/telemetry.mdx). Off by default. installationId: a random
-# UUID you make, such as `uuidgen | tr A-Z a-z`; required when enabled. DO_NOT_TRACK=1 turns it off.
+# The experience program (docs/reference/telemetry.mdx). On by default; false or DO_NOT_TRACK=1
+# turns it off. installationId: a random UUID. Empty: the chart makes one and keeps it in the
+# ConfigMap <fullname>-installation-id. Set it when a tool renders the chart with `helm template`.
 telemetry:
-  enabled: false
+  enabled: true
   installationId: ""
 
 # The update check (docs/reference/telemetry.mdx): at most once an hour, Zeabur asks GitHub whether
 # a newer Zeabur is out, and the interface says how to upgrade. DO_NOT_TRACK=1 turns it off too.
 updateCheck:
   enabled: true
+
+# Where Zeabur reads Zeabur Catalog: the components it installs and newer templates. An https://
+# address, such as a mirror of a release's api-v1.tar.gz.
+catalog:
+  url: https://oss-catalog.zeabur.com/v3/
+
+# Components installed once, right after `helm install`, as Cluster → Components installs them:
+# a Job runs `zeabur components install <id>` for each, as cluster-admin until it finishes. It runs
+# after `helm install` returns, so its failure does not fail the release, and retries for about 45
+# minutes.
+# cert-manager signs the certificates for Zeabur and Zeabur Identity (ingress.clusterIssuer).
+# Empty: install them from Cluster → Components later. Upgrades never install them.
+components:
+  install: [cert-manager]
+
+# helm-controller (https://github.com/k3s-io/helm-controller), which installs Zeabur Catalog's
+# components from the HelmCharts Zeabur writes to kube-system. K3s and RKE2 run their own: leave
+# this off there. Other clusters, such as KubeSolo, EKS, GKE, AKS and kind, have none: turn it on
+# when installing, and an upgrade keeps it. The controller makes the CRDs HelmChart and
+# HelmChartConfig when it starts; removing the chart keeps them, and the components they
+# installed. The controller and the Jobs that run Helm for it are cluster administrators, as
+# K3s's own controller is.
+helmController:
+  enabled: false
+  # The release K3s uses.
+  image:
+    repository: docker.io/rancher/helm-controller
+    tag: v0.17.11
+    digest: sha256:02d950b37148627100fe233580bc99fb0fe9d25754d37f0ffcc66444a69c68dd
+    pullPolicy: IfNotPresent
+  # The image of the Jobs that run Helm, which K3s uses with this release.
+  jobImage: docker.io/rancher/klipper-helm:v0.14.0-build20261106@sha256:e2289066485f0bd74730401d3fbd91f6918c5e5bd100943aa743b6f39dfc3019
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      memory: 128Mi
+
+# Template updates (docs/reference/telemetry.mdx): Zeabur reads Zeabur Catalog's templates from
+# catalog.url with its components. It trusts the address it reads from. false: Zeabur offers no
+# templates. DO_NOT_TRACK does not turn it off.
+templateFetch:
+  enabled: true
+
+# The pod's and the container's security context for Zeabur, Zeabur Proxy and the install-time Job
+# (the Job's container keeps its own, which does not set runAsNonRoot). Map values merge with these
+# defaults: set a key to null to drop it.
+podSecurityContext:
+  runAsUser: 65532
+  runAsGroup: 65532
+  runAsNonRoot: true
+  # Secret volume files belong to root with mode 0440; the kubelet gives them this group.
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  capabilities:
+    drop: [ALL]
+
+serviceAccount:
+  # Annotations on Zeabur's ServiceAccount, such as the cloud identity a managed cluster's
+  # workload identity maps it to.
+  annotations: {}
+
+# The PriorityClass of the pods of Zeabur, Zeabur Proxy and the install-time Job. Empty: the
+# cluster's default.
+priorityClassName: ""
 
 podAnnotations: {}
 podLabels: {}

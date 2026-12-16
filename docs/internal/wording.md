@@ -1,15 +1,11 @@
 # Wording
 
-Zeabur's own wording: the term chosen for each concept, how each kind of interface element reads,
-and the rules that come from Zeabur's screens. It covers `web/src/i18n/` (`en.ts` defines the keys;
-`zh-TW.ts` and `zh-CN.ts` are typed against it), the English messages the API sends with a
-problem, the sign-in pages `zeabur` serves, `zeaburctl`'s output and the docs.
+The wording of Zeabur OSS: the term chosen for each concept, how each kind of interface element
+reads, and the rules that come from the screens of Zeabur OSS. It covers `web/src/i18n/` (`en.ts`
+defines the keys; `zh-TW.ts` and `zh-CN.ts` are typed against it), the English messages the API
+sends with a problem, the sign-in pages `zeabur` serves, `zeaburctl`'s output and the docs.
 
-The general rules for English, zh-TW and zh-CN (sentence order, plain words, punctuation, spacing,
-AI tells) are in the `zeabur-writing` skill, `.claude/skills/zeabur-writing/`. Where the two
-differ, a term or convention here wins.
-
-## Zeabur's rules
+## Zeabur OSS rules
 
 1. **Alert titles describe the situation; buttons name the result.** Never "Error" as a title;
    "Delete disk" / "Cancel", not "OK" / "Yes". Body text only when it adds a consequence; do not
@@ -58,7 +54,7 @@ place to say what the feature is for and how to start [A1][N1].
 ### Section titles and terms
 
 - **A section title names its content** as the reader would ask for it ("Public domains",
-  "Private network"), not its position or source in Zeabur ("Set here", "From other objects")
+  "Private network"), not its position or source in Zeabur OSS ("Set here", "From other objects")
   and not a bare adjective (「公開」). Titles read as an outline of the page [F1].
 - **One always-visible sentence under a title** says what the section holds when the term is new
   to a beginner. It stays when the section fills, so it is not lost with the empty state [A1].
@@ -82,9 +78,6 @@ place to say what the feature is for and how to start [A1][N1].
 - Use `common.colon` instead of a literal colon. A placeholder that may hold Chinese or Latin
   text takes its space from `latinStart` / `latinEnd` (`web/src/i18n/zh-TW.ts`), never a
   hard-coded one.
-- `scripts/check-zh-tw.sh` checks zh-TW interface vocabulary and punctuation;
-  Vale (`.vale.ini`) checks docs and all three catalogues. Take a suggestion only when it
-  fits the technical meaning.
 
 ## Element conventions
 
@@ -106,12 +99,16 @@ Source text, not a CSS transform. Product, API and code names keep their exact c
 
 ## Names
 
-- **Zeabur** is the product, always capitalized. Its parts are **Zeabur Identity** (sign-in) and
-  **Zeabur Catalog** (tested component versions and how to install them). In Chinese the names
-  stay in Latin letters.
+- **Zeabur OSS** is the product, at every mention. **Zeabur** alone is the hosted service at
+  zeabur.com, and zeabur.com is only its address. The [overview](https://oss.zeabur.com/docs/overview/)
+  gives each project's name and job: **Zeabur Identity** (sign-in), **Zeabur Catalog** (tested
+  components and templates), **Zeabur Builder** (builds from Git), **Zeatend** (sets up Kubernetes
+  on a server), **Zeabur Desktop** and the agent. In Chinese the product is 「Zeabur 開源版」／
+  「Zeabur 开源版」 at every mention, the other names stay in Latin letters, and the agent is
+  「Agent」. Docs never name the 0.2 installer outside the upgrade pages.
 - A *service* is what the reader deploys (服務／服务); `Service` is the Kubernetes kind. A
-  *project* is a namespace Zeabur shows as one (專案／项目). A *replica* is a pod of a service
-  (副本), and so is every other Pod, the cluster's own counts included.
+  *project* is a namespace Zeabur OSS shows as one (專案／项目). A *replica* is a pod of a service
+  (副本), and so is every other Pod, the cluster's own counts included. A database's servers are replicas too (副本).
 - Other Kubernetes kinds stay in Latin letters in Chinese, Namespace included, as Zeabur's hosted
   dashboard writes it; in English running text they are lower case unless the kind itself is
   meant (`the Namespace shop`). The four kinds of rule 5 are the exception;
@@ -130,8 +127,7 @@ why. Add a row before introducing a new concept.
 | cluster | 叢集 | 集群 | |
 | node | 節點 | 节点 | |
 | namespace | Namespace | Namespace | Kubernetes kind, as the dashboard writes it. Only where the namespace is what's chosen (use an existing namespace); a name kept by Kubernetes is a name, not a namespace |
-| replica (a Pod) | 副本 | 副本 | Everywhere: a node's counts, the replica network, a terminal replica (終端機副本). YAML and the Objects page say Pod |
-| instance (a database's server: CNPG `spec.instances`, a replica set's `size`) | 執行個體 | 实例 | Never 成員, which names a person on the Members page |
+| replica (a Pod; also a database's server: CNPG `spec.instances`, a replica set's `size`) | 副本 | 副本 | Everywhere: a node's counts, the replica network, a terminal replica (終端機副本), a database's replicas (主要副本 for the primary). Never 成員, which names a person on the Members page, or 執行個體/实例. YAML and the Objects page say Pod |
 | container | 容器 | 容器 | |
 | image | 映像檔 | 镜像 | |
 | volume | 磁碟區 | 卷 | What a service mounts. A sentence says 磁碟區 with the disk's name in parentheses, never "claim"; the PersistentVolume behind it is named as one |
@@ -178,13 +174,13 @@ why. Add a row before introducing a new concept.
 | releases (a service's revisions) | 發布紀錄 | 发布记录 | |
 | revision | 修訂版本 | 修订版本 | |
 | restart | 重新啟動 | 重启 | |
+| update (a newer version of Zeabur Desktop) | 更新；新版本 | 更新；新版本 | The action is 更新 (檢查更新, 更新並重新啟動); the thing found is a 新版本. The page it downloads from is the release page, 發行頁面／发布页面, as the release docs call a GitHub release 發行 |
 | roll back | 回滾 | 回滚 | |
 | apply a change | 套用 | 应用 | |
 | review changes (a plan, as the API and docs keep calling it) | 檢查變更 | 检查变更 | Never 計畫／计划 on screen: it reads as a schedule. Expired: 這份變更已過期 |
-| installer plan (what `zeabur-installer plan` prints; the review's Full plan) | 安裝步驟 | 安装步骤 | As the installer's own 完整安裝步驟／完整安装步骤; never 計畫／计划. The command itself stays `plan` <!-- writing-allow: zh-punct (English notes quote Chinese terms) --> |
 | run a command | 執行 | 运行 | |
 | use an existing namespace (show it as a project) | 使用既有的 Namespace | 使用已有的 Namespace | A namespace's own row says 使用這個 Namespace; the API and zeaburctl keep adopt |
-| remove from Zeabur | 移除 | 移除 | |
+| remove from Zeabur OSS | 移除 | 移除 | |
 | read-only | 唯讀 | 只读 | |
 | view (compact action) | 檢視 | 查看 | |
 | jobs (Jobs and CronJobs together) | 批次工作 | 批处理任务 | One-off Jobs are not scheduled |
@@ -198,7 +194,7 @@ why. Add a row before introducing a new concept.
 | restart check (liveness) | 存活檢查 | 存活检查 | |
 | light / dark theme | 淺色／深色 | 亮色／暗色 | |
 | Overview / Logs / Deployments / Networking / Variables / Settings (a service's tabs) | 概覽／日誌／部署紀錄／網路／環境變數／設定 | 概览／日志／部署记录／网络／变量／设置 | The dashboard's tab names; Deployments holds the releases and what changed |
-| reachable / not reachable / not verified (a domain or address) | 可連線／無法連線／無法確認 | 可访问／无法访问／无法确认 | "Not verified" is never a failure: Zeabur could not check it from where it runs |
+| reachable / not reachable / not verified (a domain or address) | 可連線／無法連線／無法確認 | 可访问／无法访问／无法确认 | "Not verified" is never a failure: Zeabur OSS could not check it from where it runs |
 | connection check (one hop of the way to an address) | 連線檢查 | 连接检查 | |
 | configured connection / guessed from variables (where a line on the map comes from) | 已設定的連線／從變數推測 | 已配置的连接／从变量推测 | Configured: an Ingress or a shared Secret or ConfigMap; guessed: a variable's value names the Service |
 | waiting for web to be ready (an address whose only failing hop is a cause said above) | 等待 web 就緒 | 等待 web 就绪 | Neutral, never red; the cause is said once |
@@ -218,11 +214,30 @@ why. Add a row before introducing a new concept.
 | storage class | 儲存類別 | 存储类 | `StorageClass` |
 | debug container (a shell added beside a container that has none) | 除錯容器 | 调试容器 | An ephemeral container; it stays until the replica is replaced |
 | kubectl terminal (a shell with kubectl and helm in the cluster) | kubectl 終端機 | kubectl 终端 | Runs as the signed-in user |
-| node terminal (a root shell on a node's host); terminal replica (the privileged replica it runs in) | 節點終端機；終端機副本 | 节点终端；终端副本 | For cluster administrators only. Say plainly that it is full root on the host and bypasses Zeabur |
+| node terminal (a root shell on a node's host); terminal replica (the privileged replica it runs in) | 節點終端機；終端機副本 | 节点终端；终端副本 | For cluster administrators only. Say plainly that it is full root on the host and bypasses Zeabur OSS |
 | scratch space (an `emptyDir`) | 暫存空間 | 临时空间 | Emptied when the replica is replaced |
-| Strict (a service's security; the project allowing only Strict services) | 嚴格 | 严格 | Pod Security `restricted`: runs as non-root, no privilege escalation. Zeabur picks it for an image whose user is a numeric UID other than 0; the level is in the plan's YAML |
+| Strict (a service's security; the project allowing only Strict services) | 嚴格 | 严格 | Pod Security `restricted`: runs as non-root, no privilege escalation. Zeabur OSS picks it for an image whose user is a numeric UID other than 0; the level is in the plan's YAML |
 | Compatible (security that lets a container run as root) | 相容 | 兼容 | Pod Security `baseline`, which a new project enforces |
 | raw error (the folded raw answer under an error or a diagnosis) | 原始錯誤 | 原始错误 | Holds the API's own code, reason and message, the replica and exit code, and the link to the problem type's page. Sections have no Kubernetes-details disclosure |
+
+## API terms
+
+One shape per concept in the API, named as Kubernetes names it. Add a row before an API type
+names a concept again.
+
+| Concept | Schema | Shape | Not |
+|---|---|---|---|
+| A Kubernetes object, or a field in it | `ObjectReference` | core/v1 `ObjectReference`: `apiVersion`, `kind`, `namespace`, `name`, `uid`, `resourceVersion`, `fieldPath` | `origin` as a type, `ObjectLink`, a `plural` field. A link to the Objects page uses the kind; the route resolves it. What an apply wrote is `Applied`, the write's target with the `resourceVersion`, `uid` and `generation` it returned |
+| What a conclusion rests on | `Evidence` | An `ObjectReference` and the `value` read at it | A value on `ObjectReference` |
+| Why something could not be read or done | `Status` | metav1 `Status`: `code`, `reason`, `message`, `details` | Lists of names, `unreadable`, `refused` |
+| Whether the person may do something | `AccessReview` | `SubjectAccessReviewStatus`: `allowed`, `denied`, `reason`, `evaluationError` | Booleans with other names |
+| The layer a failure's cause lies in | `FaultLayer` | `code`, `configuration`, `cluster`, `component`, `upstream`, `zeabur`, `unknown` | `origin` |
+
+## Catalogues
+
+UI strings live in typed TypeScript catalogues. `web/src/i18n/en.ts` is the source. The other
+locales are typed as `Messages`, so `tsc` fails when a key is missing. There is no second
+translation format, no JSON or PO files.
 
 ## Server sentences
 
@@ -242,8 +257,7 @@ is read as `p.name ?? ""`. Test a branch that is easy to get wrong in `web/src/i
 
 Read changed text on the rendered page, in every locale, at desktop and narrow widths: wrapping,
 truncation, mixed CJK and Latin, buttons that overflow. Check that the three locales state the
-same facts, limits and conditions. `bun run typecheck`, `bun run test`,
-`vale` and `scripts/check-zh-tw.sh` must pass; a passing check is not the
+same facts, limits and conditions. `bun run typecheck` and `bun run test` must pass; a passing check is not the
 review.
 
 ## Sources

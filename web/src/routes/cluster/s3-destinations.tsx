@@ -4,13 +4,17 @@ import WarningIcon from "~icons/ph/warning"
 
 import { type Schemas } from "@/api/client"
 import * as zeabur from "@/api/zeabur"
-import { queryClient } from "@/api/queries"
-import { PlanDiffs, PlanFrame } from "@/components/cluster-plan"
+import {
+  refresh as refreshQuery,
+  s3DestinationsPlanQuery,
+  s3DestinationsQuery,
+} from "@/api/queries"
+import { PlanDiffs, PlanFrame, writeAction } from "@/components/cluster-plan"
 import { FormField } from "@/components/form-field"
-import { GateTip, useHintGate } from "@/components/gate"
-import { s3DestinationsQuery } from "@/components/s3-fields"
+import { GateTip, gateOf } from "@/components/gate"
+import { FormDrawer, ReviewFooter, ReviewForm } from "@/components/plan/plan-drawer"
 import { useT } from "@/i18n"
-import type { Gate } from "@/model/rights"
+import type { Gate } from "@/components/gate"
 import {
   type Destination,
   type DestinationForm,
@@ -19,16 +23,17 @@ import {
   destinationProblems,
   saveRequest,
 } from "@/model/s3-destinations"
-import { FormButtons, Section } from "@/routes/cluster/section"
+import { Section } from "@/routes/cluster/section"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Input } from "@zeabur-oss/design-system/components/input"
+import { Textarea } from "@zeabur-oss/design-system/components/textarea"
 
 type Request = Schemas.S3DestinationsPlanRequest
 type Planned = { request: Request; title: string; destructive?: boolean }
 
 const refresh = () => {
-  void queryClient.invalidateQueries({ queryKey: s3DestinationsQuery.queryKey })
+  void refreshQuery(s3DestinationsQuery)
 }
 
 /** The S3 destinations backup forms offer. Each is a ConfigMap and a Secret of its own
@@ -37,7 +42,7 @@ const refresh = () => {
 export function S3DestinationsSection() {
   const t = useT()
   const data = useQuery(s3DestinationsQuery).data
-  const gate = useHintGate("changeS3Destinations", data?.canChange)
+  const gate = gateOf("changeS3Destinations", data?.canChange, "cluster")
   const [editing, setEditing] = useState<Destination | "new">()
   const [plan, setPlan] = useState<Planned>()
   if (!data) return null
@@ -82,7 +87,6 @@ export function S3DestinationsSection() {
         <DestinationEditor
           editing={editing === "new" ? undefined : editing}
           taken={data.items.map((d) => d.name)}
-          gate={gate}
           onCancel={() => setEditing(undefined)}
           onReview={(request) => review({ request, title: t("s3d.plan.save", request.name) })}
         />
@@ -112,7 +116,14 @@ function DestinationRow({
           {destination.name}
         </span>
         <span className="truncate type-meta text-muted-foreground" translate="no">
-          {[where, destination.endpoint, destination.region].filter(Boolean).join(t("common.sep"))}
+          {[
+            where,
+            destination.endpoint,
+            destination.region,
+            destination.caCert ? t("s3d.ownCa") : "",
+          ]
+            .filter(Boolean)
+            .join(t("common.sep"))}
         </span>
       </div>
       <GateTip gate={gate}>
@@ -137,7 +148,7 @@ type Label =
   | "clusterBackups.accessKey"
 
 const fields: {
-  key: keyof DestinationForm
+  key: Exclude<keyof DestinationForm, "caCert">
   label: Label
   problem?: DestinationProblem
   placeholder?: string
@@ -165,13 +176,11 @@ const problemText = (p: DestinationProblem) =>
 function DestinationEditor({
   editing,
   taken,
-  gate,
   onCancel,
   onReview,
 }: {
   editing?: Destination
   taken: string[]
-  gate: Gate
   onCancel: () => void
   onReview: (request: Extract<Request, { op: "save" }>) => void
 }) {
@@ -187,6 +196,7 @@ function DestinationEditor({
     <Input
       size="sm"
       mono
+      autoFocus={key === (editing ? "endpoint" : "name")}
       value={form[key]}
       placeholder={placeholder}
       autoComplete="off"
@@ -195,19 +205,20 @@ function DestinationEditor({
       onChange={(event) => setForm((f) => ({ ...f, [key]: event.target.value }))}
     />
   )
+  const review = () => {
+    setTried(true)
+    if (problems.length === 0) onReview(saveRequest(form))
+  }
   return (
-    <form
-      className="flex flex-col gap-4 rounded-xl border border-main bg-card p-5"
-      onSubmit={(event) => {
-        event.preventDefault()
-        setTried(true)
-        if (problems.length === 0) onReview(saveRequest(form))
-      }}
+    <FormDrawer
+      onClose={onCancel}
+      title={editing ? t("s3d.edit", editing.name) : t("s3d.add")}
+      footer={<ReviewFooter onCancel={onCancel} onReview={review} />}
     >
-      <FormField label={t("vars.name")} errors={errors("name", "taken")}>
-        {input("name", "r2-backups")}
-      </FormField>
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <ReviewForm onReview={review}>
+        <FormField label={t("vars.name")} errors={errors("name", "taken")}>
+          {input("name", "r2-backups")}
+        </FormField>
         {fields.map((f) => (
           <FormField key={f.key} label={t(f.label)} errors={errors(f.problem)}>
             {input(f.key, f.placeholder)}
@@ -226,9 +237,38 @@ function DestinationEditor({
             onChange={(event) => setForm((f) => ({ ...f, secretAccessKey: event.target.value }))}
           />
         </FormField>
-      </div>
-      <FormButtons gate={gate} onCancel={onCancel} />
-    </form>
+        <CaField value={form.caCert} onChange={(caCert) => setForm((f) => ({ ...f, caCert }))} />
+        {/* The footer's button is outside the form, so Enter needs one in it. */}
+        <button type="submit" hidden />
+      </ReviewForm>
+    </FormDrawer>
+  )
+}
+
+/** The CA certificates of a store whose certificate a private CA signs, such as a self-hosted
+ * MinIO's. */
+export function CaField({
+  value,
+  hint,
+  onChange,
+}: {
+  value: string
+  hint?: string
+  onChange: (value: string) => void
+}) {
+  const t = useT()
+  return (
+    <FormField label={t("s3d.caCert")} hint={hint ?? t("s3d.caCertHint")}>
+      <Textarea
+        rows={3}
+        size="sm"
+        mono
+        value={value}
+        placeholder="-----BEGIN CERTIFICATE-----"
+        autoComplete="off"
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </FormField>
   )
 }
 
@@ -238,17 +278,18 @@ const writeText = {
   delete: "notify.plan.delete",
 } as const
 
+/** The namespace the destinations live in; a key Secret outside it is a copy. */
+const DESTINATIONS_NAMESPACE = "zeabur-s3-destinations"
+
+const isCopy = ({ target }: Schemas.ClusterWrite) =>
+  target.kind === "Secret" && target.namespace !== DESTINATIONS_NAMESPACE
+
 function DestinationsPlan({ planned, onClose }: { planned: Planned; onClose: () => void }) {
   const t = useT()
-  const plan = useQuery({
-    queryKey: ["s3-destinations-plan", planned.request],
-    queryFn: async ({ signal }) => await zeabur.planS3Destinations(planned.request, { signal }),
-    retry: false,
-    staleTime: Infinity,
-    gcTime: 0,
-  })
+  const plan = useQuery(s3DestinationsPlanQuery(planned.request))
   const apply = useMutation({
-    mutationFn: async (token: string) => await zeabur.applyS3Destinations({ token }),
+    mutationFn: async (data: Schemas.S3DestinationsPlan) =>
+      await zeabur.applyS3Destinations({ request: planned.request, writes: data.writes }),
     onSuccess: () => {
       refresh()
       onClose()
@@ -270,10 +311,10 @@ function DestinationsPlan({ planned, onClose }: { planned: Planned; onClose: () 
           {data.writes.length === 0 ? <p>{t("clusterBackups.plan.nothing")}</p> : null}
           <ul className="flex flex-col gap-1">
             {data.writes.map((w) => (
-              <li key={`${w.namespace}/${w.kind}/${w.name}`}>
-                {w.kind === "Secret" && w.namespace !== S3D_NAMESPACE
-                  ? t("s3d.plan.copy", w.name, w.namespace)
-                  : t(writeText[w.action], `${w.kind}/${w.name}`)}
+              <li key={`${w.target.namespace}/${w.target.kind}/${w.target.name}`}>
+                {isCopy(w)
+                  ? t("s3d.plan.copy", w.target.name, w.target.namespace ?? "")
+                  : t(writeText[writeAction(w)], `${w.target.kind}/${w.target.name}`)}
               </li>
             ))}
           </ul>
@@ -285,8 +326,6 @@ function DestinationsPlan({ planned, onClose }: { planned: Planned; onClose: () 
     </PlanFrame>
   )
 }
-
-const S3D_NAMESPACE = "zeabur-s3-destinations"
 
 /** The copies that keep the old keys, and why. */
 function KeptCopies({ plan }: { plan: Schemas.S3DestinationsPlan }) {

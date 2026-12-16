@@ -1,5 +1,7 @@
-//! An image's ports from its registry: a private image is read with the project's pull Secret,
-//! read as the person, and the credentials go only to the image's registry.
+//! An image's ports from its registry, read only for a person who may deploy to the project: a
+//! private image is read with the project's pull Secret, read as the person, and the credentials
+//! go only to the image's registry. An image in the build registry is read trusting the CA that
+//! the catalog's `provides.registry.ca` names, read as the person.
 
 #[cfg(test)]
 mod tests {
@@ -12,12 +14,13 @@ mod tests {
     use secrecy::ExposeSecret as _;
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
-    use zeabur_api::access::SingleCluster;
+    use zeabur_api::Settings;
     use zeabur_api::images::Inspector;
     use zeabur_api::images::registry::{Answer, Get, Transport};
     use zeabur_kube::memory::{MemoryCluster, State};
 
     use crate::common::send;
+    use crate::support::{RegistryCatalog, TestApi};
 
     /// `me:pw`, as Basic credentials.
     const BASIC: &str = "Basic bWU6cHc=";
@@ -94,6 +97,7 @@ mod tests {
         }
     }
 
+    /// `forbidden`: the person may not read Secrets in `shop`.
     fn cluster(forbidden: bool) -> MemoryCluster {
         let config = json!({"auths": {
             "registry.test": {"auth": "bWU6cHc="},
@@ -112,8 +116,8 @@ mod tests {
                     "labels": {"kubernetes.io/arch": "arm64"}}}))
                 .unwrap(),
             ],
-            forbidden_namespaces: if forbidden {
-                ["shop".to_owned()].into()
+            forbidden_in_namespaces: if forbidden {
+                ["secrets".to_owned()].into()
             } else {
                 std::collections::BTreeSet::new()
             },
@@ -121,18 +125,17 @@ mod tests {
         })
     }
 
-    fn app(cluster: MemoryCluster, registry: &Arc<Private>) -> axum::Router {
+    fn app(cluster: &MemoryCluster, registry: &Arc<Private>) -> axum::Router {
         let transport: Arc<dyn Transport> = Arc::<Private>::clone(registry);
-        zeabur_api::router_with_images(
-            Arc::new(SingleCluster(Arc::new(cluster))),
-            Inspector::new(transport, Vec::new()),
-        )
+        TestApi::new(cluster)
+            .with_images(Inspector::new(transport, Vec::new()))
+            .router()
     }
 
     #[tokio::test]
     async fn a_private_image_is_read_with_the_projects_pull_secret() {
         let registry = Arc::new(Private::new());
-        let app = app(cluster(false), &registry);
+        let app = app(&cluster(false), &registry);
         let (status, body) = send(
             &app,
             "POST",
@@ -160,7 +163,7 @@ mod tests {
     #[tokio::test]
     async fn a_secret_the_person_may_not_read_lends_nothing() {
         let registry = Arc::new(Private::new());
-        let app = app(cluster(true), &registry);
+        let app = app(&cluster(true), &registry);
         let (status, body) = send(
             &app,
             "POST",
@@ -177,7 +180,7 @@ mod tests {
     #[tokio::test]
     async fn typed_credentials_go_only_to_the_registry_they_name() {
         let registry = Arc::new(Private::new());
-        let app = app(cluster(false), &registry);
+        let app = app(&cluster(false), &registry);
         let (status, body) = send(
             &app,
             "POST",
@@ -208,10 +211,151 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_person_who_may_not_deploy_to_the_project_reads_no_registry() {
+        let registry = Arc::new(Private::new());
+        let cluster = cluster(false);
+        cluster.update(|s| {
+            s.refused_rights.insert("create deployments".to_owned());
+        });
+        let app = app(&cluster, &registry);
+        let (status, body) = send(
+            &app,
+            "POST",
+            PATH,
+            Some(&json!({"image": "registry.test/acme/api:1", "pullSecret": "api-registry"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            body["denied"],
+            json!({"verb": "create", "group": "apps", "resource": "deployments",
+                   "namespace": "shop"})
+        );
+        assert!(registry.sent.lock().unwrap().is_empty());
+        assert_eq!(cluster.inspect(|s| s.secret_reads), Some(0));
+    }
+
+    #[tokio::test]
     async fn what_is_not_an_image_reference_is_a_bad_request() {
-        let app = app(cluster(false), &Arc::new(Private::new()));
+        let app = app(&cluster(false), &Arc::new(Private::new()));
         let (status, body) =
             send(&app, "POST", PATH, Some(&json!({"image": "Not An Image"}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    /// An HTTPS registry whose certificate CA A signed, holding `<address>/shop/web:1`.
+    async fn tls_registry() -> String {
+        let config = json!({"architecture": "amd64", "os": "linux",
+            "config": {"ExposedPorts": {"8080/tcp": {}}, "User": "node"}})
+        .to_string();
+        let manifest = json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": digest(config.as_bytes()), "size": config.len()},
+            "layers": [],
+        })
+        .to_string();
+        let config_path = format!("/v2/shop/web/blobs/{}", digest(config.as_bytes()));
+        let address = zeabur_test_support::tls::serve_answering(move |target| {
+            let (content_type, body) = if target == "/v2/shop/web/manifests/1" {
+                ("application/vnd.oci.image.manifest.v1+json", manifest.as_str())
+            } else if target == config_path {
+                ("application/octet-stream", config.as_str())
+            } else {
+                return "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_owned();
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        address.to_string()
+    }
+
+    /// A project that never built: the only object is the Secret `zot/zot-tls` that the catalog
+    /// names in `provides.registry.ca`, holding `ca` when there is one.
+    fn published(ca: Option<&str>, forbidden: bool) -> MemoryCluster {
+        MemoryCluster::new(State {
+            secret_values: ca
+                .map(|ca| {
+                    (
+                        "zot/zot-tls".to_owned(),
+                        BTreeMap::from([("ca.crt".to_owned(), ca.as_bytes().to_vec())]),
+                    )
+                })
+                .into_iter()
+                .collect(),
+            forbidden_namespaces: if forbidden {
+                ["zot".to_owned()].into()
+            } else {
+                std::collections::BTreeSet::new()
+            },
+            ..State::default()
+        })
+    }
+
+    /// The build registry is read trusting the CA that the catalog's `provides.registry.ca`
+    /// names, in a project with no Build: only when that Secret holds the CA that signed the
+    /// registry's certificate and the person may read it.
+    #[tokio::test]
+    async fn the_build_registry_is_read_with_the_published_ca() {
+        use zeabur_test_support::tls::{ca_a, ca_b};
+
+        let registry = tls_registry().await;
+        let image = format!("{registry}/shop/web:1");
+        for (case, ca, forbidden, read) in [
+            ("the CA that signed it", Some(ca_a()), false, true),
+            ("another CA", Some(ca_b()), false, false),
+            ("no Secret", None, false, false),
+            (
+                "a Secret the person may not read",
+                Some(ca_a()),
+                true,
+                false,
+            ),
+        ] {
+            let mut settings = Settings::default();
+            settings.builds.registry = Some(registry.clone());
+            let app = TestApi::new(&published(ca, forbidden))
+                .with_settings(settings)
+                .with_catalog(Arc::new(RegistryCatalog {
+                    host: registry.clone(),
+                }))
+                .router();
+            let (status, body) = send(&app, "POST", PATH, Some(&json!({"image": image}))).await;
+            assert_eq!(status, StatusCode::OK, "{case}: {body}");
+            if read {
+                assert_eq!(
+                    body["exposedPorts"],
+                    json!([{"port": 8080, "protocol": "TCP"}]),
+                    "{case}: {body}"
+                );
+                assert_eq!(body["user"], "node", "{case}: {body}");
+            } else {
+                assert_eq!(body["unreadable"], "unreachable", "{case}: {body}");
+            }
+        }
+    }
+
+    /// The published CA is trusted only for the build registry: another registry the catalog
+    /// provides is read with the server's own trust.
+    #[tokio::test]
+    async fn only_the_build_registry_trusts_the_published_ca() {
+        let registry = tls_registry().await;
+        let mut settings = Settings::default();
+        settings.builds.registry = Some("zot.zot.svc:5000".to_owned());
+        let app = TestApi::new(&published(Some(zeabur_test_support::tls::ca_a()), false))
+            .with_settings(settings)
+            .with_catalog(Arc::new(RegistryCatalog {
+                host: registry.clone(),
+            }))
+            .router();
+        let image = format!("{registry}/shop/web:1");
+        let (status, body) = send(&app, "POST", PATH, Some(&json!({"image": image}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["unreadable"], "unreachable", "{body}");
     }
 }

@@ -1,7 +1,6 @@
 ---
 title: 用 YAML 创建和编辑对象
 description: 在项目中粘贴 YAML 创建任何 Kubernetes 对象，或直接编辑、删除已有对象的 YAML。
-source: "3a62f078606b"
 ---
 
 表单中没有的配置，直接写 YAML。在项目的**对象**页点击**创建**，粘贴 YAML，即可创建 ConfigMap、Deployment、Service 或集群提供的任何自定义资源。要修改已有对象，打开对象并切换到 YAML 视图，点击**编辑**或**删除**。每次写入前都会打开检查页面，确认后才应用。
@@ -9,7 +8,7 @@ source: "3a62f078606b"
 ## 开始前
 
 - 你有权在项目中创建或修改这类对象。权限不足时，表单会先提醒，检查变更时再向集群确认。
-- Zeabur 只在项目的 Namespace 中创建对象。Namespace、ClusterRole 这类集群级对象，需要用 kubectl 创建。
+- Zeabur 开源版只在项目的 Namespace 中创建对象。Namespace、ClusterRole 这类集群级对象，需要用 kubectl 创建。
 - Helm、Argo CD 或 Flux 管理的对象不能在这里编辑或删除，需要回到对应工具修改。重启操作除外，见[重启、回滚与暂停服务](./restart-rollback.mdx)。
 
 ## 从 YAML 创建对象
@@ -87,7 +86,7 @@ spec:
       targetPort: 8080
 ```
 
-可以省略 `namespace`，Zeabur 会填入当前项目。
+可以省略 `namespace`，Zeabur 开源版会填入当前项目。
 
 </Step>
 <Step>
@@ -127,7 +126,7 @@ Kubernetes 无法一次撤销多个对象的创建。集群拒绝其中一个对
 
 点击对象，可以查看对象的状态、**状况**和 YAML。也可以进入服务的**设置**，将上方的**设置**切换为 **YAML**，查看服务的 YAML。
 
-机密变量的值在 YAML 中显示为 `(hidden)`。
+机密变量的 YAML 在 `data` 下列出用 base64 编码的值，和 Kubernetes 中存储的格式一致。要以普通文本查看，请到服务变量的**机密变量**，点击该机密变量的名称，详见[变量](./variables.mdx)。审阅界面中的机密变量值会显示为 `(hidden)`。
 
 ## 编辑对象的 YAML
 
@@ -136,7 +135,7 @@ Kubernetes 无法一次撤销多个对象的创建。集群拒绝其中一个对
 
 ### 编辑
 
-在 YAML 视图中点击**编辑**。编辑器显示集群中的当前配置，修改后会原样写入。机密变量的值保留为 `(hidden)` 就不会改变，要修改则填入新值。
+在 YAML 视图中点击**编辑**。编辑器显示集群中的当前配置，修改后会原样写入。机密变量 `data` 下的值都用 base64 编码。这里不支持 `stringData`，每个值都要用 base64 编码后写在 `data` 下。从 `data` 删除一个键，机密变量中的这个键也会删除；整段 `data` 删除，所有键都会删除。需要有读取机密变量的权限，才能编辑机密变量的 YAML。
 
 </Step>
 <Step>
@@ -148,7 +147,7 @@ Kubernetes 无法一次撤销多个对象的创建。集群拒绝其中一个对
 </Step>
 </Steps>
 
-Zeabur 只写入你修改的字段，写入每处修改前，都会确认集群中的值与开始编辑时相同。编辑期间有人修改了同一个对象时，应用会失败，需要重新打开后再修改一次。
+Zeabur 开源版只写入你修改的字段，写入每处修改前，都会确认集群中的值与开始编辑时相同。编辑期间有人修改了同一个对象时，应用会失败，需要重新打开后再修改一次。
 
 `status`、`resourceVersion`、`ownerReferences` 这类由集群维护的字段，即使修改也不会写入。Pod、ReplicaSet 这类由其他对象生成的对象不能编辑或删除，需要修改其所属对象。
 
@@ -168,9 +167,9 @@ kubectl -n demo edit deployment hello
 kubectl -n demo delete deployment hello
 ```
 
-`kubectl create -f` 按文件中的顺序创建，不会像 Zeabur 那样重新排序，将 ConfigMap 和 Secret 放在前面。
+`kubectl create -f` 按文件中的顺序创建，不会像 Zeabur 开源版那样重新排序，将 ConfigMap 和 Secret 放在前面。
 
-Zeabur 写入时不会添加自己的字段，用 `kubectl apply` 管理的对象仍然可以继续用 kubectl apply 管理。在 Zeabur 中修改的字段，也要同步更新到你的 YAML 文件中。
+Zeabur 开源版写入时不会添加自己的字段，用 `kubectl apply` 管理的对象仍然可以继续用 kubectl apply 管理。在 Zeabur 开源版中修改的字段，也要同步更新到你的 YAML 文件中。
 
 ## 确认结果
 
@@ -183,13 +182,13 @@ kubectl -n demo get deployment hello -o yaml
 kubectl -n demo get deployment hello --show-managed-fields -o jsonpath='{.metadata.managedFields[*].manager}'
 ```
 
-前两行确认对象都已存在。`-o yaml` 的内容与你在 Zeabur 中看到的 YAML 相同。最后一行列出写入过这个对象的程序，与检查页面中**字段所有者**的数据来源相同。
+前两行确认对象都已存在。`-o yaml` 的内容与你在 Zeabur 开源版中看到的 YAML 相同。最后一行列出写入过这个对象的程序，与检查页面中**字段所有者**的数据来源相同。
 
 ## 遇到问题
 
 | 页面提示或结果 | 处理方法 |
 | --- | --- |
-| **Namespace … 属于整个集群，Zeabur 只在项目内创建对象。** | 用 kubectl 创建，或请管理员处理。 |
+| **Namespace … 属于整个集群，Zeabur 开源版只在项目内创建对象。** | 用 kubectl 创建，或请管理员处理。 |
 | **这个集群没有提供 Certificate（cert-manager.io/v1）。** | 先安装提供这类对象的组件，或确认 `apiVersion` 是否拼写有误。 |
 | **已有名为 hello 的 Deployment。创建不会修改已有对象。** | 改用该对象的**编辑**，或换一个名称。 |
 | **已创建 1/3 个** | 查看拒绝原因，选择**删除刚创建的 1 个**，或选择**保留**后修正剩余对象。 |

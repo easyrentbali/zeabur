@@ -1,11 +1,11 @@
 //! Refusals from admission, told apart from refusals for missing rights.
 //!
 //! kube-apiserver answers `403 Forbidden` both when its authorizers refuse a request and when an
-//! admission plugin refuses it after they allowed it: a `ResourceQuota` [k8s-quota], a
-//! `LimitRange` [k8s-limitrange], Pod Security admission, a webhook. Only the first is about the
-//! person's rights. So on a `403` to a write, Zeabur asks one
-//! `SelfSubjectAccessReview` for the same request, with the same credential
-//! ([`zeabur_kube::Cluster::review_access`]): allowed means admission refused it.
+//! admission plugin refuses it after they allowed it: a `ResourceQuota` [k8s-quota], a `LimitRange`
+//! [k8s-limitrange], Pod Security admission, a webhook. Only the first is about the person's
+//! rights. So on a `403` to a write, Zeabur asks one `SelfSubjectAccessReview` for the same
+//! request, with the same credential ([`zeabur_kube::Cluster::review_access`]): allowed means
+//! admission refused it.
 //!
 //! - **`quota-exceeded`.** The quota plugin names the quota it applied ("exceeded quota: {name},
 //!   requested: …, used: …, limited: …" [k8s-quota-admission]); the numbers in `why` are read from
@@ -25,7 +25,7 @@
 //! [k8s-vap-errors]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/admission/plugin/policy/validating/dispatcher.go
 
 use zeabur_core::message::Message;
-use zeabur_core::origin::Origin;
+use zeabur_core::origin::ObjectReference;
 use zeabur_core::problem::{Kind, Problem};
 use zeabur_kube::k8s_openapi::api::core::v1::ResourceQuota;
 use zeabur_kube::{Cluster, ClusterExt as _};
@@ -77,13 +77,19 @@ pub(crate) async fn refine(
         | Kind::NotFound
         | Kind::LogUnavailable
         | Kind::Conflict
+        | Kind::AlreadyExists
+        | Kind::Expired
+        | Kind::Changed
         | Kind::Managed
         | Kind::PlanExpired
         | Kind::SystemNamespace
+        | Kind::Refused
         | Kind::Invalid
         | Kind::TooManyRequests
         | Kind::Unavailable
-        | Kind::Internal => problem,
+        | Kind::Internal
+        | Kind::ClusterError
+        | Kind::Unknown => problem,
     }
 }
 
@@ -151,7 +157,7 @@ async fn quota_exceeded(
         && let Some((resource, hard, used)) = exceeded(found, message)
     {
         let field = |part: &str| {
-            Origin::complete("v1", "ResourceQuota", Some(namespace), quota)
+            ObjectReference::complete("v1", "ResourceQuota", Some(namespace), quota)
                 .with_field(format!("status.{part}.{resource}"))
         };
         evidence.push(field("hard").with_value(&hard));
@@ -162,12 +168,8 @@ async fn quota_exceeded(
             .with("used", used);
     }
     if evidence.is_empty() {
-        evidence.push(Origin::complete(
-            "v1",
-            "ResourceQuota",
-            Some(namespace),
-            quota,
-        ));
+        evidence
+            .push(ObjectReference::complete("v1", "ResourceQuota", Some(namespace), quota).into());
     }
     let name = problem.summary.params.get("name").cloned();
     let mut refined = problem.refined(Kind::QuotaExceeded);

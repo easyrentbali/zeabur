@@ -1,4 +1,4 @@
-//! Zeabur Identity, as zeabur-installer installs it, and kube-apiserver trusting it.
+//! Zeabur Identity from its manifests, and kube-apiserver trusting it.
 
 use std::time::Duration;
 
@@ -89,6 +89,7 @@ fn trust(dev: &DevCluster) -> Result<(), String> {
             }
         },
     )
+    .inspect_err(|_| dev.diagnose("kube-system"))
 }
 
 fn reloads(dev: &DevCluster) -> Result<f64, String> {

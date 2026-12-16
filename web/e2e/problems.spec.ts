@@ -1,8 +1,11 @@
 import type { Page } from "@playwright/test"
 
+import type { PodSummary, Problem, ServiceStatus, ServiceVerdict } from "../src/api/zeabur.ts"
+import { answer, change, hold, refuse } from "./api.ts"
 import { expect, test } from "./fixtures.ts"
+import crashing from "./server/crashing.json" with { type: "json" }
 
-// States a test cluster does not reach on its own, stubbed with page.route. ZEABUR_E2E_NAMESPACE
+// States a test cluster does not reach on its own, stubbed through ./api.ts. ZEABUR_E2E_NAMESPACE
 // and ZEABUR_E2E_SERVICE as in ui.spec.ts.
 const env = (name: string, fallback = "") => process.env[name] ?? fallback
 const namespace = env("ZEABUR_E2E_NAMESPACE")
@@ -14,22 +17,7 @@ test.beforeAll(() => {
   if (!namespace) throw new Error("ZEABUR_E2E_NAMESPACE is not set")
 })
 
-async function stub(page: Page, path: RegExp, body: object, status = 200) {
-  await page.route(path, (route) =>
-    route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) }),
-  )
-}
-
-async function change<T>(page: Page, path: RegExp, edit: (body: T) => T) {
-  await page.route(path, async (route) => {
-    const response = await route.fetch()
-    const body = (await response.json()) as T
-    await route.fulfill({ response, json: edit(body) })
-  })
-}
-
-const planPath = /\/api\/v1\/projects\/[^/]+\/plan$/
-const quota = {
+const quota: Problem = {
   type: "/problems/quota-exceeded",
   title: "The project's limit does not allow this",
   status: 403,
@@ -39,11 +27,24 @@ const quota = {
   summary: { key: "problem.summary.quota-exceeded", params: { name: service } },
   why: {
     key: "problem.why.quota-exceeded",
-    params: { quota: "compute", resource: "requests.cpu", hard: "4", used: "3500m" },
+    params: {
+      quota: "compute",
+      resource: "requests.cpu",
+      hard: "4",
+      used: "3500m",
+    },
   },
-  fixKey: { key: "problem.quotaExceeded.fix.scale", params: { quota: "compute", object: service } },
+  fixKey: {
+    key: "problem.quotaExceeded.fix.scale",
+    params: { quota: "compute", object: service },
+  },
   evidence: [
-    { kind: "ResourceQuota", name: "compute", fieldPath: "status.hard.requests.cpu", value: "4" },
+    {
+      kind: "ResourceQuota",
+      name: "compute",
+      fieldPath: "status.hard.requests.cpu",
+      value: "4",
+    },
     {
       kind: "ResourceQuota",
       name: "compute",
@@ -58,7 +59,7 @@ const quota = {
   },
 }
 
-const policy = {
+const policy: Problem = {
   type: "/problems/policy-denied",
   title: "A policy in the cluster refused this",
   status: 403,
@@ -69,10 +70,17 @@ const policy = {
   summary: { key: "problem.summary.policy-denied", params: { name: service } },
   why: {
     key: "problem.why.policy-denied",
-    params: { policy: "require-labels.example.com", message: "label team is required" },
+    params: {
+      policy: "require-labels.example.com",
+      message: "label team is required",
+    },
   },
   fixKey: { key: "problem.policyDenied.fix.change" },
-  kubernetes: { code: 400, reason: "BadRequest", message: "label team is required" },
+  kubernetes: {
+    code: 400,
+    reason: "BadRequest",
+    message: "label team is required",
+  },
 }
 
 async function planRestart(page: Page) {
@@ -85,7 +93,7 @@ async function planRestart(page: Page) {
 test("a project's limit shows in the review, with its evidence and the raw answer on request", async ({
   page,
 }) => {
-  await stub(page, planPath, quota, 403)
+  await refuse(page, "planProject", [namespace, { changes: [] }], quota)
   const dialog = await planRestart(page)
   const problem = dialog.getByRole("alert")
   await expect(problem).toContainText(`The change to ${service} would go over the project's limit.`)
@@ -98,48 +106,46 @@ test("a project's limit shows in the review, with its evidence and the raw answe
   ).toHaveAttribute("href", "/problems/quota-exceeded")
 })
 
-test("a policy's refusal quotes the policy's own words", async ({ page }) => {
-  await stub(page, planPath, policy, 403)
+test("a policy's refusal quotes the policy's own words and offers no apply", async ({ page }) => {
+  await refuse(page, "planProject", [namespace, { changes: [] }], policy)
   const dialog = await planRestart(page)
   const problem = dialog.getByRole("alert")
   await expect(problem).toContainText(`A policy in the cluster refused the change to ${service}.`)
   await expect(problem).toContainText("The policy require-labels.example.com answered:")
   await expect(problem.getByRole("blockquote")).toHaveText("label team is required")
+  await expect(dialog.getByRole("button", { name: /^Restart/ })).toHaveCount(0)
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeEnabled()
 })
 
 test("a pod that runs again after a recent crash keeps the service failing, in plain words", async ({
   page,
 }) => {
   const finished = new Date(Date.now() - 4 * 60_000).toISOString()
-  type Document = {
-    services: {
-      kind: string
-      name: string
-      status: object
-      pods: { ready: boolean; restarts: number; health: string; containerStatuses?: object[] }[]
-    }[]
-  }
-  await change<Document>(page, /\/api\/v1\/projects\/[^/]+$/, (body) => {
-    const target = body.services.find((s) => s.kind === "Deployment" && s.name === service)
-    const pod = target?.pods[0]
-    if (target && pod) {
-      // What the health rule reports for a Ready pod whose last run ended with an error.
-      target.status = { health: "fail", word: "failing", reason: "Error" }
-      Object.assign(pod, {
+  // What the server sends for a Ready pod whose last run ended with an error, checked against
+  // services/verdict.rs by its tests.
+  const server = crashing as { status: ServiceStatus; verdict: ServiceVerdict }
+  const pod: Partial<PodSummary> = {
+    ready: true,
+    phase: "Running",
+    reason: null,
+    health: "fail",
+    restarts: 5,
+    containerStatuses: [
+      {
+        name: service,
         ready: true,
-        phase: "Running",
-        reason: null,
-        health: "fail",
         restarts: 5,
-        containerStatuses: [
-          {
-            name: service,
-            ready: true,
-            restarts: 5,
-            lastTermination: { exitCode: 1, reason: "Error", finished },
-          },
-        ],
-      })
+        lastTermination: { exitCode: 1, reason: "Error", finishedAt: finished },
+      },
+    ],
+  }
+  await change(page, "getProject", [namespace], (body) => {
+    const target = body.services.find((s) => s.kind === "Deployment" && s.name === service)
+    const first = target?.pods[0]
+    if (target && first) {
+      target.status = server.status
+      target.verdict = server.verdict
+      Object.assign(first, pod)
     }
     return body
   })
@@ -151,11 +157,10 @@ test("a pod that runs again after a recent crash keeps the service failing, in p
 
 test("project settings say who to ask where the hint says no", async ({ page }) => {
   test.skip(namespace.startsWith("kube-"), "a system namespace is never a project")
-  const namespacePath = /\/api\/v1\/projects\/[^/]+\/namespace$/
-  await change<object>(page, namespacePath, (body) => ({
+  await change(page, "getProjectNamespace", [namespace], (body) => ({
     ...body,
     adopted: true,
-    canChange: "denied",
+    canChange: { allowed: false, denied: true },
   }))
   await page.goto(`${project}/settings`)
   await expect(page.getByText("You can see these but not change them.")).toBeVisible()
@@ -164,7 +169,10 @@ test("project settings say who to ask where the hint says no", async ({ page }) 
 test("each problem type has a page that explains its rule", async ({ page }) => {
   await page.goto("/problems/quota-exceeded")
   await expect(
-    page.getByRole("heading", { level: 1, name: "This would go over the project's limit" }),
+    page.getByRole("heading", {
+      level: 1,
+      name: "This would go over the project's limit",
+    }),
   ).toBeVisible()
   await expect(page.getByText(/A project can have limits on what all its services/)).toBeVisible()
   await expect(page.getByRole("link", { name: /Resource Quotas/ })).toHaveAttribute(
@@ -180,10 +188,7 @@ test("the project page shows its services while the suggestions are still being 
 }) => {
   let release = () => {}
   const held = new Promise<void>((resolve) => (release = resolve))
-  await page.route(/\/api\/v1\/projects\/[^/]+\/gaps$/, async (route) => {
-    await held
-    await route.continue()
-  })
+  await hold(page, "listProjectGaps", [namespace], held)
   await page.goto(`${project}?view=list`)
   const services = page
     .getByRole("table", { name: "Services" })
@@ -193,4 +198,95 @@ test("the project page shows its services while the suggestions are still being 
   await expect(waiting).toBeVisible()
   release()
   await expect(waiting).toHaveCount(0)
+})
+
+test("a folder whose files cannot be counted can still be left undeleted", async ({ page }) => {
+  const origin = (kind: string, name: string) => ({
+    apiVersion: "seaweed.seaweedfs.com/v1",
+    kind,
+    name,
+    namespace,
+  })
+  await answer(page, "getProjectObjectStorage", [namespace], {
+    module: "seaweedfs-operator",
+    errors: [],
+    items: [
+      {
+        name: "files",
+        buckets: [
+          {
+            name: "uploads",
+            s3Name: "uploads",
+            health: "ok",
+            phase: "Ready",
+            deletesContents: false,
+            origin: origin("Bucket", "uploads"),
+          },
+        ],
+        iam: [],
+        keys: [],
+        members: 1,
+        object: {
+          apiVersion: "seaweed.seaweedfs.com/v1",
+          kind: "Seaweed",
+          metadata: { name: "files", namespace },
+          spec: { s3: { replicas: 1 } },
+        },
+        origin: origin("Seaweed", "files"),
+        pods: [],
+        ready: 0,
+        status: { health: "idle", word: "unknown" },
+        conditions: [],
+      },
+    ],
+  })
+  await answer(page, "listBucketObjects", [namespace, "files", "uploads"], {
+    prefix: "",
+    folders: ["docs/"],
+    objects: [],
+    limits: {
+      count: 10_000,
+      keys: 1000,
+      preview: 1024 * 1024,
+    },
+  })
+  await refuse(page, "countBucketObjects", [namespace, "files", "uploads"], {
+    type: "/problems/unavailable",
+    title: "The cluster cannot be reached",
+    status: 503,
+    detail: "The store's S3 gateway could not be reached.",
+    kind: "unavailable",
+    summary: { key: "problem.summary.unavailable" },
+    fix: "Check that the cluster is running and that this machine can reach it.",
+  })
+  await page.goto(`${project}/object-storage/files?tab=files&bucket=uploads`)
+  await page
+    .getByRole("table", { name: "uploads" })
+    .getByRole("button", { name: "Actions for docs" })
+    .click()
+  await page.getByRole("menuitem", { name: "Delete" }).click()
+  const dialog = page.getByRole("dialog", { name: "Delete docs" })
+  await expect(dialog.getByRole("button", { name: "Delete docs" })).toBeDisabled()
+  await expect(dialog.getByRole("button", { name: "Cancel" })).toBeEnabled()
+  await dialog.getByRole("button", { name: "Cancel" }).click()
+  await expect(dialog).toHaveCount(0)
+})
+
+test("a store page names the list right it is missing", async ({ page }) => {
+  const refusal = {
+    code: 403,
+    reason: "Forbidden",
+    message: "buckets.seaweed.seaweedfs.com is forbidden",
+    details: { kind: "buckets", group: "seaweed.seaweedfs.com" },
+  }
+  await answer(page, "getProjectObjectStorage", [namespace], {
+    module: "seaweedfs-operator",
+    items: [],
+    error: refusal,
+    errors: [refusal],
+  })
+  await page.goto(`${project}/object-storage/files?tab=files&bucket=uploads`)
+  await expect(
+    page.getByText("Seeing buckets.seaweed.seaweedfs.com needs more rights."),
+  ).toBeVisible()
 })

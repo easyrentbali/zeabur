@@ -1,0 +1,110 @@
+---
+title: 用 Zeatend 安裝
+description: 在一台全新的 Linux 伺服器上，先用 Zeatend 裝好 Kubernetes，再用一個 helm install 裝上 Zeabur 開源版。
+---
+
+照這一頁做完，新的 Linux 伺服器上會跑著 Kubernetes 和 Zeabur 開源版，你可以用 HTTPS 打開 Zeabur 開源版，用通行密鑰登入。
+
+已經有叢集？見[把 Zeabur 開源版裝進既有叢集](existing-cluster.mdx)。想讓 Claude Code 或 Codex 代你做，見[交給 Agent 安裝或搬家](agent.mdx)。
+
+## 開始之前
+
+- **一台 Linux 伺服器**，有公開 IP 位址，80 和 443 埠能從網際網路連進來。Let's Encrypt 會透過 80 埠檢查網址。K3s 需要多少記憶體和磁碟，見 Zeatend 的[支援的伺服器與檔案](https://oss.zeabur.com/zh-TW/docs/zeatend/reference/hosts/)。Zeabur 開源版跑在 K3s 之上。實測 1 個 vCPU、2 GiB 記憶體的伺服器，裝好 Zeabur 開源版、Zeabur Identity 和 cert-manager 後，還剩約 850 MiB 記憶體，能再跑一個用現成映像檔部署的小型應用。另一次實測 2 GiB 記憶體的伺服器跑著 Zeabur 開源版、Zeabur Builder 和一次小型建置時，還剩約 600 到 700 MiB，見[從 Git 建置並部署服務](../deploy/git.mdx)。
+- **伺服器的 root 權限**，透過 SSH 登入。下面的指令都以 root 執行，用一般帳號登入時先執行 `sudo -i`。
+- **伺服器上的 Zeatend、Helm 4 和 `zeabur-identityctl`**。Zeatend 的下載方式見[下載 Zeatend](https://oss.zeabur.com/zh-TW/docs/zeatend/get-started/install/#下載-zeatend)；另外兩個在下面第一步安裝。
+
+每台伺服器要多少記憶體，看你要做什麼：
+
+| 要做的事 | 每台伺服器的記憶體 |
+|---|---|
+| 只部署現成映像檔、範本和資料庫 | 至少 2 GiB |
+| 從 Git 建置 | 至少 4 GiB |
+| 經常建置，或跑 CI/CD | 8 GiB 比較寬裕 |
+
+每台伺服器另外要有至少 30 GiB 的磁碟空間。
+
+<Steps>
+<Step>
+
+### 安裝 Helm 4 和 `zeabur-identityctl`
+
+新的伺服器上兩個都沒有，安裝時也不需要 `gh`、`cosign` 或 Docker。下面每一段會從各自專案下載發行檔，用專案提供的雜湊值檢查檔案，再裝到 `/usr/local/bin`：
+
+```sh
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+
+helm=$(curl -fsSL https://get.helm.sh/helm-latest-version)
+curl -fsSLO "https://get.helm.sh/helm-$helm-linux-$arch.tar.gz" &&
+  curl -fsSLO "https://get.helm.sh/helm-$helm-linux-$arch.tar.gz.sha256sum" &&
+  sha256sum -c "helm-$helm-linux-$arch.tar.gz.sha256sum" &&
+  tar -xzf "helm-$helm-linux-$arch.tar.gz" --strip-components=1 "linux-$arch/helm" &&
+  install -m 0755 helm /usr/local/bin/helm &&
+  helm version --short
+
+ctl=$(basename "$(curl -fsSLo /dev/null -w '%{url_effective}' https://github.com/zeabur-oss/identity/releases/latest)")
+base="https://github.com/zeabur-oss/identity/releases/download/$ctl"
+curl -fsSLO "$base/zeabur-identityctl-$ctl-linux-$arch.tar.gz" &&
+  curl -fsSLO "$base/SHA256SUMS" &&
+  sha256sum --ignore-missing -c SHA256SUMS &&
+  tar -xzf "zeabur-identityctl-$ctl-linux-$arch.tar.gz" zeabur-identityctl &&
+  install -m 0755 zeabur-identityctl /usr/local/bin/zeabur-identityctl &&
+  zeabur-identityctl --version
+```
+
+`helm version --short` 要顯示 `v4`。`zeabur-identityctl` 的雜湊值和檔案來自同一個發行版，只能發現下載壞掉，不能證明是誰建置的。要連簽章一起檢查，請在有 `gh` 和 `cosign` 的電腦上照 Zeabur Identity 的[發行檔與驗證](https://oss.zeabur.com/zh-TW/docs/identity/reference/releases/)做，再把檔案複製到伺服器。
+
+</Step>
+<Step>
+
+### 選好網域
+
+照[選好網域](existing-cluster.mdx#選好網域)在伺服器上設定 `DOMAIN`。用自己的網域時，DNS 紀錄指向這台伺服器。
+
+</Step>
+<Step>
+
+### 用 Zeatend 裝好 Kubernetes
+
+```sh
+zeatend plan
+```
+
+`zeatend plan` 會檢查伺服器、列出要安裝的內容，不會改動任何東西。出現 `FAIL` 時，先照那一行的說明處理，見 Zeatend 的[檢查安裝計畫](https://oss.zeabur.com/zh-TW/docs/zeatend/get-started/install-with-commands#檢查安裝計畫)。沒有 `FAIL` 就安裝：
+
+```sh
+zeatend apply
+```
+
+`zeatend apply` 會安裝 K3s，並顯示每個步驟。SSH 斷線時安裝會繼續，再執行一次 `zeatend apply` 就能接著看。
+
+</Step>
+<Step>
+
+### 讓叢集信任登入
+
+下一步裝好的 Zeabur Identity 會發出登入權杖，Kubernetes 要在 Zeatend 的 `apiServer.authenticationConfig` 把 Zeabur Identity 設為可信任的簽發者，才會接受。`zeabur-identityctl kube-config` 印出這段設定，要讀叢集，所以等叢集裝好才執行。第二次 `zeatend apply` 會帶著這段設定重新啟動 K3s：
+
+```sh
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+mkdir -p /etc/zeatend
+authn=$(mktemp)
+zeabur-identityctl kube-config --issuer "https://identity.$DOMAIN" --distro k3s --discovery public > "$authn" && {
+  printf 'distribution: k3s\napiServer:\n  authenticationConfig:\n'
+  sed 's/^/    /' "$authn"
+} > /etc/zeatend/config.yaml &&
+  zeatend apply
+```
+
+`zeabur-identityctl` 也會印出手動安裝這段設定的做法，不用理它，Zeatend 會代你做。如果 `zeabur-identityctl` 印出的是錯誤，就不會寫入 Zeatend 的設定檔，`zeatend apply` 也不會執行。照錯誤訊息處理後，再執行一次這段指令。
+
+</Step>
+<Step>
+
+### 安裝 Zeabur 開源版
+
+Helm 使用上一步設好的 K3s kubeconfig。開了新的 SSH 連線時，先執行 `export KUBECONFIG=/etc/rancher/k3s/k3s.yaml`。照[用 Helm 安裝](existing-cluster.mdx#用-helm-安裝)執行 `helm install`，再照[建立管理員帳號](existing-cluster.mdx#建立管理員帳號)用通行密鑰登入。上一步已經讓叢集信任登入，不用再做那裡的「讓叢集信任登入」。
+
+</Step>
+</Steps>
+
+登入後，其他需要的元件到**叢集** → **元件**頁面安裝，見[檢視與安裝叢集元件](../cluster/components.mdx)。

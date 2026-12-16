@@ -14,8 +14,8 @@
 //!   manager is not recorded at all. Status writes are left out.
 //! - **Warnings**: the namespace's `Warning` events about the workload, its pods and its
 //!   `ReplicaSets`, folded by reason: a crash loop, an eviction, a pod that cannot be scheduled
-//!   (with the scheduler's reason), an image that cannot be pulled, a failing probe, a pod the
-//!   quota refused. Events last an hour by default [k8s-event-ttl].
+//!   (with the scheduler's reason), an image that cannot be pulled, a failing probe, a replica the
+//!   controller could not create. Events last an hour by default [k8s-event-ttl].
 //! - **Terminations**: the last termination of each container the pods report
 //!   (`lastState.terminated`, `state.terminated`), out-of-memory kills included; a normal exit of a
 //!   Job's container is left out.
@@ -30,30 +30,32 @@
 //! [k8s-ssa-fields]: https://kubernetes.io/docs/reference/using-api/server-side-apply/#field-management
 //! [k8s-hpa]: https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/
 //! [k8s-event-ttl]: https://kubernetes.io/docs/reference/command-line-tools-reference/kube-apiserver/
+//! [kubelet-events]: https://github.com/kubernetes/kubernetes/blob/v1.34.0/pkg/kubelet/events/event.go
 
 use std::collections::BTreeMap;
 
-use axum::Json;
-use axum::extract::Path;
-use serde::Serialize;
+use axum::extract::State;
+use serde::{Deserialize, Serialize};
+#[expect(clippy::disallowed_types, reason = "`FieldsV1` holds the trie as JSON")]
 use serde_json::Value;
 use utoipa::ToSchema;
-use zeabur_core::problem::{MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::Status;
 use zeabur_graph::{Snapshot, Workload};
 use zeabur_kube::k8s_openapi::api::apps::v1::{ControllerRevision, ReplicaSet};
 use zeabur_kube::k8s_openapi::api::core::v1::Pod;
 use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ManagedFieldsEntry;
 use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_kube::{Cluster, ClusterExt as _};
-use zeabur_model::{Message, Origin, WorkloadKind, WorkloadRef, id};
+use zeabur_model::kernel::names::CATALOG_FIELD_MANAGER;
+use zeabur_model::{Message, ObjectReference, WorkloadKind, WorkloadRef, id};
 use zeabur_plan::{Change, PlanRequest, Release};
 
-use crate::error::ApiError;
-use crate::handlers::Person;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path};
+use crate::handlers::{AppState, Person};
 use crate::incidents::allowed;
 use crate::projects::not_found;
 use crate::projects::writes::releases::History;
-use crate::views::UnreadableView;
 
 /// How many entries a timeline holds at most.
 pub(crate) const LIMIT: usize = 200;
@@ -131,14 +133,14 @@ pub struct ReleaseRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineEntry {
-    /// When, RFC 3339: the release's creation, the write, the last event, the termination.
-    pub at: String,
+    /// When: the release's creation, the write, the last event, the termination.
+    pub at: Timestamp,
     /// What it records.
     pub kind: EntryKind,
     /// The workload.
     pub workload: WorkloadRef,
     /// What happened, in one sentence: `timeline.release`, `timeline.write.<tool>`,
-    /// `timeline.warning.<crashLoop|evicted|imagePull|probe|quota|other>`,
+    /// `timeline.warning.<crashLoop|evicted|imagePull|probe|failedCreate|other>`,
     /// `timeline.warning.unschedulable.<claimMissing|claimUnbound|cpu|memory|placement|other>`,
     /// `timeline.termination.<oomKilled|exited>`. A warning names the service and, when it is
     /// about a pod, the replica; the component's own words are in `note`, not in the sentence.
@@ -157,7 +159,7 @@ pub struct TimelineEntry {
     pub count: Option<i32>,
     /// The objects and fields it rests on: the events, the pod's container status.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub evidence: Vec<Origin>,
+    pub evidence: Vec<ObjectReference>,
     /// The changes that undo it, to send to `plan`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revert: Option<PlanRequest>,
@@ -174,13 +176,15 @@ pub struct Timeline {
     /// Older entries were left out.
     pub truncated: bool,
     /// Reads the person was refused; their entries are missing.
-    pub unreadable: Vec<UnreadableView>,
+    pub errors: Vec<Status>,
 }
 
 fn tool(entry: &ManagedFieldsEntry) -> ManagerTool {
     let manager = entry.manager.as_deref().unwrap_or_default();
     match manager {
-        m if m == zeabur_model::adapters::FIELD_MANAGER => ManagerTool::Zeabur,
+        m if m == zeabur_model::adapters::FIELD_MANAGER || m == CATALOG_FIELD_MANAGER => {
+            ManagerTool::Zeabur
+        }
         "helm" => ManagerTool::Helm,
         "helm-controller" | "kustomize-controller" => ManagerTool::Flux,
         m if m.starts_with("argocd") => ManagerTool::ArgoCd,
@@ -206,23 +210,42 @@ const fn tool_key(tool: ManagerTool) -> &'static str {
     }
 }
 
+/// A `fieldsV1` trie: each key is `f:<field>`, `k:<key>`, `v:<value>` or `.`, over the trie of
+/// what is under it.
+#[derive(Default, Deserialize)]
+struct FieldsTrie(BTreeMap<String, Self>);
+
+impl FieldsTrie {
+    /// The names of the `f:` keys under this node.
+    fn fields(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().filter_map(|k| k.strip_prefix("f:"))
+    }
+
+    fn field(&self, name: &str) -> Option<&Self> {
+        self.0.get(&format!("f:{name}"))
+    }
+}
+
 /// The fields a `fieldsV1` trie owns, to two levels under `spec` and one under `metadata`.
+///
+/// The trie is a raw wire format and an edge: `FieldsV1` holds it as JSON.
+#[expect(clippy::disallowed_types, reason = "`FieldsV1` holds it as JSON")]
 fn owned_fields(fields: &Value) -> Vec<String> {
-    let keys = |node: &Value| -> Vec<String> {
-        node.as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(k, _)| k.strip_prefix("f:").map(str::to_owned))
-            .collect()
+    let Ok(trie) = FieldsTrie::deserialize(fields) else {
+        return Vec::new();
     };
     let mut out = Vec::new();
     for top in ["metadata", "spec"] {
-        let Some(node) = fields.get(format!("f:{top}")) else {
+        let Some(node) = trie.field(top) else {
             continue;
         };
-        for key in keys(node) {
-            let child = node.get(format!("f:{key}")).unwrap_or(&Value::Null);
-            let deeper = keys(child);
+        for key in node.fields() {
+            let deeper: Vec<&str> = node
+                .field(key)
+                .map(FieldsTrie::fields)
+                .into_iter()
+                .flatten()
+                .collect();
             if top == "spec" && !deeper.is_empty() && key != "template" {
                 out.extend(deeper.into_iter().map(|d| format!("spec.{key}.{d}")));
             } else {
@@ -250,7 +273,7 @@ fn writes(workload: Workload<'_>) -> Vec<TimelineEntry> {
                 .as_ref()
                 .map_or_else(Vec::new, |f| owned_fields(&f.0));
             Some(TimelineEntry {
-                at: at.to_string(),
+                at,
                 kind: EntryKind::Write,
                 workload: me.clone(),
                 message: Message::new(&format!("timeline.write.{}", tool_key(tool)))
@@ -265,7 +288,7 @@ fn writes(workload: Workload<'_>) -> Vec<TimelineEntry> {
                 fields,
                 release: None,
                 count: None,
-                evidence: vec![Origin::field(
+                evidence: vec![ObjectReference::field(
                     me.kind.as_str(),
                     &me.name,
                     "metadata.managedFields".to_owned(),
@@ -297,7 +320,7 @@ fn releases(workload: &WorkloadRef, releases: &[Release]) -> Vec<TimelineEntry> 
                 message = message.with("changeCause", cause.clone());
             }
             Some(TimelineEntry {
-                at: release.created.clone()?,
+                at: release.created_at?,
                 kind: EntryKind::Release,
                 workload: workload.clone(),
                 message,
@@ -311,7 +334,7 @@ fn releases(workload: &WorkloadRef, releases: &[Release]) -> Vec<TimelineEntry> 
                     current: release.current,
                 }),
                 count: None,
-                evidence: vec![Origin::object(
+                evidence: vec![ObjectReference::object(
                     if workload.kind == WorkloadKind::Deployment {
                         "ReplicaSet"
                     } else {
@@ -351,28 +374,58 @@ fn names_pod_of(workload: &WorkloadRef, releases: &[Release], pod: &str) -> bool
 }
 
 /// The sentence for a warning: its reason folded, and for a pod that cannot be scheduled what the
-/// scheduler says is short, as the diagnosis reads it.
-fn warning_variant(event: &zeabur_gaps::Event) -> String {
-    let note = event.note.to_ascii_lowercase();
+/// scheduler says is short, as the diagnosis reads it. The kubelet gives `Failed` and `BackOff`
+/// to a pull and to a start alike [kubelet-events], so for those the waiting reason of the pod's
+/// containers tells which; the note is evidence only.
+fn warning_variant(event: &zeabur_gaps::Event, pods: &[&Pod]) -> String {
     match event.reason.as_str() {
-        "BackOff" if note.contains("image") => "imagePull",
-        "BackOff" | "CrashLoopBackOff" => "crashLoop",
+        "Failed" | "BackOff" => waiting(event, pods),
+        "CrashLoopBackOff" => "crashLoop",
         "Evicted" | "Preempted" => "evicted",
         "FailedScheduling" => {
             return format!("unschedulable.{}", zeabur_gaps::shortage(&event.note));
         }
-        "Failed" | "ErrImagePull" | "ImagePullBackOff" | "InspectFailed" => "imagePull",
+        "ErrImagePull" | "ImagePullBackOff" | "InspectFailed" | "ErrImageNeverPull" => "imagePull",
         "Unhealthy" => "probe",
-        "FailedCreate" => "quota",
+        "FailedCreate" => "failedCreate",
         _ => "other",
     }
     .to_owned()
+}
+
+/// What the containers of the pod `event` is about wait for: an image or a restart.
+fn waiting(event: &zeabur_gaps::Event, pods: &[&Pod]) -> &'static str {
+    let mut reasons = event
+        .regarding
+        .as_ref()
+        .filter(|r| r.kind == "Pod")
+        .and_then(|r| {
+            pods.iter()
+                .find(|p| p.metadata.name.as_deref() == Some(r.name.as_str()))
+        })
+        .and_then(|p| p.status.as_ref())
+        .into_iter()
+        .flat_map(|s| {
+            let init = s.init_container_statuses.iter().flatten();
+            init.chain(s.container_statuses.iter().flatten())
+        })
+        .filter_map(|c| c.state.as_ref()?.waiting.as_ref()?.reason.as_deref());
+    reasons
+        .find_map(|reason| match reason {
+            "ErrImagePull" | "ImagePullBackOff" | "InvalidImageName" | "ErrImageNeverPull" => {
+                Some("imagePull")
+            }
+            "CrashLoopBackOff" => Some("crashLoop"),
+            _ => None,
+        })
+        .unwrap_or("other")
 }
 
 fn warnings(
     workload: &WorkloadRef,
     releases: &[Release],
     events: &[zeabur_gaps::Event],
+    pods: &[&Pod],
 ) -> Vec<TimelineEntry> {
     let about = |event: &zeabur_gaps::Event| {
         event
@@ -387,7 +440,7 @@ fn warnings(
                 }
             })
     };
-    let mut folded: BTreeMap<&str, (Timestamp, i32, &zeabur_gaps::Event, Vec<Origin>)> =
+    let mut folded: BTreeMap<&str, (Timestamp, i32, &zeabur_gaps::Event, Vec<ObjectReference>)> =
         BTreeMap::new();
     for event in events.iter().filter(|e| e.kind == "Warning" && about(e)) {
         let Some(at) = event.last_seen else {
@@ -406,12 +459,14 @@ fn warnings(
     folded
         .into_values()
         .map(|(at, count, latest, evidence)| {
-            let mut message =
-                Message::new(&format!("timeline.warning.{}", warning_variant(latest)))
-                    .with("service", workload.name.clone())
-                    .with("reason", latest.reason.clone())
-                    .with("note", latest.note.clone())
-                    .with("count", count.to_string());
+            let mut message = Message::new(&format!(
+                "timeline.warning.{}",
+                warning_variant(latest, pods)
+            ))
+            .with("service", workload.name.clone())
+            .with("reason", latest.reason.clone())
+            .with("note", latest.note.clone())
+            .with("count", count.to_string());
             if let Some(pod) = latest.regarding.as_ref().filter(|r| r.kind == "Pod") {
                 message = message.with("replica", pod.name.clone());
             }
@@ -419,7 +474,7 @@ fn warnings(
                 message = message.with("claim", claim);
             }
             TimelineEntry {
-                at: at.to_string(),
+                at,
                 kind: EntryKind::Warning,
                 workload: workload.clone(),
                 message,
@@ -472,7 +527,7 @@ fn terminations(workload: &WorkloadRef, pods: &[&Pod]) -> Vec<TimelineEntry> {
                     "exited"
                 };
                 out.push(TimelineEntry {
-                    at: at.0.to_string(),
+                    at: at.0,
                     kind: EntryKind::Termination,
                     workload: workload.clone(),
                     message: Message::new(&format!("timeline.termination.{variant}"))
@@ -486,7 +541,7 @@ fn terminations(workload: &WorkloadRef, pods: &[&Pod]) -> Vec<TimelineEntry> {
                     fields: Vec::new(),
                     release: None,
                     count: None,
-                    evidence: vec![Origin::field(
+                    evidence: vec![ObjectReference::field(
                         "Pod",
                         name,
                         format!("status.{list}[name={}].{field}.terminated", status.name),
@@ -526,7 +581,7 @@ pub(crate) fn of_workload(sources: &Sources<'_>, workload: Workload<'_>) -> Vec<
         .collect();
     let mut out = releases(&me, &held);
     out.extend(writes(workload));
-    out.extend(warnings(&me, &held, sources.events));
+    out.extend(warnings(&me, &held, sources.events, &pods));
     out.extend(terminations(&me, &pods));
     out
 }
@@ -534,9 +589,7 @@ pub(crate) fn of_workload(sources: &Sources<'_>, workload: Workload<'_>) -> Vec<
 /// Newest first, then by kind, at most [`LIMIT`]; whether some were left out.
 pub(crate) fn newest(mut items: Vec<TimelineEntry>) -> (Vec<TimelineEntry>, bool) {
     items.sort_by(|a, b| {
-        let time = |e: &TimelineEntry| e.at.parse::<Timestamp>().ok();
-        time(b)
-            .cmp(&time(a))
+        b.at.cmp(&a.at)
             .then(a.kind.cmp(&b.kind))
             .then(a.workload.cmp(&b.workload))
     });
@@ -548,7 +601,7 @@ pub(crate) fn newest(mut items: Vec<TimelineEntry>) -> (Vec<TimelineEntry>, bool
 pub(crate) async fn history(
     cluster: &dyn Cluster,
     project: &str,
-    unreadable: &mut Vec<UnreadableView>,
+    unreadable: &mut Vec<Status>,
 ) -> Result<History, ApiError> {
     let (replica_sets, revisions) = futures_util::join!(
         cluster.list::<ReplicaSet>(Some(project)),
@@ -564,15 +617,16 @@ pub(crate) async fn history(
 /// last write, warnings folded by reason and containers that stopped, for every workload.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/timeline", tag = "projects",
     operation_id = "getProjectTimeline",
-    params(("project" = String, Path, description = "The project's namespace")),
-    responses((status = 200, body = Timeline), (status = 403, body = Problem, content_type = PROBLEM)))]
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
+    responses((status = 200, body = Timeline), Problems<403>))]
 pub(crate) async fn project(
+    State(state): State<AppState>,
     Person(cluster): Person,
     Path(project): Path<String>,
 ) -> Result<Json<Timeline>, ApiError> {
     let cluster = cluster.as_ref();
-    let read = crate::projects::read(cluster, &project).await?;
-    let mut unreadable = read.document.unreadable.clone();
+    let read = crate::projects::read(cluster, &project, (state.clock)()).await?;
+    let mut unreadable = read.document.errors.clone();
     let history = history(cluster, &project, &mut unreadable).await?;
     let sources = Sources {
         snapshot: &read.snapshot,
@@ -588,7 +642,7 @@ pub(crate) async fn project(
         id: format!("{}/timeline", id::project(&project)),
         items,
         truncated,
-        unreadable,
+        errors: unreadable,
     }))
 }
 
@@ -596,11 +650,12 @@ pub(crate) async fn project(
 /// the plan that returns to the one before it.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/services/{kind}/{name}/timeline", tag = "services",
     operation_id = "getServiceTimeline",
-    params(("project" = String, Path),
+    params(("project" = crate::rules::ProjectName, Path),
            ("kind" = String, Path, description = "deployment, statefulset, daemonset, job or cronjob; any case"),
            ("name" = String, Path)),
-    responses((status = 200, body = Timeline), (status = 404, body = Problem, content_type = PROBLEM)))]
+    responses((status = 200, body = Timeline), Problems<404>))]
 pub(crate) async fn service(
+    State(state): State<AppState>,
     Person(cluster): Person,
     Path((project, kind, name)): Path<(String, String, String)>,
 ) -> Result<Json<Timeline>, ApiError> {
@@ -608,12 +663,12 @@ pub(crate) async fn service(
         return Err(not_found(&project, &kind, &name));
     };
     let cluster = cluster.as_ref();
-    let read = crate::projects::read(cluster, &project).await?;
+    let read = crate::projects::read(cluster, &project, (state.clock)()).await?;
     let workload = zeabur_graph::workloads(&read.snapshot)
         .into_iter()
         .find(|w| w.kind() == workload_kind && w.name() == name)
         .ok_or_else(|| not_found(&project, workload_kind.as_str(), &name))?;
-    let mut unreadable = read.document.unreadable.clone();
+    let mut unreadable = read.document.errors.clone();
     let history = history(cluster, &project, &mut unreadable).await?;
     let sources = Sources {
         snapshot: &read.snapshot,
@@ -625,7 +680,7 @@ pub(crate) async fn service(
         id: format!("{}/timeline", id::service(&project, workload_kind, &name)),
         items,
         truncated,
-        unreadable,
+        errors: unreadable,
     }))
 }
 
@@ -638,7 +693,7 @@ mod tests {
     fn release(name: &str, revision: i64, current: bool) -> Release {
         serde_json::from_value(
             json!({"revision": revision, "name": name, "images": ["app:1"],
-            "created": "2026-10-01T00:00:00Z", "current": current,
+            "createdAt": "2026-10-01T00:00:00Z", "current": current,
             "pods": {"ready": 0, "total": 0}, "template": {}, "templateYaml": ""}),
         )
         .unwrap()
@@ -704,8 +759,8 @@ mod tests {
 
     fn warning(reason: &str, note: &str, count: i32) -> zeabur_gaps::Event {
         zeabur_gaps::Event {
-            origin: Origin::object("Event", reason),
-            regarding: Some(Origin::object("Pod", "editor-5c8d9-q2w3e")),
+            origin: ObjectReference::object("Event", reason),
+            regarding: Some(ObjectReference::object("Pod", "editor-5c8d9-q2w3e")),
             kind: "Warning".to_owned(),
             reason: reason.to_owned(),
             note: note.to_owned(),
@@ -723,6 +778,14 @@ mod tests {
         let held = [release("editor-5c8d9", 1, true)];
         let note =
             "0/1 nodes are available: persistentvolumeclaim \"editor-data\" not found. not found";
+        let crashing: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "editor-5c8d9-q2w3e"},
+            "status": {"containerStatuses": [{
+                "name": "editor", "image": "editor:1", "imageID": "", "ready": false,
+                "restartCount": 4,
+                "state": {"waiting": {"reason": "CrashLoopBackOff"}}}]}
+        }))
+        .unwrap();
         let entries = warnings(
             &editor,
             &held,
@@ -734,6 +797,7 @@ mod tests {
                     541,
                 ),
             ],
+            &[&crashing],
         );
         let messages: Vec<_> = entries.iter().map(|e| &e.message).collect();
         assert_eq!(messages[0].key, "timeline.warning.crashLoop");
@@ -747,12 +811,30 @@ mod tests {
         assert_eq!(messages[1].params["claim"], "editor-data");
         assert_eq!(messages[1].params["note"], note);
         assert_eq!(
-            warning_variant(&warning(
-                "FailedScheduling",
-                "0/3 nodes are available: 3 Insufficient cpu.",
-                1
-            )),
+            warning_variant(
+                &warning(
+                    "FailedScheduling",
+                    "0/3 nodes are available: 3 Insufficient cpu.",
+                    1
+                ),
+                &[]
+            ),
             "unschedulable.cpu"
+        );
+        let pull = warning("BackOff", "Back-off pulling image \"editor:2\"", 3);
+        let pulling: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "editor-5c8d9-q2w3e"},
+            "status": {"containerStatuses": [{
+                "name": "editor", "image": "editor:2", "imageID": "", "ready": false,
+                "restartCount": 0,
+                "state": {"waiting": {"reason": "ImagePullBackOff"}}}]}
+        }))
+        .unwrap();
+        assert_eq!(warning_variant(&pull, &[&pulling]), "imagePull");
+        assert_eq!(warning_variant(&pull, &[]), "other");
+        assert_eq!(
+            warning_variant(&warning("FailedCreate", "exceeded quota: compute", 1), &[]),
+            "failedCreate"
         );
     }
 }

@@ -1,19 +1,35 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "tests build JSON fixtures; the non-test build checks production code"
+    )
+)]
 
-use serde::Serialize;
+use serde::Deserialize;
 use zeabur_kube::{DynamicObject, ResourceRef};
+use zeabur_model::readiness::{self, Condition, GenericStatus, Readiness};
+
+#[macro_use]
+mod plain_resource;
 
 pub mod alertmanager;
 pub mod backups;
 pub mod cert_manager;
 pub mod cloudnative_pg;
+pub mod database_backups;
 pub mod databases;
 pub mod dragonfly;
 pub mod falco;
 pub mod k8up;
+pub mod longhorn;
 pub mod mariadb_operator;
+pub mod merge_patch;
 pub mod metrics_server;
 pub mod moco;
+pub mod mongodb_kubernetes;
 pub mod network_policy;
 pub mod percona_mongodb;
 pub mod prometheus_api;
@@ -21,19 +37,8 @@ pub mod reloader;
 pub mod seaweedfs;
 pub mod system_upgrade_controller;
 pub mod velero;
+pub mod vertical_pod_autoscaler;
 pub mod zeabur_builder;
-
-/// One gap a module finds.
-///
-/// Modules cannot implement `zeabur-gaps`' rule trait (the core never depends on a module, and a
-/// module never on a crate above it), so a module's rule is a pure function returning these, and
-/// the composer wraps it as a rule next to the built-in ones.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Finding {
-    /// The gap.
-    pub gap: zeabur_model::Gap,
-}
 
 /// One integration: a provider of a capability, and what it reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +47,9 @@ pub struct Module {
     pub id: &'static str,
     /// The capability it provides, as Zeabur Catalog names it (`metrics`).
     pub capability: &'static str,
+    /// The Zeabur Catalog component that installs it (`victoria-metrics`); `None` when the
+    /// catalogue has none.
+    pub component: Option<&'static str>,
     /// The Kubernetes resources it reads.
     pub reads: &'static [Read],
     /// The HTTP APIs it reads from a Service, through kube-apiserver's service proxy. Which
@@ -79,6 +87,18 @@ pub struct Read {
 }
 
 impl Read {
+    /// The address of the object `name` of this resource in `namespace`, where the Objects page
+    /// opens it.
+    #[must_use]
+    pub fn object(&self, namespace: &str, name: &str) -> zeabur_model::ObjectReference {
+        zeabur_model::ObjectReference::complete(
+            &self.resource().api_version(),
+            self.kind,
+            Some(namespace),
+            name,
+        )
+    }
+
     /// The resource to read.
     #[must_use]
     pub fn resource(&self) -> ResourceRef {
@@ -98,11 +118,18 @@ pub struct HttpApi {
 /// What reading a module's resources gave: the objects, nothing because the component is not
 /// installed (discovery does not serve its API), or a refusal (the person may not read them).
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "a module reads any kind through the generic list path; each object is read as its kind"
+)]
 pub enum Reading<R> {
     /// The objects read.
+    ///
+    /// Edge: a module reads any kind through the generic list path; each object is read as its kind
+    /// alone, so one that does not read is named.
     Objects(Vec<DynamicObject>),
-    /// The component's API is not served.
-    NotInstalled,
+    /// The component's API is not served; `R` is the caller's record of it.
+    NotInstalled(R),
     /// The read was refused; `R` is the caller's record of the refusal.
     Refused(R),
 }
@@ -122,38 +149,204 @@ pub fn modules() -> Vec<&'static Module> {
         &reloader::MODULE,
         &cloudnative_pg::BARMAN_CLOUD,
         &percona_mongodb::MODULE,
+        &mongodb_kubernetes::MODULE,
         &moco::MODULE,
         &mariadb_operator::MODULE,
         &dragonfly::MODULE,
         &seaweedfs::MODULE,
         &zeabur_builder::MODULE,
         &alertmanager::MODULE,
+        &vertical_pod_autoscaler::MODULE,
+        &longhorn::MODULE,
     ]
 }
 
-/// A string field of an object, by JSON pointer; `None` when missing or empty.
-pub(crate) fn text(object: &DynamicObject, pointer: &str) -> Option<String> {
-    object
-        .data
-        .pointer(pointer)
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
+/// An object that does not read as the kind its module expects, and why.
+///
+/// A reading that would change what a plan, a preview or a status says must fail with this, not
+/// fall back to a default object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotReadable {
+    /// The object's `apiVersion`.
+    pub api_version: String,
+    /// The object's kind.
+    pub kind: String,
+    /// The object's name.
+    pub name: String,
+    /// Why it does not parse.
+    pub error: String,
+}
+
+impl std::fmt::Display for NotReadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {} does not read as its definition: {}",
+            self.kind, self.name, self.error
+        )
+    }
+}
+
+impl std::error::Error for NotReadable {}
+
+impl NotReadable {
+    /// The answer Kubernetes gives for an object that does not match its definition: `422
+    /// Invalid`, with a cause that names the whole object.
+    #[must_use]
+    pub fn status(&self) -> zeabur_model::Status {
+        zeabur_model::Status::invalid_field(
+            &self.api_version,
+            &self.kind,
+            &self.name,
+            "",
+            &self.error,
+        )
+    }
+}
+
+/// `object` as the typed kind `K`, or why it is not one.
+///
+/// Edge: the one step from an object of any kind to its typed kind.
+///
+/// # Errors
+///
+/// When `object` does not match the definition of `K`, such as a missing required field.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one step from an object of any kind to its typed kind"
+)]
+pub fn try_parsed<K>(object: &DynamicObject) -> Result<K, NotReadable>
+where
+    K: kube::Resource + serde::de::DeserializeOwned,
+{
+    let types = object.types.clone().unwrap_or_default();
+    object.clone().try_parse().map_err(|e| NotReadable {
+        api_version: types.api_version,
+        kind: types.kind,
+        name: object.metadata.name.clone().unwrap_or_default(),
+        error: e.to_string(),
+    })
+}
+
+impl From<NotReadable> for zeabur_kube::ClusterError {
+    fn from(error: NotReadable) -> Self {
+        Self::Decode(error.to_string())
+    }
+}
+
+/// Each of `objects` as the typed kind `K`.
+///
+/// Edge: the one step from objects of any kind to their typed kind.
+///
+/// # Errors
+///
+/// The first of `objects` that does not read as a `K`, as [`try_parsed`] says, named by
+/// [`NotReadable`].
+#[expect(
+    clippy::disallowed_types,
+    reason = "the one step from objects of any kind to their typed kind"
+)]
+pub fn try_parsed_all<K>(objects: &[DynamicObject]) -> Result<Vec<K>, zeabur_kube::ClusterError>
+where
+    K: kube::Resource + serde::de::DeserializeOwned,
+{
+    objects
+        .iter()
+        .map(|object| try_parsed(object).map_err(zeabur_kube::ClusterError::from))
+        .collect()
+}
+
+/// The name Velero or another controller writes for `value`, a variant of a generated enum.
+pub(crate) fn wire_name(value: &impl serde::Serialize) -> Option<String> {
+    serde_json::to_value(value)
+        .ok()?
+        .as_str()
         .map(str::to_owned)
 }
 
-/// A map of strings at `pointer`; empty when missing.
-pub(crate) fn strings(object: &DynamicObject, pointer: &str) -> Vec<String> {
-    object
-        .data
-        .pointer(pointer)
-        .and_then(serde_json::Value::as_array)
-        .map_or_else(Vec::new, |items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
+/// `value` unless it is empty.
+pub(crate) fn filled(value: Option<&String>) -> Option<String> {
+    value.filter(|s| !s.is_empty()).cloned()
+}
+
+/// The `status.conditions` of a custom resource, as its controller writes them; none when its
+/// `status` does not read as conditions.
+///
+/// Edge: the kstatus generic rule reads the `status.conditions` of any custom resource.
+#[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the kstatus generic rule reads the `status.conditions` of any custom resource"
+)]
+pub fn conditions(object: &DynamicObject) -> Vec<Condition> {
+    generic_status(object).map_or_else(Vec::new, |status| status.conditions)
+}
+
+/// The kstatus readiness of a custom resource by the generic rule ([`readiness::generic`]); none
+/// when its `status` does not read as conditions.
+///
+/// Edge: the kstatus generic rule reads the `status.conditions` of any custom resource.
+#[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the kstatus generic rule reads the `status.conditions` of any custom resource"
+)]
+pub fn readiness(object: &DynamicObject) -> Option<Readiness> {
+    let status = generic_status(object)?;
+    Some(readiness::generic(&object.metadata, &status).readiness)
+}
+
+/// Edge: the kstatus generic rule reads the `status` of any custom resource.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "the kstatus generic rule reads the `status` of any custom resource"
+)]
+fn generic_status(object: &DynamicObject) -> Option<GenericStatus> {
+    object.data.get("status").map_or_else(
+        || Some(GenericStatus::default()),
+        |status| GenericStatus::deserialize(status).ok(),
+    )
+}
+
+/// A known reason, an unknown reason and no conditions, for each operator's tests.
+#[cfg(test)]
+pub(crate) mod cases {
+    use serde_json::{Value, json};
+    use zeabur_model::readiness::{Condition, Reason, Status};
+
+    /// `status.conditions` to write, none in the last case, and the readiness the kstatus
+    /// generic rule gives each.
+    pub(crate) fn conditions() -> [(Option<Value>, (Status, Reason)); 3] {
+        let ready = |status: &str, reason: &str| {
+            json!([{"type": "Ready", "status": status, "reason": reason, "message": "m",
+                "lastTransitionTime": "2026-10-22T16:02:02Z"}])
+        };
+        [
+            (
+                Some(ready("True", "Available")),
+                (Status::Current, Reason::Ready),
+            ),
+            (
+                Some(ready("False", "SomethingNew")),
+                (Status::InProgress, Reason::NotReady),
+            ),
+            (None, (Status::Current, Reason::NoReadyCondition)),
+        ]
+    }
+
+    /// `status` with the case's conditions.
+    pub(crate) fn with(mut status: Value, conditions: Option<&Value>) -> Value {
+        if let Some(conditions) = conditions {
+            status["conditions"] = conditions.clone();
+        }
+        status
+    }
+
+    /// The conditions the API sends: as written, or none.
+    pub(crate) fn sent(conditions: Option<&Value>) -> Vec<Condition> {
+        conditions.map_or_else(Vec::new, |c| serde_json::from_value(c.clone()).unwrap())
+    }
 }
 
 #[cfg(test)]

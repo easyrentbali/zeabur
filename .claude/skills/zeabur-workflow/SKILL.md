@@ -1,14 +1,14 @@
 ---
 name: zeabur-workflow
 description: How work moves through the Zeabur repository — branches, commits, pull requests, merging, releases and issues (types, labels, which Zeabur repository an issue belongs in) — and the rules for text that lands in the repository or on GitHub. Use when opening a branch, committing, opening or merging a pull request, or filing an issue.
+metadata:
+  internal: true
 ---
 
 # Workflow
 
-Follow `zeabur-oss-workflow` (install: `npx skills add zeabur-oss/skills --skill
-zeabur-oss-workflow`; `skills-lock.json` pins it): branches, signed-off Conventional Commits,
-pull requests, `gh pr checks --watch`, squash merging, issues and the text rules. This skill adds
-what is Zeabur's own.
+What is Zeabur's own about branches, commits, pull requests and issues. `CONTRIBUTING.md` has the
+rules.
 
 ## Pull requests
 
@@ -18,11 +18,12 @@ what is Zeabur's own.
 
 ## Releases
 
-A maintainer releases: they bump the version (`Cargo.toml`, `Chart.yaml`, a `CHANGELOG.md`
-section), merge it, push the tag `v<version>`, check the draft release the workflow leaves and
-publish it by hand (`docs/internal/releasing.md`). A change to `scripts/release.ts` is checked with `bun check scripts/` and `bun test scripts/`, a
-`scripts/release-*.sh` with `shellcheck`, the workflow with `actionlint`, and on Linux by running
-`release-build.sh` and `release-smoke.sh`; the macOS build runs on a Mac. A failed release run: `zeabur-ci`.
+A maintainer releases: they run the Release pull request workflow (knope sets the versions that
+`knope.toml` lists and writes the `CHANGELOG.md` section), merge its pull request, which tags it,
+check the draft release the workflow leaves and publish it by hand (`docs/internal/releasing.md`). A change to a `scripts/release-*.sh` is
+checked with `shellcheck`, to `scripts/*.ts` with `bun check scripts/` and `bun test scripts/`, to
+the workflow with `jactionlint` and a manual run of the Release workflow, which rehearses, and on
+Linux by running `release-build-zeabur.sh`, `release-build-zeaburctl.sh` and `release-smoke.sh`; the macOS build runs on a Mac. A failed release run: `zeabur-ci`.
 
 ## Issues
 

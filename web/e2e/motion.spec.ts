@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test"
 
 import { expect, test } from "./fixtures.ts"
+import { present } from "./present.ts"
 
 // Motion as the design system's README ("Motion") times it, read from the browser's own
 // animations (`getAnimations()`) frame by frame. Runs where ui.spec.ts runs, with its variables.
@@ -16,22 +17,13 @@ test.beforeAll(() => {
   if (!namespace) throw new Error("ZEABUR_E2E_NAMESPACE is not set")
 })
 
-interface Frame {
-  present: boolean
-  top: number
-  height: number
-  opacity: number
-  animations: { property: string; duration: number; easing: string }[]
-}
-
 /** What `selector` looks like on each frame from just before `act` until `ms` after it. */
 async function frames(page: Page, selector: string, act: () => Promise<void>, ms = 600) {
   await page.evaluate(
     ({ selector, ms }) => {
       const seen: Frame[] = []
-      const w = window as unknown as { motionFrames: Frame[]; motionDone: boolean }
-      w.motionFrames = seen
-      w.motionDone = false
+      window.motionFrames = seen
+      window.motionDone = false
       const start = performance.now()
       const tick = () => {
         const element = document.querySelector(selector)
@@ -51,15 +43,15 @@ async function frames(page: Page, selector: string, act: () => Promise<void>, ms
           })),
         })
         if (performance.now() - start < ms) requestAnimationFrame(tick)
-        else w.motionDone = true
+        else window.motionDone = true
       }
       requestAnimationFrame(tick)
     },
     { selector, ms },
   )
   await act()
-  await page.waitForFunction(() => (window as unknown as { motionDone: boolean }).motionDone)
-  return page.evaluate(() => (window as unknown as { motionFrames: Frame[] }).motionFrames)
+  await page.waitForFunction(() => window.motionDone)
+  return page.evaluate(() => window.motionFrames)
 }
 
 /** Every distinct animation seen, as `property duration easing`. */
@@ -82,9 +74,8 @@ async function documentAnimations(page: Page, act: () => Promise<void>, ms = 700
   await page.evaluate(
     ({ ms, quiet }) => {
       const seen = new Set<string>()
-      const w = window as unknown as { documentSeen: Set<string>; documentDone: boolean }
-      w.documentSeen = seen
-      w.documentDone = false
+      window.documentSeen = seen
+      window.documentDone = false
       const start = performance.now()
       let first: number | undefined
       const tick = () => {
@@ -98,7 +89,7 @@ async function documentAnimations(page: Page, act: () => Promise<void>, ms = 700
         }
         const now = performance.now()
         const done = first === undefined ? now - start >= quiet : now - first >= ms
-        if (done) w.documentDone = true
+        if (done) window.documentDone = true
         else requestAnimationFrame(tick)
       }
       requestAnimationFrame(tick)
@@ -106,8 +97,8 @@ async function documentAnimations(page: Page, act: () => Promise<void>, ms = 700
     { ms, quiet },
   )
   await act()
-  await page.waitForFunction(() => (window as unknown as { documentDone: boolean }).documentDone)
-  return page.evaluate(() => [...(window as unknown as { documentSeen: Set<string> }).documentSeen])
+  await page.waitForFunction(() => window.documentDone)
+  return page.evaluate(() => [...window.documentSeen])
 }
 
 async function openService(page: Page) {
@@ -153,7 +144,7 @@ test("the palette opens and closes on the dialog's timings, with its body until 
     expect.arrayContaining([`opacity 250 ${curve}`, `scale 250 ${curve}`]),
   )
 
-  const open = opening.at(-1)!
+  const open = present(opening.at(-1))
   const closing = await frames(page, palette, () => page.keyboard.press("Escape"))
   expect(timings(closing)).toEqual(
     expect.arrayContaining([`opacity 150 ${curve}`, `scale 150 ${curve}`]),
@@ -162,7 +153,7 @@ test("the palette opens and closes on the dialog's timings, with its body until 
   expect(leaving).not.toEqual([])
   // The results stay inside while it fades: never the empty box of a body already unmounted.
   for (const frame of leaving) expect(frame.height).toBeGreaterThan(open.height * 0.9)
-  expect(closing.at(-1)!.present).toBe(false)
+  expect(present(closing.at(-1)).present).toBe(false)
 })
 
 test("the palette's input stays where it is while the results change", async ({ page }) => {
@@ -176,7 +167,7 @@ test("the palette's input stays where it is while the results change", async ({ 
       palette,
     )
   await still()
-  const top = async () => (await page.locator(palette).boundingBox())!.y
+  const top = async () => present(await page.locator(palette).boundingBox()).y
   const before = await top()
   for (const text of ["s", "h", "zzz"]) {
     await input.pressSequentially(text)
@@ -198,7 +189,7 @@ test("the quick look slides in from the edge and back out before it goes", async
     expect.arrayContaining([`opacity 250 ${curve}`, `translate 250 ${curve}`]),
   )
   expect(closing.some((f) => f.present && f.opacity < 1)).toBe(true)
-  expect(closing.at(-1)!.present).toBe(false)
+  expect(present(closing.at(-1)).present).toBe(false)
 })
 
 const dockShown = '[data-slot="dock"]:not([hidden])'
@@ -228,7 +219,7 @@ test("the dock rises from the bottom and sinks back before it hides", async ({ p
     expect.arrayContaining([`opacity 250 ${curve}`, `translate 250 ${curve}`]),
   )
   expect(closing.some((f) => f.present && f.opacity < 1)).toBe(true)
-  expect(closing.at(-1)!.present).toBe(false)
+  expect(present(closing.at(-1)).present).toBe(false)
 })
 
 test("a popover and a disclosure move on the popup and collapse timings", async ({ page }) => {
@@ -242,7 +233,7 @@ test("a popover and a disclosure move on the popup and collapse timings", async 
   )
   const closing = await frames(page, popover, () => page.keyboard.press("Escape"))
   expect(timings(closing)).toEqual(expect.arrayContaining([`opacity 150 ${curve}`]))
-  expect(closing.at(-1)!.present).toBe(false)
+  expect(present(closing.at(-1)).present).toBe(false)
 
   await page.goto(`${project}/services/Deployment/${failing}`)
   const trigger = page.locator('[data-slot="collapsible-trigger"]').first()
@@ -281,29 +272,11 @@ test("a tab swaps its panel with a quick fade, not a page move", async ({ page }
   expect(timings(swapped)).toEqual(expect.arrayContaining([`opacity 150 ${curve}`]))
 })
 
-test("the service's menu opens on the popup timings", async ({ page }) => {
-  await openService(page)
-  const more = page
-    .locator("main header")
-    .first()
-    .getByRole("button", { name: "More", exact: true })
-  const menu = '[data-slot="menu-content"]'
-  const opening = await frames(page, menu, () => more.click())
-  expect(timings(opening)).toEqual(
-    expect.arrayContaining([`opacity 250 ${curve}`, `scale 250 ${curve}`]),
-  )
-  const closing = await frames(page, menu, () => page.keyboard.press("Escape"))
-  expect(timings(closing)).toEqual(expect.arrayContaining([`opacity 150 ${curve}`]))
-  expect(closing.at(-1)!.present).toBe(false)
-})
-
 test("Home does not shift as it loads", async ({ page }) => {
   await page.addInitScript(() => {
-    const w = window as unknown as { shifted: number }
-    w.shifted = 0
+    window.shifted = 0
     new PerformanceObserver((list) => {
-      for (const entry of list.getEntries())
-        w.shifted += (entry as unknown as { value: number }).value
+      for (const entry of list.getEntries()) window.shifted += (entry as LayoutShift).value
     }).observe({ type: "layout-shift", buffered: true })
   })
   await page.goto("/")
@@ -315,9 +288,7 @@ test("Home does not shift as it loads", async ({ page }) => {
     await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
   })
   // The web font swapping in moves a line of text by a pixel or two, and nothing more.
-  expect(
-    await page.evaluate(() => (window as unknown as { shifted: number }).shifted),
-  ).toBeLessThan(0.001)
+  expect(await page.evaluate(() => window.shifted)).toBeLessThan(0.001)
 })
 
 for (const scheme of ["dark", "light"] as const) {
@@ -329,17 +300,16 @@ for (const scheme of ["dark", "light"] as const) {
     const cdp = await page.context().newCDPSession(page)
     await cdp.send("Emulation.setCPUThrottlingRate", { rate: 4 })
     await page.addInitScript(() => {
-      const w = window as unknown as { backgrounds: string[]; transitions: number }
-      w.backgrounds = []
-      w.transitions = 0
+      window.backgrounds = []
+      window.transitions = 0
       const start = document.startViewTransition?.bind(document)
       if (start)
-        document.startViewTransition = ((update: never) => {
-          w.transitions++
+        document.startViewTransition = ((update?: ViewTransitionUpdateCallback) => {
+          window.transitions++
           return start(update)
         }) as typeof document.startViewTransition
       const tick = () => {
-        if (document.body) w.backgrounds.push(getComputedStyle(document.body).backgroundColor)
+        if (document.body) window.backgrounds.push(getComputedStyle(document.body).backgroundColor)
         if (performance.now() < 3000) requestAnimationFrame(tick)
       }
       requestAnimationFrame(tick)
@@ -348,11 +318,10 @@ for (const scheme of ["dark", "light"] as const) {
     await expect(page.getByRole("list", { name: "Projects" })).toBeVisible()
     await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 })
     const { backgrounds, transitions } = await page.evaluate(() => {
-      const w = window as unknown as { backgrounds: string[]; transitions: number }
-      return { backgrounds: w.backgrounds, transitions: w.transitions }
+      return { backgrounds: window.backgrounds, transitions: window.transitions }
     })
     const light = (color: string) => {
-      const [r, g, b] = color.match(/\d+/g)!.map(Number)
+      const [r, g, b] = present(color.match(/\d+/g)).map(Number)
       return 0.2126 * r + 0.7152 * g + 0.0722 * b > 128
     }
     expect(backgrounds.length).toBeGreaterThan(0)
@@ -379,7 +348,7 @@ test.describe("with reduced motion", () => {
     const closing = await frames(page, palette, () => page.keyboard.press("Escape"))
     expect([...properties(closing)]).toEqual(["opacity"])
     expect(closing.some((f) => f.present && f.opacity < 1)).toBe(true)
-    expect(closing.at(-1)!.present).toBe(false)
+    expect(present(closing.at(-1)).present).toBe(false)
   })
 
   test("the dock only fades, within 150ms, and its close still waits", async ({ page }) => {
@@ -391,7 +360,7 @@ test.describe("with reduced motion", () => {
     expect([...properties(closing)]).toEqual(["opacity"])
     expect(longest(closing)).toBeLessThanOrEqual(150)
     expect(closing.some((f) => f.present && f.opacity < 1)).toBe(true)
-    expect(closing.at(-1)!.present).toBe(false)
+    expect(present(closing.at(-1)).present).toBe(false)
   })
 
   test("the quick look fades without moving, and a disclosure opens at once", async ({ page }) => {
@@ -401,13 +370,13 @@ test.describe("with reduced motion", () => {
     const closing = await frames(page, quickLook, () => page.keyboard.press("Escape"))
     expect([...properties(closing)]).toEqual(["opacity"])
     expect(longest(closing)).toBeLessThanOrEqual(150)
-    expect(closing.at(-1)!.present).toBe(false)
+    expect(present(closing.at(-1)).present).toBe(false)
 
     await page.goto(`${project}/services/Deployment/${failing}`)
     const trigger = page.locator('[data-slot="collapsible-trigger"]').first()
     await expect(trigger).toBeVisible()
     const expanding = await frames(page, '[data-slot="collapsible-content"]', () => trigger.click())
-    expect(expanding.at(-1)!.present).toBe(true)
+    expect(present(expanding.at(-1)).present).toBe(true)
     expect(properties(expanding).size).toBe(0)
   })
 })

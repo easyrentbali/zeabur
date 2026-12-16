@@ -7,7 +7,7 @@
 //! |---|---|---|
 //! | k3s packaged add-on (a `HelmChart` in `kube-system` whose chart is served from `/static/charts/`) | the chart file's name | no: "managed by k3s" |
 //! | k3s packaged manifest (metrics-server on k3s, with no Helm evidence) | not read | no: "managed by k3s" |
-//! | RKE2 packaged chart (a `HelmChart` named `rke2-<name>` with the `rke2.cattle.io/inject-cluster-config` annotation RKE2 puts on its own charts) | the `helm.cattle.io/chart-url` file name | no: "managed by RKE2" |
+//! | RKE2 packaged chart (a `HelmChart` the catalog names for `rke2`, such as `rke2-traefik`, with the `rke2.cattle.io/inject-cluster-config` annotation RKE2 puts on its own charts) | the `helm.cattle.io/chart-url` file name | no: "managed by RKE2" |
 //! | k3s `HelmChart` from a repository | `spec.version` | yes |
 //! | Helm (CLI or any tool that sets the label) | the workloads' `helm.sh/chart` label | yes |
 //! | anything else (plain manifests, operators) | not read | no |
@@ -34,20 +34,23 @@
 
 use std::cmp::Ordering;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use zeabur_catalog_format::common::Distribution;
 use zeabur_kube::ClusterFacts;
 
 use crate::Component;
 
 /// How a component was installed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum InstallSource {
     /// Packaged and upgraded by k3s.
     K3s,
     /// Packaged and upgraded by RKE2.
     Rke2,
+    /// A `HelmChart` Zeabur wrote, which Zeabur can remove.
+    Zeabur,
     /// A k3s `HelmChart` object installing from a chart repository.
     HelmChart,
     /// A Helm release (found by its workloads' `helm.sh/chart` label).
@@ -57,7 +60,7 @@ pub enum InstallSource {
 }
 
 /// The installed version against the tested one. An open set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ComponentUpgrade {
     /// The tested version.
@@ -74,8 +77,26 @@ pub enum ComponentUpgrade {
     Unknown,
 }
 
+/// A configured workload image and its version tag. Digest-only images stay explicitly pinned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeImage {
+    /// Kind/namespace/name of the workload template this reference came from.
+    pub workload: String,
+    /// Container name.
+    pub container: String,
+    /// Full image reference, including any immutable digest.
+    pub image: String,
+    /// Version tag if it is a version; absent for digest-only or unversioned tags.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// image-tag or workload-app-version (the latter only for a single-container workload).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version_source: Option<String>,
+}
+
 /// One installed component.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Installation {
     /// The catalogue component (`traefik`).
@@ -84,12 +105,25 @@ pub struct Installation {
     pub display_name: String,
     /// How it was installed.
     pub source: InstallSource,
+    /// Something of it other than its CRDs is on the cluster. A removal keeps the CRDs, so CRDs
+    /// alone are what is left of a component, not a component that works.
+    pub running: bool,
     /// The installed chart version, when it can be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Configured workload images; separate from chart versions and chart upgrade comparisons.
+    #[serde(default)]
+    pub runtime_images: Vec<RuntimeImage>,
     /// The tool that manages it and upgrades it (`k3s`, `RKE2`): never flagged for an upgrade.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managed_by: Option<String>,
+    /// The packaged `HelmChart` in `kube-system` (`traefik`, `rke2-traefik`). A `HelmChartConfig`
+    /// of the same name changes its values [k3s-helmchartconfig]. Absent when the distribution
+    /// deploys the component as plain manifests, as k3s does with metrics-server.
+    ///
+    /// [k3s-helmchartconfig]: https://github.com/k3s-io/docs/blob/ecbbc13dce8d347cac529d6db585e5f647074edb/docs/add-ons/helm.md#customizing-packaged-components-with-helmchartconfig
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packaged_chart: Option<String>,
     /// The chart version the catalogue tested, when it pins one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tested: Option<String>,
@@ -97,13 +131,21 @@ pub struct Installation {
     /// the version is not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upgrade: Option<ComponentUpgrade>,
+    /// The steps Zeabur has not started, by release name: until none is left, the component is
+    /// not installed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unstarted: Vec<String>,
+    /// Zeabur's own objects for it ([`crate::zeabur`]) are missing or from another Zeabur
+    /// version: its plan writes them again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outdated: bool,
 }
 
 /// Charts k3s packages and upgrades itself, by catalogue id.
 const K3S_PACKAGED: &[&str] = &["traefik", "metrics-server"];
 
 /// `major.minor.patch` of a chart version (`v1.21.2`, `41.7.1`, `41.6.101+up41.6.1`).
-fn semver(text: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn semver(text: &str) -> Option<(u64, u64, u64)> {
     let text = text.trim();
     let text = text.strip_prefix('v').unwrap_or(text);
     let core = text.split(['-', '+']).next()?;
@@ -138,6 +180,61 @@ fn packaged_chart_version(url: &str, name: &str) -> Option<String> {
     (!version.is_empty()).then(|| version.to_owned())
 }
 
+fn image_version(image: &str) -> Option<String> {
+    let reference = image.split('@').next()?;
+    let (_, tag) = reference.rsplit('/').next()?.rsplit_once(':')?;
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    semver(version).map(|_| version.to_owned())
+}
+
+fn runtime_images(component: &Component, facts: &ClusterFacts) -> Vec<RuntimeImage> {
+    let mut images = Vec::new();
+    for workload in &facts.workload_images {
+        let mut labels = workload.template_labels.clone();
+        labels.extend(workload.labels.clone());
+        let matches = component.detection.workloads.iter().any(|m| {
+            crate::workload_kind(m.kind) == Some(workload.kind.as_str())
+                && m.labels
+                    .iter()
+                    .all(|(key, value)| labels.get(key) == Some(value))
+        }) || component.detection.helm_charts.iter().any(|chart| {
+            labels
+                .get("helm.sh/chart")
+                .and_then(|label| label.strip_prefix(chart.as_str()))
+                .is_some_and(|rest| rest.starts_with('-'))
+        }) || ["app.kubernetes.io/name", "app"]
+            .iter()
+            .any(|key| labels.get(*key) == Some(&component.id));
+        if !matches {
+            continue;
+        }
+        for (container, image) in &workload.images {
+            let image_tag = image_version(image);
+            let declared = (workload.images.len() == 1)
+                .then(|| labels.get("app.kubernetes.io/version"))
+                .flatten()
+                .filter(|v| semver(v).is_some())
+                .cloned();
+            let source = if image_tag.is_some() {
+                Some("image-tag".to_owned())
+            } else if declared.is_some() {
+                Some("workload-app-version".to_owned())
+            } else {
+                None
+            };
+            images.push(RuntimeImage {
+                workload: format!("{}/{}/{}", workload.kind, workload.namespace, workload.name),
+                container: container.clone(),
+                image: image.clone(),
+                version: image_tag.or(declared),
+                version_source: source,
+            });
+        }
+    }
+    images.sort_by(|a, b| (&a.workload, &a.container).cmp(&(&b.workload, &b.container)));
+    images
+}
+
 /// The installation of `component`, which detection found; `distribution` is the catalogue's
 /// name for the cluster's distribution.
 #[must_use]
@@ -150,24 +247,43 @@ pub fn installation(
         component: component.id.clone(),
         display_name: component.display_name.clone(),
         source: InstallSource::Other,
+        running: false,
         version: None,
+        runtime_images: runtime_images(component, facts),
         managed_by: None,
+        packaged_chart: None,
         tested: component.tested_version.clone(),
         upgrade: None,
+        unstarted: Vec::new(),
+        outdated: false,
     };
-    for addon in &component.detection.k3s_addons {
-        let name = format!("rke2-{addon}");
+    if let Some(key) =
+        zeabur_catalog_engine::installed::written(&crate::cluster::cluster_facts(facts))
+            .into_iter()
+            .find_map(|(key, id)| (id == component.id).then_some(key))
+    {
+        found.source = InstallSource::Zeabur;
+        found.version = facts.k3s_helm_chart_versions.get(&key).cloned();
+        found.upgrade = found
+            .version
+            .as_deref()
+            .zip(found.tested.as_deref())
+            .map(|(installed, tested)| compare(installed, tested));
+        return found;
+    }
+    for name in component.detection.addons_on(Distribution::Rke2) {
         if let Some(url) = facts
             .rke2_packaged_charts
             .get(&format!("kube-system/{name}"))
         {
             found.source = InstallSource::Rke2;
             found.managed_by = Some("RKE2".to_owned());
-            found.version = packaged_chart_version(url, &name);
+            found.packaged_chart = Some(name.to_owned());
+            found.version = packaged_chart_version(url, name);
             return found;
         }
     }
-    for addon in &component.detection.k3s_addons {
+    for addon in component.detection.addons_on(Distribution::K3s) {
         let key = format!("kube-system/{addon}");
         let Some(chart) = facts.k3s_helm_charts.get(&key) else {
             continue;
@@ -175,6 +291,7 @@ pub fn installation(
         if chart.contains("/static/charts/") {
             found.source = InstallSource::K3s;
             found.managed_by = Some("k3s".to_owned());
+            found.packaged_chart = Some(addon.to_owned());
             found.version = packaged_chart_version(chart, addon);
             return found;
         }
@@ -217,11 +334,137 @@ mod tests {
     use crate::catalogue;
 
     fn component(id: &str) -> Component {
-        catalogue()
-            .unwrap()
+        catalogue(&crate::api::fixture().unwrap())
             .into_iter()
             .find(|c| c.id == id)
             .unwrap()
+    }
+
+    #[test]
+    fn runtime_images_are_separate_from_chart_versions() {
+        let mut facts = ClusterFacts::default();
+        facts.workload_images.push(zeabur_kube::WorkloadImages {
+            kind: "DaemonSet".to_owned(),
+            namespace: "platform-system".to_owned(),
+            name: "erb-traefik".to_owned(),
+            labels: [("helm.sh/chart".to_owned(), "traefik-42.3.0".to_owned())].into(),
+            template_labels: Default::default(),
+            images: [(
+                "traefik".to_owned(),
+                "docker.io/traefik:v3.7.17@sha256:fixture".to_owned(),
+            )]
+            .into(),
+        });
+        let found = installation(&component("traefik"), &facts, Some("k3s"));
+        assert_eq!(found.runtime_images[0].version.as_deref(), Some("3.7.17"));
+        assert_eq!(
+            found.runtime_images[0].workload,
+            "DaemonSet/platform-system/erb-traefik"
+        );
+        assert_ne!(found.runtime_images[0].version, found.version);
+    }
+
+    #[test]
+    fn a_controller_with_only_template_labels_exposes_its_runtime_version() {
+        let mut facts = ClusterFacts::default();
+        facts.workload_images.push(zeabur_kube::WorkloadImages {
+            kind: "Deployment".to_owned(),
+            namespace: "system-upgrade".to_owned(),
+            name: "system-upgrade-controller".to_owned(),
+            template_labels: [(
+                "upgrade.cattle.io/controller".to_owned(),
+                "system-upgrade-controller".to_owned(),
+            )]
+            .into(),
+            images: [(
+                "system-upgrade-controller".to_owned(),
+                "rancher/system-upgrade-controller:v0.21.0@sha256:fixture".to_owned(),
+            )]
+            .into(),
+            ..Default::default()
+        });
+        let found = installation(&component("system-upgrade-controller"), &facts, None);
+        assert_eq!(found.runtime_images.len(), 1);
+        assert_eq!(found.runtime_images[0].version.as_deref(), Some("0.21.0"));
+        assert_eq!(
+            found.runtime_images[0].version_source.as_deref(),
+            Some("image-tag")
+        );
+        assert_eq!(found.version, None);
+        assert_eq!(found.upgrade, None);
+
+        facts.workload_images[0].labels.insert(
+            "upgrade.cattle.io/controller".to_owned(),
+            "another-controller".to_owned(),
+        );
+        assert!(
+            installation(&component("system-upgrade-controller"), &facts, None)
+                .runtime_images
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn raw_controller_versions_do_not_invent_chart_comparisons() {
+        let mut facts = ClusterFacts::default();
+        facts.workload_images.push(zeabur_kube::WorkloadImages {
+            kind: "Deployment".to_owned(),
+            namespace: "cert-manager".to_owned(),
+            name: "cert-manager".to_owned(),
+            labels: [(
+                "app.kubernetes.io/name".to_owned(),
+                "cert-manager".to_owned(),
+            )]
+            .into(),
+            template_labels: Default::default(),
+            images: [(
+                "cert-manager".to_owned(),
+                "quay.io/jetstack/cert-manager-controller:v1.21.3".to_owned(),
+            )]
+            .into(),
+        });
+        let found = installation(&component("cert-manager"), &facts, None);
+        assert_eq!(found.runtime_images[0].version.as_deref(), Some("1.21.3"));
+        assert_eq!(found.version, None);
+        assert_eq!(found.upgrade, None);
+        assert_eq!(image_version("registry.test:5000/app@sha256:fixture"), None);
+        assert_eq!(image_version("app:latest"), None);
+        assert_eq!(
+            image_version("app:v1.2.3-rc.1").as_deref(),
+            Some("1.2.3-rc.1")
+        );
+    }
+
+    #[test]
+    fn a_digest_only_single_controller_exposes_its_declared_version_source() {
+        let mut facts = ClusterFacts::default();
+        facts.workload_images.push(zeabur_kube::WorkloadImages {
+            kind: "DaemonSet".to_owned(),
+            namespace: "platform".to_owned(),
+            name: "traefik".to_owned(),
+            labels: [
+                ("app.kubernetes.io/name".to_owned(), "traefik".to_owned()),
+                ("app.kubernetes.io/version".to_owned(), "3.7.17".to_owned()),
+            ]
+            .into(),
+            template_labels: Default::default(),
+            images: [("traefik".to_owned(), "traefik@sha256:fixture".to_owned())].into(),
+        });
+        let found = installation(&component("traefik"), &facts, None);
+        assert_eq!(found.runtime_images[0].version.as_deref(), Some("3.7.17"));
+        assert_eq!(
+            found.runtime_images[0].version_source.as_deref(),
+            Some("workload-app-version")
+        );
+        facts.workload_images[0]
+            .images
+            .insert("sidecar".to_owned(), "proxy@sha256:fixture".to_owned());
+        assert!(
+            installation(&component("traefik"), &facts, None)
+                .runtime_images
+                .iter()
+                .all(|image| image.version.is_none())
+        );
     }
 
     #[test]
@@ -249,9 +492,41 @@ mod tests {
         assert_eq!(found.managed_by.as_deref(), Some("k3s"));
         assert_eq!(found.version.as_deref(), Some("41.6.101+up41.6.1"));
         assert_eq!(found.upgrade, None);
+        assert_eq!(found.packaged_chart.as_deref(), Some("traefik"));
         let metrics = installation(&component("metrics-server"), &facts, Some("k3s"));
         assert_eq!(metrics.managed_by.as_deref(), Some("k3s"));
+        assert_eq!(metrics.packaged_chart, None);
         assert_eq!(metrics.upgrade, None);
+    }
+
+    #[test]
+    fn a_chart_zeabur_wrote_is_zeaburs_whatever_else_detection_finds() {
+        let mut facts = ClusterFacts::default();
+        facts.crds.insert("certificates.cert-manager.io".to_owned());
+        let found = installation(&component("cert-manager"), &facts, Some("k3s"));
+        assert_eq!(found.source, InstallSource::Other);
+
+        let key = "kube-system/cert-manager".to_owned();
+        facts.k3s_helm_chart_labels.insert(
+            key.clone(),
+            [
+                (
+                    zeabur_catalog_engine::objects::MANAGED_BY.to_owned(),
+                    "zeabur".to_owned(),
+                ),
+                (
+                    zeabur_catalog_engine::objects::COMPONENT.to_owned(),
+                    "cert-manager".to_owned(),
+                ),
+            ]
+            .into(),
+        );
+        facts
+            .k3s_helm_chart_versions
+            .insert(key, "v1.21.3".to_owned());
+        let found = installation(&component("cert-manager"), &facts, Some("k3s"));
+        assert_eq!(found.source, InstallSource::Zeabur);
+        assert_eq!(found.version.as_deref(), Some("v1.21.3"));
     }
 
     #[test]
@@ -281,8 +556,13 @@ mod tests {
         assert_eq!(traefik.managed_by.as_deref(), Some("RKE2"));
         assert_eq!(traefik.version.as_deref(), Some("39.0.501+up39.0.5"));
         assert_eq!(traefik.upgrade, None);
+        assert_eq!(traefik.packaged_chart.as_deref(), Some("rke2-traefik"));
         let metrics = installation(&component("metrics-server"), &facts, Some("rke2"));
         assert_eq!(metrics.source, InstallSource::Rke2);
+        assert_eq!(
+            metrics.packaged_chart.as_deref(),
+            Some("rke2-metrics-server")
+        );
         assert_eq!(metrics.version, None);
         assert_eq!(metrics.upgrade, None);
     }
@@ -295,7 +575,7 @@ mod tests {
             .insert("kube-system/traefik".to_owned(), "traefik".to_owned());
         facts
             .k3s_helm_chart_versions
-            .insert("kube-system/traefik".to_owned(), "42.1.3".to_owned());
+            .insert("kube-system/traefik".to_owned(), "43.0.0".to_owned());
         let found = installation(&component("traefik"), &facts, Some("k3s"));
         assert_eq!(found.source, InstallSource::HelmChart);
         assert_eq!(found.upgrade, Some(ComponentUpgrade::Current));

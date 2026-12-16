@@ -1,9 +1,10 @@
 //! Certificates made for this test run and a loopback HTTPS server, to test which certificates a
 //! client trusts.
 //!
-//! Two unrelated CAs, [`ca_a`] and [`ca_b`], and a leaf for `localhost` and `127.0.0.1` that CA A
-//! signed. Each is valid from an hour ago for a day, so none can expire under a checked-in test.
-//! The server presents the leaf.
+//! Two unrelated CAs, [`ca_a`] and [`ca_b`], and a leaf for `localhost`, `127.0.0.1`,
+//! `registry.test`, `10.43.0.10` and `host.k3d.internal` (the test machine, as a k3d cluster's
+//! nodes reach it) that CA A signed. Each is valid from an hour ago for a day, so none can expire
+//! under a checked-in test. The server presents the leaf.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
@@ -46,8 +47,14 @@ static CERTIFICATES: LazyLock<Certificates> = LazyLock::new(|| {
     let (ca_a, issuer) = ca("Zeabur test CA A");
     let (ca_b, _) = ca("Zeabur test CA B");
 
-    let mut params = CertificateParams::new(["localhost".to_owned(), "127.0.0.1".to_owned()])
-        .expect("leaf names");
+    let mut params = CertificateParams::new([
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "registry.test".to_owned(),
+        "10.43.0.10".to_owned(),
+        "host.k3d.internal".to_owned(),
+    ])
+    .expect("leaf names");
     valid(&mut params);
     params
         .distinguished_name
@@ -83,8 +90,37 @@ pub fn ca_b() -> &'static str {
 /// # Panics
 ///
 /// When the port cannot be bound.
-#[expect(clippy::expect_used, reason = "a test cannot go on without its server")]
 pub async fn serve() -> SocketAddr {
+    serve_answering(|_target| {
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok".to_owned()
+    })
+    .await
+}
+
+/// [`serve`], answering each request with what `answer` makes of its request target, such as
+/// `/file`.
+///
+/// # Panics
+///
+/// When the port cannot be bound.
+pub async fn serve_answering(
+    answer: impl Fn(&str) -> String + Send + Sync + 'static,
+) -> SocketAddr {
+    serve_requests("127.0.0.1:0", move |target, _body| answer(target)).await
+}
+
+/// [`serve_answering`] on `bind`, such as `0.0.0.0:0` for a server a cluster calls, with each
+/// request's body as its `Content-Length` gives it.
+///
+/// # Panics
+///
+/// When the port cannot be bound.
+#[expect(clippy::expect_used, reason = "a test cannot go on without its server")]
+pub async fn serve_requests(
+    bind: &str,
+    answer: impl Fn(&str, &[u8]) -> String + Send + Sync + 'static,
+) -> SocketAddr {
+    let answer = Arc::new(answer);
     let chain = vec![CERTIFICATES.leaf.clone()];
     let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(CERTIFICATES.leaf_key.clone()));
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -96,9 +132,7 @@ pub async fn serve() -> SocketAddr {
     .with_single_cert(chain, key)
     .expect("server config");
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
+    let listener = tokio::net::TcpListener::bind(bind).await.expect("bind");
     let address = listener.local_addr().expect("address");
     tokio::spawn(async move {
         loop {
@@ -106,20 +140,50 @@ pub async fn serve() -> SocketAddr {
                 return;
             };
             let acceptor = acceptor.clone();
+            let answer = Arc::clone(&answer);
             tokio::spawn(async move {
                 let Ok(mut stream) = acceptor.accept(socket).await else {
                     return;
                 };
-                let mut buffer = [0; 1024];
-                let _request: std::io::Result<usize> = stream.read(&mut buffer).await;
-                let _written: std::io::Result<()> = stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
-                    )
-                    .await;
+                let (head, body) = read_request(&mut stream).await;
+                let target = head.split(' ').nth(1).unwrap_or_default();
+                let _written: std::io::Result<()> =
+                    stream.write_all(answer(target, &body).as_bytes()).await;
                 let _closed: std::io::Result<()> = stream.shutdown().await;
             });
         }
     });
     address
+}
+
+/// The head of an HTTP/1.1 request and its body, as long as its `Content-Length` says; what was
+/// read when the client stops sending first.
+async fn read_request(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> (String, Vec<u8>) {
+    let mut read = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        if let Some(end) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(read.get(..end).unwrap_or_default()).into_owned();
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = read.get(end + 4..).unwrap_or_default().to_vec();
+            while body.len() < length {
+                match stream.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => body.extend_from_slice(buffer.get(..n).unwrap_or_default()),
+                }
+            }
+            return (head, body);
+        }
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => {
+                return (String::from_utf8_lossy(&read).into_owned(), Vec::new());
+            }
+            Ok(n) => read.extend_from_slice(buffer.get(..n).unwrap_or_default()),
+        }
+    }
 }

@@ -1,4 +1,12 @@
 #![doc = include_str!("../README.md")]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "tests build JSON fixtures; the non-test build checks production code"
+    )
+)]
 
 /// Conventions of third-party tools: Helm, Argo CD, Flux, operators, Gateway API.
 pub mod adapters;
@@ -8,56 +16,69 @@ mod container;
 mod details;
 mod diagnosis;
 mod gap;
+pub mod gateway;
 mod health;
-mod http_route;
+pub mod http_route;
 pub mod id;
+mod image_updates;
 /// Names, quantities, JSON Patch and the values every layer shares.
 pub mod kernel;
 mod network;
+pub mod placement;
 mod pod_security;
 mod project;
 mod provenance;
+/// Whether a workload or a pod has reached its spec, as kstatus computes it.
+pub mod readiness;
 mod reload;
 mod source;
+pub mod starting;
+pub mod status;
+pub mod table;
 mod trace;
+mod verdict;
 mod workload;
 
-pub use attribution::{Attribution, NamespaceAttribution, Ownership, WorkloadRef};
+pub use attribution::{Attribution, LocalObjectRef, NamespaceAttribution, Ownership, WorkloadRef};
 pub use build_limits::{ProjectBuildLimits, is_build_quantity};
 pub use container::{
     Container, ContainerPort, ContainerResources, EnvVar, ImportedEnv, Mount, MountCategory,
-    PendingRestart, ProbeHandler, ProbeSummary, Probes, Quantities, ReadOnlyReason,
+    PendingRestart, ProbeHandler, ProbeSummary, Probes, ReadOnlyReason,
 };
 pub use details::{DESCRIPTION_MAX, DISPLAY_NAME_MAX, ProjectDetails, ProjectIcon};
 pub use diagnosis::{
-    AffectedService, Diagnosis, DiagnosisKind, Fault, FaultOrigin, Fixer, Incident, IncidentKind,
-    Message,
+    AffectedService, Diagnosis, DiagnosisGroup, DiagnosisKind, Fault, FaultLayer, Fixer, Incident,
+    IncidentKind, Message, Remedy,
 };
-pub use gap::{Citation, Fix, FixKind, Gap, Severity};
-pub use health::{Health, ProjectHealth, ServiceStatus, StatusWord};
-pub use http_route::{
-    BackendRef, GATEWAY_GROUP, HttpRoute, HttpRouteMetadata, HttpRouteRule, HttpRouteSpec,
-    ParentReference, RouteCondition, RouteParentStatus, RouteStatus,
+pub use gap::{Citation, Fix, FixKind, FixValues, Gap, Severity};
+pub use health::{Health, PodCause, ProjectHealth, ServiceStatus, StatusWord};
+pub use http_route::{GATEWAY_GROUP, HttpRouteExt, ParentKey, accepted, forwards};
+pub use image_updates::{
+    ImagePolicy, ImageUpdates, KEEL_ANNOTATIONS, KEEL_FORCE, KEEL_HOURLY, KEEL_MATCH_TAG,
+    KEEL_POLICY, KEEL_POLL, KEEL_POLL_SCHEDULE, KEEL_TRIGGER, UpdateSetting, UpdateWindow, Weekday,
 };
+pub use kernel::quantity::ResourceList;
 pub use network::{
-    Endpoint, InferredFrom, Port, PortProtocol, ProtocolInference, Route, RouteMiddleware,
-    RouteRule, RouteTls,
+    Endpoint, InferredFrom, OpenedPort, Port, PortAddress, PortAddressKind, PortProtocol,
+    ProtocolInference, Route, RouteMiddleware, RouteRule, RouteTls,
 };
 pub use pod_security::{PodSecurityLevel, RunAs};
 pub use project::{
-    Connection, ConnectionEvidence, DataStore, PageServer, Project, Relation, RelationKind,
-    Resource, ResourceKind, Service, WorkloadSelector,
+    Connection, ConnectionEvidence, DataStore, Owner, PageServer, Project, Relation, RelationKind,
+    Resource, ResourceKind, Service, ServiceRole, WorkloadSelector,
 };
 pub use provenance::{Provenance, Tool};
 pub use reload::ConfigReload;
-pub use source::{ObjectRef, Origin, Source, SourceKind};
+pub use source::{Evidence, ObjectRef, ObjectReference, Source, SourceKind};
+pub use status::{AccessReview, Status, StatusCause, StatusDetails};
 pub use trace::{
-    AddressKind, CertificateCheck, CertificateState, DnsState, DomainCheck, Hop, HopStatus,
-    HopStep, RouteTrace,
+    AddressKind, CertificateCheck, DnsRecord, DnsState, DomainCheck, DomainSetup, Hop, HopStatus,
+    HopStep, RouteTrace, is_sslip, reads_as_address,
 };
+pub use verdict::{Headline, ServiceVerdict, Trouble};
 pub use workload::{
-    Classification, ContainerStatusSummary, ContainerTermination, ContainerWaiting, ManagedBy,
-    Phase, PodSummary, Replicas, TaskConcurrency, TaskSchedule, WorkloadKind, WorkloadSummary,
+    Classification, ContainerStatusSummary, ContainerTermination, ContainerWaiting, PodSummary,
+    Replicas, TaskConcurrency, TaskSchedule, WorkloadKind, WorkloadSummary,
 };
 
 /// `skip_serializing_if` helper: a `false` flag is left out, so the wire form only names flags

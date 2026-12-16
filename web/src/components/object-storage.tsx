@@ -4,9 +4,11 @@ import { useState } from "react"
 import WarningIcon from "~icons/ph/warning"
 
 import type { Schemas } from "@/api/client"
-import { objectStorageQuery } from "@/api/queries"
+import { objectStorageQuery, templatesQuery } from "@/api/queries"
 import { ConnectFields, useNewConnections } from "@/components/connect"
-import { NameField, quantity } from "@/components/form-field"
+import { NameField } from "@/components/form-field"
+import { parseQuantity } from "@/lib/amount"
+import { useTyped } from "@/lib/typed"
 import { useGate } from "@/components/gate"
 import { OpenButton } from "@/components/store-detail"
 import { PlanDrawer, ReviewFooter, ReviewForm } from "@/components/plan/plan-drawer"
@@ -15,17 +17,17 @@ import { StatusPill } from "@/components/status"
 import { StorageClassField, StorageSizeField, useStorage } from "@/components/storage-class"
 import { useT } from "@/i18n"
 import { objectStorageLink } from "@/lib/place"
-import { nameProblem, stateHealth } from "@/model/databases"
+import { nameProblem, dbWord } from "@/model/databases"
 import {
   bucketProblem,
   createObjectStorage,
   newObjectStorage,
   pendingObjectStorage,
-  type NewObjectStorage,
   type ObjectStorage,
 } from "@/model/object-storage"
 import { chosenClass } from "@/model/storage"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
+import { isNotInstalled, isRefused } from "@/lib/status"
 
 type Data = Schemas.ProjectObjectStorage
 
@@ -40,10 +42,10 @@ export function ObjectStorageState({
 }) {
   const t = useT()
   return (
-    <StatusPill health={stateHealth[store.state]} size={size}>
-      {store.state === "ready"
-        ? t(`db.state.${store.state}`)
-        : `${t(`db.state.${store.state}`)}${t("common.sep")}${t("db.membersReady", store.ready, store.members)}`}
+    <StatusPill health={store.status.health} size={size}>
+      {store.status.word === "ready"
+        ? t(dbWord(store.status))
+        : `${t(dbWord(store.status))}${t("common.sep")}${t("db.membersReady", store.ready, store.members)}`}
     </StatusPill>
   )
 }
@@ -74,13 +76,13 @@ export function ObjectStorageRow({ project, store }: { project: string; store: O
 /** Why stores cannot be listed or created: no operator, or no right to read them. */
 export function ObjectStorageNotes({ data }: { data: Data }) {
   const t = useT()
-  if (data.state === "refused")
+  if (isRefused(data.error))
     return (
       <p className="border-t border-rule py-2.5 type-meta text-muted-foreground">
         {t("s3.refused")}
       </p>
     )
-  if (data.state !== "not-installed") return null
+  if (!isNotInstalled(data.error)) return null
   return (
     <p className="border-t border-rule py-2.5 type-meta text-muted-foreground">
       {t("s3.noOperator")}
@@ -104,7 +106,7 @@ export function NewObjectStorageButton({
 }) {
   const t = useT()
   const gate = useGate(project, "changeObjectStorage")
-  if (data.state !== "installed") return null
+  if (data.error) return null
   return (
     <OpenButton
       gate={gate}
@@ -131,18 +133,17 @@ export function NewObjectStorageDrawer({
   onClose: () => void
 }) {
   const t = useT()
-  const [form, setForm] = useState<NewObjectStorage>(newObjectStorage)
+  const [form, set] = useTyped(newObjectStorage(useQuery(templatesQuery).data?.items))
   const [bucket, setBucket] = useState("uploads")
   const [tried, setTried] = useState(false)
   const step = usePlanStep(project, onClose)
   const storage = useStorage(project)
-  const set = (patch: Partial<NewObjectStorage>) => setForm((f) => ({ ...f, ...patch }))
   const buckets = bucket ? [bucket] : []
   const full = { ...form, storage: form.storage.trim(), buckets }
   const connections = useNewConnections(project, pendingObjectStorage(full, project))
   const nameIssue = nameProblem(form.name, taken)
   const bucketIssue = bucket ? bucketProblem(bucket, []) : undefined
-  const storageBad = !quantity.test(full.storage)
+  const storageBad = parseQuantity(full.storage) === undefined
   const review = () => {
     setTried(true)
     if (nameIssue || bucketIssue || storageBad || connections.problem) return

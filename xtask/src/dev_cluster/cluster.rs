@@ -1,17 +1,25 @@
 //! The k3d cluster, its Traefik and its DNS.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::time::Duration;
+
+use k8s_openapi::api::core::v1::ConfigMap;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
 use super::{DevCluster, IDENTITY_HOST, ZEABUR_HOST, images, registries};
 use crate::process::wait_for;
 
 pub(crate) const NAME: &str = "zeabur-dev";
 pub(crate) const NODE: &str = "k3d-zeabur-dev-server-0";
+/// The registry k3d starts with the cluster: images are pushed to it from the host
+/// (`127.0.0.1:<port>`) and the node pulls them as `REGISTRY_HOST/<path>`.
+pub(crate) const REGISTRY_CONTAINER: &str = "zeabur-dev-registry";
+pub(crate) const REGISTRY_HOST: &str = "zeabur-dev-registry:5000";
 pub(crate) const AUTHN_VOLUME: &str = "zeabur-dev-authn";
 /// Where the node reads Zeabur Identity's `AuthenticationConfiguration`.
 pub(crate) const AUTHN_DIR: &str = "/etc/rancher/k3s/zeabur-identity";
-const K3S_IMAGE: &str = "rancher/k3s:v1.36.5-k3s1";
+const K3S_IMAGE: &str = "rancher/k3s:v1.37.3-k3s1";
 /// kube-apiserver starts with no issuer.
 const NO_ISSUER: &str = "apiVersion: apiserver.config.k8s.io/v1
 kind: AuthenticationConfiguration
@@ -44,7 +52,9 @@ pub(crate) fn create(dev: &DevCluster) -> Result<(), String> {
             .ok()
             .filter(|image| !image.is_empty())
             .unwrap_or_else(|| K3S_IMAGE.to_owned());
-        // No k3d load balancer: port 443 maps straight onto the server node.
+        // No k3d load balancer: port 443 maps straight onto the server node, on loopback only.
+        // Every client is on this machine (`*.localhost`, or an SSH tunnel to a VM), and a
+        // socket another process holds on port 443 of another address does not stop the bind.
         dev.cmd("k3d")
             .args(["cluster", "create", NAME, "--image", &k3s_image, "--no-lb"])
             .args(["--wait", "--timeout", "300s"])
@@ -52,6 +62,7 @@ pub(crate) fn create(dev: &DevCluster) -> Result<(), String> {
                 "--kubeconfig-update-default=false",
                 "--kubeconfig-switch-context=false",
             ])
+            .args(["--registry-create", REGISTRY_CONTAINER])
             .arg("--registry-config")
             .arg(registries)
             .arg("--volume")
@@ -60,12 +71,25 @@ pub(crate) fn create(dev: &DevCluster) -> Result<(), String> {
             .arg(format!(
                 "--kube-apiserver-arg=authentication-config={AUTHN_DIR}/authn.yaml@server:0"
             ))
-            .args(["--port", "443:443@server:0:direct"])
+            .args(["--port", "127.0.0.1:443:443@server:0:direct"])
             .run()
+            .inspect_err(|_| report_port_443(dev))
             .map_err(|e| format!("creating the cluster: {e}"))?;
     }
     let kubeconfig = dev.cmd("k3d").args(["kubeconfig", "get", NAME]).read()?;
     dev.write("kubeconfig", &kubeconfig).map(drop)
+}
+
+/// Prints the sockets on this machine's port 443 and the containers, since k3d says only that the
+/// port is in use. The processes show where `sudo` needs no password.
+fn report_port_443(dev: &DevCluster) {
+    let ss = ["ss", "-tanpe", "( sport = :443 )"];
+    if dev.cmd("sudo").args(["-n", "true"]).attempt() {
+        dev.cmd("sudo").arg("-n").args(ss).report();
+    } else {
+        dev.cmd(ss[0]).args(&ss[1..]).report();
+    }
+    dev.cmd("docker").args(["ps", "-a"]).report();
 }
 
 pub(crate) fn traefik(dev: &DevCluster) -> Result<(), String> {
@@ -74,7 +98,8 @@ pub(crate) fn traefik(dev: &DevCluster) -> Result<(), String> {
             .args(["-n", "kube-system", "get", "deployment/traefik"])
             .probe()
             .map(drop)
-    })?;
+    })
+    .inspect_err(|_| dev.diagnose("kube-system"))?;
     dev.rollout(
         "kube-system",
         "deployment/traefik",
@@ -88,13 +113,18 @@ pub(crate) fn resolve_hosts(dev: &DevCluster) -> Result<(), String> {
     let rewrite = |host: &str| {
         format!("rewrite name exact {host} traefik.kube-system.svc.cluster.local answer auto\n")
     };
-    let configmap = serde_json::json!({
-        "apiVersion": "v1",
-        "kind": "ConfigMap",
-        "metadata": {"name": "coredns-custom", "namespace": "kube-system"},
-        "data": {"zeabur-dev.override": rewrite(IDENTITY_HOST) + &rewrite(ZEABUR_HOST)},
-    });
-    dev.apply(configmap.to_string())?;
+    dev.apply_object(&ConfigMap {
+        metadata: ObjectMeta {
+            name: Some("coredns-custom".to_owned()),
+            namespace: Some("kube-system".to_owned()),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([(
+            "zeabur-dev.override".to_owned(),
+            rewrite(IDENTITY_HOST) + &rewrite(ZEABUR_HOST),
+        )])),
+        ..ConfigMap::default()
+    })?;
     dev.kubectl()
         .args([
             "-n",
@@ -113,7 +143,8 @@ pub(crate) fn resolve_hosts(dev: &DevCluster) -> Result<(), String> {
         &format!("{IDENTITY_HOST} to resolve in the cluster"),
         Duration::from_secs(120),
         || resolves(dev),
-    )?;
+    )
+    .inspect_err(|_| dev.diagnose("default"))?;
     dev.kubectl()
         .args(["delete", "pod", "dns-check", "--wait"])
         .quiet()
@@ -127,7 +158,7 @@ fn resolves(dev: &DevCluster) -> Result<(), String> {
         .probe()?;
     dev.kubectl()
         .args(["run", "dns-check", "--restart=Never"])
-        .args(["--image", images::BUSYBOX, "--image-pull-policy=Never"])
+        .args(["--image", images::BUSYBOX])
         .args(["--", "nslookup", IDENTITY_HOST])
         .probe()?;
     dev.kubectl()

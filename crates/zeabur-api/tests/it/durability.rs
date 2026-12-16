@@ -26,6 +26,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: Vec::new(),
+                ..Identity::default()
             },
             namespaces: vec![namespace],
             objects: BTreeMap::from([(
@@ -50,9 +51,10 @@ mod tests {
         assert_eq!(gap["message"]["key"], "gap.ephemeralData.none");
         assert_eq!(
             gap["fix"],
-            json!({"kind": "plan", "id": "storage.addVolume", "params": {
-                "service": "projects/shop/services/deployment/db", "container": "mysql",
-                "mountPath": "/var/lib/mysql"}})
+            json!({"kind": "plan", "id": "storage.addVolume",
+                "workload": {"kind": "Deployment", "name": "db"},
+                "values": {"type": "volume", "container": "mysql",
+                    "mountPath": "/var/lib/mysql", "size": "1Gi"}})
         );
     }
 }

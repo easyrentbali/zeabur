@@ -23,11 +23,10 @@
 //! Such a pod is refused by the `baseline` and `restricted` Pod Security Standards [k8s-pss], so
 //! it goes in a namespace of its own, [`NAMESPACE`], whose `enforce` level is `privileged`
 //! [k8s-psa-labels]. Whoever may create pods there, or run commands in them, is root on every
-//! node, so the namespace is never a project and no member role is bound in it. [`exposures`]
-//! finds the RBAC bindings that let anyone but cluster administrators and Kubernetes' own
-//! components do either [k8s-rbac]; a plan is refused while there is one. Its labels name the
-//! node and, as a [`person_key`], who opened it ([`is_opened_by`]); the full user name is an
-//! annotation.
+//! node, so the namespace is never a project and no member role is bound in it. Zeabur reads no
+//! other bindings: a subject that may run commands in pods of every namespace [k8s-rbac] can enter
+//! it too. The pod's labels name the node and, as a [`person_key`], who opened it
+//! ([`is_opened_by`]); the full user name is an annotation.
 //!
 //! Opening one also records an `events.k8s.io/v1` Event about the node [k8s-event], so
 //! `kubectl describe node` shows who opened a shell on it and when.
@@ -53,10 +52,21 @@
 //! [k8s-rbac]: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
 //! [k8s-event]: https://kubernetes.io/docs/reference/kubernetes-api/cluster-resources/event-v1/
 
+use std::collections::BTreeMap;
+
+use k8s_openapi::api::core::v1::{
+    Container, Namespace, ObjectReference, Pod, PodSpec, ResourceRequirements, SecurityContext,
+    Toleration,
+};
+use k8s_openapi::api::events::v1::Event;
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta};
+use k8s_openapi::jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use zeabur_model::kernel::digest::{hex, sha256};
 use zeabur_model::kernel::names::FIELD_MANAGER;
 
+use crate::json::value_of;
 pub use crate::terminal::person_key;
 
 /// The namespace node shells go in; never a project.
@@ -88,7 +98,9 @@ pub const EVENT_NAMESPACE: &str = "default";
 /// The Event's `reason`.
 pub const EVENT_REASON: &str = "NodeShellOpened";
 /// The login shell a session runs on the host: `bash` where the host has it.
-pub const SHELL: &str = "exec bash -l 2>/dev/null || exec sh -l";
+///
+/// A failed `exec` ends a non-interactive `sh`, so the shell checks for `bash` first.
+pub const SHELL: &str = "command -v bash >/dev/null 2>&1 && exec bash -l; exec sh -l";
 /// The container's command, run as `sh -c WATCH node-shell <pod> <first> <proc> <interval>`.
 ///
 /// It waits up to `$2` seconds for a process whose environment under `$3` holds the pod's
@@ -184,160 +196,181 @@ fn watch_command(pod: &str, proc: &str, interval: u32) -> Vec<String> {
 
 /// The node shell pod `request` describes, as it is created.
 #[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "write bodies and JSON Patch operations are raw JSON"
+)]
 pub fn pod_body(request: &NodeShell<'_>) -> Value {
-    json!({
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {
-            "name": pod_name(request),
-            "namespace": NAMESPACE,
-            "labels": {
-                "app.kubernetes.io/name": PREFIX.trim_end_matches('-'),
-                "app.kubernetes.io/managed-by": FIELD_MANAGER,
-                LABEL: "true",
-                NODE_LABEL: label_value(request.node),
-                PERSON_LABEL: person_key(request.person),
-            },
-            "annotations": {
-                PERSON_ANNOTATION: request.person,
-            },
+    let pod = pod_name(request);
+    value_of(&Pod {
+        metadata: ObjectMeta {
+            name: Some(pod.clone()),
+            namespace: Some(NAMESPACE.to_owned()),
+            labels: Some(BTreeMap::from([
+                (
+                    "app.kubernetes.io/name".to_owned(),
+                    PREFIX.trim_end_matches('-').to_owned(),
+                ),
+                (
+                    "app.kubernetes.io/managed-by".to_owned(),
+                    FIELD_MANAGER.to_owned(),
+                ),
+                (LABEL.to_owned(), "true".to_owned()),
+                (NODE_LABEL.to_owned(), label_value(request.node)),
+                (PERSON_LABEL.to_owned(), person_key(request.person)),
+            ])),
+            annotations: Some(BTreeMap::from([(
+                PERSON_ANNOTATION.to_owned(),
+                request.person.to_owned(),
+            )])),
+            ..ObjectMeta::default()
         },
-        "spec": {
-            "nodeName": request.node,
-            "hostPID": true,
-            "hostNetwork": true,
-            "hostIPC": true,
-            "dnsPolicy": "ClusterFirstWithHostNet",
-            "tolerations": [{"operator": "Exists"}],
-            "restartPolicy": "Never",
-            "activeDeadlineSeconds": DEADLINE_SECONDS,
-            "terminationGracePeriodSeconds": 5,
-            "automountServiceAccountToken": false,
-            "enableServiceLinks": false,
-            "containers": [{
-                "name": CONTAINER,
-                "image": request.image,
-                "imagePullPolicy": "IfNotPresent",
-                "command": watch_command(&pod_name(request), "/proc", WATCH_INTERVAL_SECONDS),
-                "securityContext": {"privileged": true},
-                "resources": {"requests": {"cpu": "10m", "memory": "16Mi"}},
+        spec: Some(PodSpec {
+            node_name: Some(request.node.to_owned()),
+            host_pid: Some(true),
+            host_network: Some(true),
+            host_ipc: Some(true),
+            dns_policy: Some("ClusterFirstWithHostNet".to_owned()),
+            tolerations: Some(vec![Toleration {
+                operator: Some("Exists".to_owned()),
+                ..Toleration::default()
+            }]),
+            restart_policy: Some("Never".to_owned()),
+            active_deadline_seconds: Some(DEADLINE_SECONDS),
+            termination_grace_period_seconds: Some(5),
+            automount_service_account_token: Some(false),
+            enable_service_links: Some(false),
+            containers: vec![Container {
+                name: CONTAINER.to_owned(),
+                image: Some(request.image.to_owned()),
+                image_pull_policy: Some("IfNotPresent".to_owned()),
+                command: Some(watch_command(&pod, "/proc", WATCH_INTERVAL_SECONDS)),
+                security_context: Some(SecurityContext {
+                    privileged: Some(true),
+                    ..SecurityContext::default()
+                }),
+                resources: Some(ResourceRequirements {
+                    requests: Some(BTreeMap::from([
+                        ("cpu".to_owned(), Quantity("10m".to_owned())),
+                        ("memory".to_owned(), Quantity("16Mi".to_owned())),
+                    ])),
+                    ..ResourceRequirements::default()
+                }),
+                ..Container::default()
             }],
-        },
+            ..PodSpec::default()
+        }),
+        ..Pod::default()
     })
 }
 
 /// The namespace node shells go in, as it is created.
 #[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "write bodies and JSON Patch operations are raw JSON"
+)]
 pub fn namespace_body() -> Value {
-    json!({
-        "apiVersion": "v1",
-        "kind": "Namespace",
-        "metadata": {
-            "name": NAMESPACE,
-            "labels": {
-                "app.kubernetes.io/managed-by": FIELD_MANAGER,
-                ENFORCE: PRIVILEGED,
-            },
+    value_of(&Namespace {
+        metadata: ObjectMeta {
+            name: Some(NAMESPACE.to_owned()),
+            labels: Some(BTreeMap::from([
+                (
+                    "app.kubernetes.io/managed-by".to_owned(),
+                    FIELD_MANAGER.to_owned(),
+                ),
+                (ENFORCE.to_owned(), PRIVILEGED.to_owned()),
+            ])),
+            ..ObjectMeta::default()
         },
+        ..Namespace::default()
     })
 }
 
 /// The JSON Patch that lets privileged pods into `namespace`, and the namespace as it will be;
 /// `None` when they are let in already.
 #[must_use]
-pub fn namespace_patch(namespace: &Value) -> Option<(Vec<Value>, Value)> {
-    let labels = namespace.pointer("/metadata/labels");
-    if labels.and_then(|l| l.get(ENFORCE)).and_then(Value::as_str) == Some(PRIVILEGED) {
+#[expect(
+    clippy::disallowed_types,
+    reason = "write bodies and JSON Patch operations are raw JSON"
+)]
+pub fn namespace_patch(namespace: &Namespace) -> Option<(Vec<Value>, Value)> {
+    let labels = namespace.metadata.labels.as_ref();
+    if labels.and_then(|l| l.get(ENFORCE)).map(String::as_str) == Some(PRIVILEGED) {
         return None;
     }
     let mut operations = Vec::new();
-    if let Some(version) = namespace
-        .pointer("/metadata/resourceVersion")
-        .and_then(Value::as_str)
-    {
+    if let Some(version) = &namespace.metadata.resource_version {
         operations
             .push(json!({"op": "test", "path": "/metadata/resourceVersion", "value": version}));
     }
-    let mut after = namespace.clone();
-    if labels.and_then(Value::as_object).is_some() {
+    if labels.is_some() {
         operations.push(json!({"op": "add", "path": "/metadata/labels/pod-security.kubernetes.io~1enforce", "value": PRIVILEGED}));
-        if let Some(labels) = after
-            .pointer_mut("/metadata/labels")
-            .and_then(Value::as_object_mut)
-        {
-            labels.insert(ENFORCE.to_owned(), json!(PRIVILEGED));
-        }
     } else {
         let labels = json!({ENFORCE: PRIVILEGED});
         operations.push(json!({"op": "add", "path": "/metadata/labels", "value": labels}));
-        if let Some(metadata) = after.get_mut("metadata").and_then(Value::as_object_mut) {
-            metadata.insert("labels".to_owned(), labels);
-        }
     }
-    Some((operations, after))
+    let mut after = namespace.clone();
+    after
+        .metadata
+        .labels
+        .get_or_insert_default()
+        .insert(ENFORCE.to_owned(), PRIVILEGED.to_owned());
+    Some((operations, value_of(&after)))
 }
 
-/// The Event that records `request`'s shell on its node, opened `at` (RFC 3339).
+/// The Event that records `request`'s shell on its node, opened `at` (RFC 3339). An `at` that is
+/// not a time leaves `eventTime` out, which kube-apiserver refuses.
 #[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "write bodies and JSON Patch operations are raw JSON"
+)]
 pub fn event_body(request: &NodeShell<'_>, at: &str) -> Value {
     let pod = pod_name(request);
-    let mut regarding = json!({"apiVersion": "v1", "kind": "Node", "name": request.node});
-    if let (Some(uid), Some(object)) = (request.node_uid, regarding.as_object_mut()) {
-        object.insert("uid".to_owned(), json!(uid));
-    }
-    json!({
-        "apiVersion": "events.k8s.io/v1",
-        "kind": "Event",
-        "metadata": {
-            "name": pod,
-            "namespace": EVENT_NAMESPACE,
-            "labels": {LABEL: "true"},
+    value_of(&Event {
+        metadata: ObjectMeta {
+            name: Some(pod.clone()),
+            namespace: Some(EVENT_NAMESPACE.to_owned()),
+            labels: Some(BTreeMap::from([(LABEL.to_owned(), "true".to_owned())])),
+            ..ObjectMeta::default()
         },
-        "eventTime": micro_time(at),
-        "reportingController": "zeabur.com/node-shell",
-        "reportingInstance": FIELD_MANAGER,
-        "action": "OpenShell",
-        "reason": EVENT_REASON,
-        "type": "Normal",
-        "regarding": regarding,
-        "related": {"apiVersion": "v1", "kind": "Pod", "namespace": NAMESPACE, "name": pod},
-        "note": format!(
+        event_time: at.parse().ok().map(MicroTime),
+        reporting_controller: Some("zeabur.com/node-shell".to_owned()),
+        reporting_instance: Some(FIELD_MANAGER.to_owned()),
+        action: Some("OpenShell".to_owned()),
+        reason: Some(EVENT_REASON.to_owned()),
+        type_: Some("Normal".to_owned()),
+        regarding: Some(ObjectReference {
+            api_version: Some("v1".to_owned()),
+            kind: Some("Node".to_owned()),
+            name: Some(request.node.to_owned()),
+            uid: request.node_uid.map(str::to_owned),
+            ..ObjectReference::default()
+        }),
+        related: Some(ObjectReference {
+            api_version: Some("v1".to_owned()),
+            kind: Some("Pod".to_owned()),
+            namespace: Some(NAMESPACE.to_owned()),
+            name: Some(pod.clone()),
+            ..ObjectReference::default()
+        }),
+        note: Some(format!(
             "{} opened a root shell on this node in pod {NAMESPACE}/{pod}.",
             request.person
-        ),
+        )),
+        ..Event::default()
     })
-}
-
-/// An RFC 3339 time in UTC with exactly six fractional digits, as `eventTime` (a `MicroTime`)
-/// takes it.
-fn micro_time(at: &str) -> String {
-    let Some(base) = at.strip_suffix('Z') else {
-        return at.to_owned();
-    };
-    let (seconds, fraction) = base.split_once('.').unwrap_or((base, ""));
-    let digits: String = fraction
-        .chars()
-        .chain(std::iter::repeat('0'))
-        .take(6)
-        .collect();
-    format!("{seconds}.{digits}Z")
-}
-
-/// The `kubectl` command that opens the same shell.
-#[must_use]
-pub fn kubectl_command(node: &str, image: &str) -> String {
-    format!(
-        "kubectl debug node/{node} --namespace {NAMESPACE} -it --profile=sysadmin --image={image} \
-         -- nsenter -t 1 -m -u -i -n -p -- sh -c '{SHELL}'"
-    )
 }
 
 /// Whether `pod` is a node shell pod of Zeabur's.
 #[must_use]
-pub fn is_node_shell(pod: &Value) -> bool {
-    pod.pointer("/metadata/labels")
+pub fn is_node_shell(pod: &Pod) -> bool {
+    pod.metadata
+        .labels
+        .as_ref()
         .and_then(|l| l.get(LABEL))
-        .and_then(Value::as_str)
+        .map(String::as_str)
         == Some("true")
 }
 
@@ -346,16 +379,17 @@ pub fn is_node_shell(pod: &Value) -> bool {
 /// One terminal per shell: closing a terminal deletes the pod, which would end any other. The
 /// patch tests the pod's `resourceVersion`, so of two terminals entering at once only one wins.
 #[must_use]
-pub fn claim(pod: &Value, at: &str) -> Option<Vec<Value>> {
-    let annotations = pod.pointer("/metadata/annotations");
-    if annotations
-        .and_then(|a| a.get(SESSION_ANNOTATION))
-        .is_some()
-    {
+#[expect(
+    clippy::disallowed_types,
+    reason = "write bodies and JSON Patch operations are raw JSON"
+)]
+pub fn claim(pod: &Pod, at: &str) -> Option<Vec<Value>> {
+    let annotations = pod.metadata.annotations.as_ref();
+    if annotations.is_some_and(|a| a.contains_key(SESSION_ANNOTATION)) {
         return None;
     }
     let mut operations = Vec::new();
-    if let Some(version) = pod.pointer("/metadata/resourceVersion") {
+    if let Some(version) = &pod.metadata.resource_version {
         operations
             .push(json!({"op": "test", "path": "/metadata/resourceVersion", "value": version}));
     }
@@ -372,12 +406,14 @@ pub fn claim(pod: &Value, at: &str) -> Option<Vec<Value>> {
 
 /// Whether `pod` is a node shell pod `username` opened.
 #[must_use]
-pub fn is_opened_by(pod: &Value, username: &str) -> bool {
+pub fn is_opened_by(pod: &Pod, username: &str) -> bool {
     is_node_shell(pod)
         && pod
-            .pointer("/metadata/labels")
+            .metadata
+            .labels
+            .as_ref()
             .and_then(|l| l.get(PERSON_LABEL))
-            .and_then(Value::as_str)
+            .map(String::as_str)
             == Some(person_key(username).as_str())
 }
 
@@ -409,49 +445,42 @@ pub struct ShellPod {
     pub node: String,
     /// Who opened it.
     pub person: Option<String>,
-    /// When it was created, RFC 3339.
-    pub created_at: Option<String>,
-    /// When its deadline stops it, RFC 3339: from its start, or its creation until then.
-    pub stops_at: Option<String>,
+    /// When it was created.
+    pub created_at: Option<Timestamp>,
+    /// When its deadline stops it: from its start, or its creation until then.
+    pub stops_at: Option<Timestamp>,
     /// How it is doing.
     pub state: ShellState,
 }
 
-fn text(object: &Value, path: &str) -> Option<String> {
-    object
-        .pointer(path)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
-fn state_of(pod: &Value) -> ShellState {
-    let container = pod
-        .pointer("/status/containerStatuses")
-        .and_then(Value::as_array)
-        .and_then(|list| {
-            list.iter()
-                .find(|c| c.get("name").and_then(Value::as_str) == Some(CONTAINER))
+fn state_of(pod: &Pod) -> ShellState {
+    let status = pod.status.as_ref();
+    let container = status
+        .iter()
+        .flat_map(|s| s.container_statuses.iter().flatten())
+        .find(|c| c.name == CONTAINER);
+    let state = container.and_then(|c| c.state.as_ref());
+    let phase = status.and_then(|s| s.phase.as_deref());
+    if pod.metadata.deletion_timestamp.is_some() || matches!(phase, Some("Succeeded" | "Failed")) {
+        let reason = status.and_then(|s| s.reason.clone()).or_else(|| {
+            state
+                .and_then(|s| s.terminated.as_ref())
+                .and_then(|t| t.reason.clone())
         });
-    let phase = pod.pointer("/status/phase").and_then(Value::as_str);
-    if pod.pointer("/metadata/deletionTimestamp").is_some()
-        || matches!(phase, Some("Succeeded" | "Failed"))
-    {
-        let reason = text(pod, "/status/reason")
-            .or_else(|| container.and_then(|c| text(c, "/state/terminated/reason")));
         return ShellState::Ended { reason };
     }
-    if let Some(container) = container {
-        if container.pointer("/state/running").is_some() {
+    if let Some(state) = state {
+        if state.running.is_some() {
             return ShellState::Running;
         }
-        if container.pointer("/state/terminated").is_some() {
+        if let Some(terminated) = &state.terminated {
             return ShellState::Ended {
-                reason: text(container, "/state/terminated/reason"),
+                reason: terminated.reason.clone(),
             };
         }
         return ShellState::Starting {
-            reason: text(container, "/state/waiting/reason"),
-            message: text(container, "/state/waiting/message"),
+            reason: state.waiting.as_ref().and_then(|w| w.reason.clone()),
+            message: state.waiting.as_ref().and_then(|w| w.message.clone()),
         };
     }
     ShellState::Starting {
@@ -460,271 +489,49 @@ fn state_of(pod: &Value) -> ShellState {
     }
 }
 
-/// `at` plus `seconds`, RFC 3339 in UTC; `None` when `at` is not a time.
-fn after(at: &str, seconds: i64) -> Option<String> {
-    let at: k8s_openapi::jiff::Timestamp = at.parse().ok()?;
-    at.checked_add(k8s_openapi::jiff::SignedDuration::from_secs(seconds))
-        .ok()
-        .map(|t| t.to_string())
-}
-
 /// The node shell pods among `pods`, oldest first.
 #[must_use]
-pub fn shells(pods: &[Value]) -> Vec<ShellPod> {
+pub fn shells(pods: &[Pod]) -> Vec<ShellPod> {
     let mut found: Vec<ShellPod> = pods
         .iter()
         .filter(|p| is_node_shell(p))
         .filter_map(|pod| {
-            let created_at = text(pod, "/metadata/creationTimestamp");
-            let deadline = pod
-                .pointer("/spec/activeDeadlineSeconds")
-                .and_then(Value::as_i64)
+            let created_at = pod.metadata.creation_timestamp.as_ref().map(|t| t.0);
+            let spec = pod.spec.as_ref();
+            let deadline = spec
+                .and_then(|s| s.active_deadline_seconds)
                 .unwrap_or(DEADLINE_SECONDS);
-            let stops_at = text(pod, "/status/startTime")
-                .or_else(|| created_at.clone())
-                .and_then(|at| after(&at, deadline));
+            let started_at = pod
+                .status
+                .as_ref()
+                .and_then(|s| s.start_time.as_ref())
+                .map(|t| t.0);
+            let stops_at = started_at
+                .or(created_at)
+                .and_then(|at| at.checked_add(SignedDuration::from_secs(deadline)).ok());
             Some(ShellPod {
-                name: text(pod, "/metadata/name")?,
-                node: text(pod, "/spec/nodeName")?,
+                name: pod.metadata.name.clone()?,
+                node: spec?.node_name.clone()?,
                 person: pod
-                    .pointer("/metadata/annotations")
+                    .metadata
+                    .annotations
+                    .as_ref()
                     .and_then(|a| a.get(PERSON_ANNOTATION))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                    .cloned(),
                 created_at,
                 stops_at,
                 state: state_of(pod),
             })
         })
         .collect();
-    found.sort_by(|a, b| (&a.created_at, &a.name).cmp(&(&b.created_at, &b.name)));
-    found
-}
-
-/// Someone an RBAC binding lets create pods in a namespace, or run commands in them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Subject {
-    /// `User`, `Group` or `ServiceAccount`.
-    pub kind: String,
-    /// Its name.
-    pub name: String,
-    /// A service account's namespace.
-    pub namespace: Option<String>,
-}
-
-/// A binding that lets someone other than cluster administrators and Kubernetes' own components
-/// into node shells, or into a cluster tools pod.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Exposure {
-    /// `RoleBinding` (in the namespace) or `ClusterRoleBinding`.
-    pub kind: String,
-    /// Its name.
-    pub name: String,
-    /// The role it binds, as `Role/name` or `ClusterRole/name`.
-    pub role: String,
-    /// What the role grants of what matters: `create pods` (in the namespace only), and `create`
-    /// or `get` on `pods/exec` and `pods/attach`.
-    pub rights: Vec<String>,
-    /// Who it lets in.
-    pub subjects: Vec<Subject>,
-}
-
-fn strings<'a>(rule: &'a Value, field: &str) -> Vec<&'a str> {
-    rule.get(field)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect()
-}
-
-/// What `rules` grant of creating pods and running commands in them, in the core group.
-/// `get` counts: before Kubernetes 1.31 it is enough for a WebSocket exec or attach.
-fn rights_of(rules: &[Value]) -> Vec<String> {
-    let mut rights = Vec::new();
-    for rule in rules {
-        let groups = strings(rule, "apiGroups");
-        if !groups.iter().any(|g| matches!(*g, "" | "*")) {
-            continue;
-        }
-        let verbs = strings(rule, "verbs");
-        let resources = strings(rule, "resources");
-        let verb = |v: &str| verbs.iter().any(|x| *x == v || *x == "*");
-        let pods = resources.iter().any(|r| matches!(*r, "pods" | "*"));
-        let exec = resources
-            .iter()
-            .any(|r| matches!(*r, "pods/exec" | "pods/*" | "*/exec" | "*"));
-        let attach = resources
-            .iter()
-            .any(|r| matches!(*r, "pods/attach" | "pods/*" | "*/attach" | "*"));
-        for (granted, right) in [
-            (pods && verb("create"), "create pods"),
-            (exec && verb("create"), "create pods/exec"),
-            (exec && verb("get"), "get pods/exec"),
-            (attach && verb("create"), "create pods/attach"),
-            (attach && verb("get"), "get pods/attach"),
-        ] {
-            if granted && !rights.iter().any(|r| r == right) {
-                rights.push(right.to_owned());
-            }
-        }
-    }
-    rights.sort();
-    rights
-}
-
-/// Whether `subject` is Kubernetes' own: a component's user (`system:kube-controller-manager`), a
-/// service account in `kube-system`, or the groups of nodes and of `cluster-admin`'s own
-/// (`system:masters`). Broad groups (`system:authenticated`, `system:serviceaccounts`) are not.
-fn is_kubernetes_own(subject: &Value) -> bool {
-    let name = subject
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    match subject.get("kind").and_then(Value::as_str) {
-        Some("User") => {
-            name.starts_with("system:")
-                && name != "system:anonymous"
-                && !name.starts_with("system:serviceaccount:")
-        }
-        Some("Group") => matches!(name, "system:masters" | "system:nodes"),
-        Some("ServiceAccount") => {
-            subject.get("namespace").and_then(Value::as_str) == Some("kube-system")
-        }
-        _ => false,
-    }
-}
-
-/// Whether `subject` is the user named `username`.
-fn is_user(subject: &Value, username: Option<&str>) -> bool {
-    let Some(username) = username else {
-        return false;
-    };
-    let name = subject
-        .get("name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    match subject.get("kind").and_then(Value::as_str) {
-        Some("User") => name == username,
-        Some("ServiceAccount") => subject
-            .get("namespace")
-            .and_then(Value::as_str)
-            .is_some_and(|namespace| {
-                username == format!("system:serviceaccount:{namespace}:{name}")
-            }),
-        _ => false,
-    }
-}
-
-fn find<'a>(
-    objects: &'a [Value],
-    kind: &str,
-    namespace: Option<&str>,
-    name: &str,
-) -> Option<&'a Value> {
-    objects.iter().find(|o| {
-        o.get("kind").and_then(Value::as_str) == Some(kind)
-            && o.pointer("/metadata/name").and_then(Value::as_str) == Some(name)
-            && o.pointer("/metadata/namespace").and_then(Value::as_str) == namespace
-    })
-}
-
-/// The bindings that let anyone but cluster administrators and Kubernetes' own components into
-/// the pods of `pods_in`.
-///
-/// That is [`NAMESPACE`]'s node shells, or a cluster tools pod, which holds an administrator's
-/// credential.
-///
-/// `bindings` are the `RoleBindings` of `pods_in` and every `ClusterRoleBinding`, `roles` the
-/// namespace's `Roles` and every `ClusterRole`. A binding counts when its role lets its subjects
-/// exec or attach into pods, or, bound in `pods_in`, create pods there. Bindings to
-/// `cluster-admin` are left out: their subjects are cluster administrators.
-///
-/// Cluster-wide `create pods` is not counted: whoever holds it can already run a privileged pod
-/// in `kube-system` or any other privileged namespace, so a node shell adds nothing. That is the
-/// residual risk: such a subject (a provisioner, a CI runner) is as good as node root anyway.
-#[must_use]
-pub fn exposures(pods_in: &str, bindings: &[Value], roles: &[Value]) -> Vec<Exposure> {
-    exposures_except(pods_in, bindings, roles, None)
-}
-
-/// [`exposures`], leaving out the subject whose user name is `trusted`: Zeabur's own service
-/// account in the terminal namespace (`system:serviceaccount:<namespace>:<name>`).
-#[must_use]
-pub fn exposures_except(
-    pods_in: &str,
-    bindings: &[Value],
-    roles: &[Value],
-    trusted: Option<&str>,
-) -> Vec<Exposure> {
-    let mut found = Vec::new();
-    for binding in bindings {
-        let kind = binding
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let namespace = binding
-            .pointer("/metadata/namespace")
-            .and_then(Value::as_str);
-        if kind == "RoleBinding" && namespace != Some(pods_in) {
-            continue;
-        }
-        let role_kind = binding
-            .pointer("/roleRef/kind")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let role_name = binding
-            .pointer("/roleRef/name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if role_kind == "ClusterRole" && role_name == "cluster-admin" {
-            continue;
-        }
-        let role_namespace = (role_kind == "Role").then_some(namespace).flatten();
-        let Some(role) = find(roles, role_kind, role_namespace, role_name) else {
-            continue;
-        };
-        let granted = role
-            .get("rules")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut rights = rights_of(&granted);
-        if kind == "ClusterRoleBinding" {
-            rights.retain(|r| r != "create pods");
-        }
-        if rights.is_empty() {
-            continue;
-        }
-        let subjects: Vec<Subject> = binding
-            .get("subjects")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|s| !is_kubernetes_own(s) && !is_user(s, trusted))
-            .map(|s| Subject {
-                kind: text(s, "/kind").unwrap_or_default(),
-                name: text(s, "/name").unwrap_or_default(),
-                namespace: text(s, "/namespace"),
-            })
-            .collect();
-        if subjects.is_empty() {
-            continue;
-        }
-        found.push(Exposure {
-            kind: kind.to_owned(),
-            name: text(binding, "/metadata/name").unwrap_or_default(),
-            role: format!("{role_kind}/{role_name}"),
-            rights,
-            subjects,
-        });
-    }
-    found.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
+    found.sort_by(|a, b| (a.created_at, &a.name).cmp(&(b.created_at, &b.name)));
     found
 }
 
 #[cfg(test)]
 mod tests {
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::Time;
+
     use super::*;
 
     fn request(node: &'static str) -> NodeShell<'static> {
@@ -759,7 +566,6 @@ mod tests {
             json!(["sh", "-c", WATCH, "node-shell", name, "120", "/proc", "2"])
         );
         assert_eq!(body["metadata"]["namespace"], NAMESPACE);
-        let _pod: k8s_openapi::api::core::v1::Pod = serde_json::from_value(body).unwrap();
     }
 
     #[test]
@@ -802,10 +608,13 @@ mod tests {
         let body = namespace_body();
         assert_eq!(body["metadata"]["name"], NAMESPACE);
         assert_eq!(body["metadata"]["labels"][ENFORCE], "privileged");
-        assert!(namespace_patch(&body).is_none());
+        let created: Namespace = serde_json::from_value(body).unwrap();
+        assert!(namespace_patch(&created).is_none());
 
-        let restricted = json!({"metadata": {"name": NAMESPACE, "resourceVersion": "4",
-            "labels": {ENFORCE: "baseline", "keep": "me"}}});
+        let restricted: Namespace = serde_json::from_value(json!({"metadata": {
+            "name": NAMESPACE, "resourceVersion": "4",
+            "labels": {ENFORCE: "baseline", "keep": "me"}}}))
+        .unwrap();
         let (operations, after) = namespace_patch(&restricted).unwrap();
         assert_eq!(
             operations[0],
@@ -814,7 +623,8 @@ mod tests {
         assert_eq!(after["metadata"]["labels"][ENFORCE], "privileged");
         assert_eq!(after["metadata"]["labels"]["keep"], "me");
 
-        let bare = json!({"metadata": {"name": NAMESPACE}});
+        let bare: Namespace =
+            serde_json::from_value(json!({"metadata": {"name": NAMESPACE}})).unwrap();
         let (operations, after) = namespace_patch(&bare).unwrap();
         assert_eq!(operations[0]["path"], "/metadata/labels");
         assert_eq!(after["metadata"]["labels"][ENFORCE], "privileged");
@@ -827,14 +637,6 @@ mod tests {
         assert_eq!(event["regarding"]["name"], "vps-1");
         assert_eq!(event["regarding"]["uid"], "node-uid-1");
         assert_eq!(event["eventTime"], "2026-10-23T05:00:07.000000Z");
-        assert_eq!(
-            micro_time("2026-10-23T05:00:07.123456789Z"),
-            "2026-10-23T05:00:07.123456Z"
-        );
-        assert_eq!(
-            micro_time("2026-10-23T05:00:07.5Z"),
-            "2026-10-23T05:00:07.500000Z"
-        );
         assert_eq!(event["reason"], EVENT_REASON);
         assert!(
             event["note"]
@@ -843,17 +645,6 @@ mod tests {
                 .starts_with("zeabur:alice@example.com opened a root shell")
         );
         assert_eq!(event["related"]["name"], pod_name(&request("vps-1")));
-        let _event: k8s_openapi::api::events::v1::Event = serde_json::from_value(event).unwrap();
-    }
-
-    #[test]
-    fn the_kubectl_command_opens_the_same_shell() {
-        assert_eq!(
-            kubectl_command("vps-1", "busybox:1.37.0"),
-            "kubectl debug node/vps-1 --namespace zeabur-node-shell -it --profile=sysadmin \
-             --image=busybox:1.37.0 -- nsenter -t 1 -m -u -i -n -p -- sh -c \
-             'exec bash -l 2>/dev/null || exec sh -l'"
-        );
     }
 
     #[test]
@@ -874,10 +665,32 @@ mod tests {
                 "ZEABUR_NODE_SHELL=/zeabur-node-shell-vps-1-abc123/",
                 "sh",
                 "-c",
-                "exec bash -l 2>/dev/null || exec sh -l",
+                SHELL,
             ]
         );
         assert!(WATCH.contains(&format!("{MARKER}=/$1/")));
+    }
+
+    #[test]
+    fn a_host_without_bash_gets_sh() {
+        let bin = std::env::temp_dir().join(format!("zeabur-node-shell-sh-{}", std::process::id()));
+        let _fresh = std::fs::remove_dir_all(&bin);
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", bin.join("sh")).unwrap();
+        let mut shell = std::process::Command::new("/bin/sh")
+            .args(["-c", SHELL])
+            .env_clear()
+            .env("PATH", &bin)
+            .env("HOME", &bin)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(shell.stdin.as_mut().unwrap(), b"echo started-sh\n").unwrap();
+        let output = shell.wait_with_output().unwrap();
+        let _gone = std::fs::remove_dir_all(&bin);
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("started-sh"));
     }
 
     /// A process table of `environ` files, as `/proc` shows it.
@@ -980,335 +793,79 @@ mod tests {
         false
     }
 
+    fn shell_pod() -> Pod {
+        serde_json::from_value(pod_body(&request("vps-1"))).unwrap()
+    }
+
     #[test]
     fn only_the_person_who_opened_a_shell_may_enter_it() {
-        let body = pod_body(&request("vps-1"));
+        let body = shell_pod();
         assert!(is_opened_by(&body, "zeabur:alice@example.com"));
         assert!(!is_opened_by(&body, "zeabur:bob@example.com"));
         let mut unlabelled = body;
-        unlabelled["metadata"]["labels"]
-            .as_object_mut()
-            .unwrap()
-            .remove(LABEL);
+        unlabelled.metadata.labels.as_mut().unwrap().remove(LABEL);
         assert!(!is_opened_by(&unlabelled, "zeabur:alice@example.com"));
-    }
-
-    fn rbac(kind: &str, namespace: Option<&str>, name: &str, extra: Value) -> Value {
-        let mut object = json!({"kind": kind, "metadata": {"name": name}});
-        if let Some(namespace) = namespace {
-            object["metadata"]["namespace"] = json!(namespace);
-        }
-        if let (Some(object), Value::Object(extra)) = (object.as_object_mut(), extra) {
-            object.extend(extra);
-        }
-        object
-    }
-
-    fn binding(
-        kind: &str,
-        namespace: Option<&str>,
-        name: &str,
-        role: (&str, &str),
-        subjects: &Value,
-    ) -> Value {
-        rbac(
-            kind,
-            namespace,
-            name,
-            json!({"roleRef": {"kind": role.0, "name": role.1}, "subjects": subjects}),
-        )
-    }
-
-    #[test]
-    fn bindings_that_let_others_into_node_shells_are_found() {
-        let roles = [
-            rbac(
-                "ClusterRole",
-                None,
-                "cluster-admin",
-                json!({"rules": [
-                {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]}),
-            ),
-            rbac(
-                "ClusterRole",
-                None,
-                "edit",
-                json!({"rules": [
-                {"apiGroups": [""], "resources": ["pods"], "verbs": ["create", "delete"]},
-                {"apiGroups": [""], "resources": ["pods/exec"], "verbs": ["create", "get"]}]}),
-            ),
-            rbac(
-                "ClusterRole",
-                None,
-                "view",
-                json!({"rules": [
-                {"apiGroups": [""], "resources": ["pods", "pods/log"], "verbs": ["get", "list"]}]}),
-            ),
-            rbac(
-                "ClusterRole",
-                None,
-                "system:controller:job-controller",
-                json!({"rules": [
-                {"apiGroups": [""], "resources": ["pods"], "verbs": ["create"]}]}),
-            ),
-            rbac(
-                "ClusterRole",
-                None,
-                "apps-only",
-                json!({"rules": [
-                {"apiGroups": ["apps"], "resources": ["*"], "verbs": ["*"]}]}),
-            ),
-            rbac(
-                "Role",
-                Some(NAMESPACE),
-                "exec",
-                json!({"rules": [
-                {"apiGroups": [""], "resources": ["pods/*"], "verbs": ["get"]}]}),
-            ),
-        ];
-        let bindings = [
-            binding(
-                "ClusterRoleBinding",
-                None,
-                "zeabur-admins",
-                ("ClusterRole", "cluster-admin"),
-                &json!([{"kind": "Group", "name": "zeabur:admins"}]),
-            ),
-            binding(
-                "ClusterRoleBinding",
-                None,
-                "system:controller:job-controller",
-                ("ClusterRole", "system:controller:job-controller"),
-                &json!([{"kind": "ServiceAccount", "name": "job-controller", "namespace": "kube-system"}]),
-            ),
-            binding(
-                "ClusterRoleBinding",
-                None,
-                "everyone-views",
-                ("ClusterRole", "view"),
-                &json!([{"kind": "Group", "name": "system:authenticated"}]),
-            ),
-            binding(
-                "ClusterRoleBinding",
-                None,
-                "apps",
-                ("ClusterRole", "apps-only"),
-                &json!([{"kind": "User", "name": "zeabur:bob"}]),
-            ),
-            binding(
-                "ClusterRoleBinding",
-                None,
-                "ops-edit",
-                ("ClusterRole", "edit"),
-                &json!([{"kind": "Group", "name": "system:masters"},
-                       {"kind": "Group", "name": "ops"}]),
-            ),
-            binding(
-                "RoleBinding",
-                Some(NAMESPACE),
-                "carol",
-                ("Role", "exec"),
-                &json!([{"kind": "User", "name": "zeabur:carol"}]),
-            ),
-            binding(
-                "RoleBinding",
-                Some("shop"),
-                "zeabur-member-dave",
-                ("ClusterRole", "edit"),
-                &json!([{"kind": "User", "name": "zeabur:dave"}]),
-            ),
-        ];
-        let found = exposures(NAMESPACE, &bindings, &roles);
-        assert_eq!(
-            found,
-            [
-                Exposure {
-                    kind: "ClusterRoleBinding".to_owned(),
-                    name: "ops-edit".to_owned(),
-                    role: "ClusterRole/edit".to_owned(),
-                    rights: vec!["create pods/exec".to_owned(), "get pods/exec".to_owned()],
-                    subjects: vec![Subject {
-                        kind: "Group".to_owned(),
-                        name: "ops".to_owned(),
-                        namespace: None
-                    }],
-                },
-                Exposure {
-                    kind: "RoleBinding".to_owned(),
-                    name: "carol".to_owned(),
-                    role: "Role/exec".to_owned(),
-                    rights: vec!["get pods/attach".to_owned(), "get pods/exec".to_owned()],
-                    subjects: vec![Subject {
-                        kind: "User".to_owned(),
-                        name: "zeabur:carol".to_owned(),
-                        namespace: None
-                    }],
-                },
-            ]
-        );
-        assert_eq!(exposures(NAMESPACE, bindings.get(..4).unwrap(), &roles), []);
-    }
-
-    #[test]
-    fn zeaburs_own_service_account_is_trusted_and_no_one_bound_beside_it_is() {
-        let roles = [rbac(
-            "Role",
-            Some("zeabur-terminals"),
-            "zeabur-terminals",
-            json!({"rules": [
-            {"apiGroups": [""], "resources": ["pods"], "verbs": ["create", "get", "list", "delete"]},
-            {"apiGroups": [""], "resources": ["pods/exec"], "verbs": ["create", "get"]}]}),
-        )];
-        let bound = |subjects: &Value| {
-            binding(
-                "RoleBinding",
-                Some("zeabur-terminals"),
-                "zeabur-terminals",
-                ("Role", "zeabur-terminals"),
-                subjects,
-            )
-        };
-        let zeabur = json!({"kind": "ServiceAccount", "name": "zeabur", "namespace": "zeabur"});
-        let trusted = Some("system:serviceaccount:zeabur:zeabur");
-        let alone = bound(&json!([zeabur]));
-        assert_eq!(
-            exposures_except(
-                "zeabur-terminals",
-                std::slice::from_ref(&alone),
-                &roles,
-                trusted
-            ),
-            []
-        );
-        let untrusted = exposures("zeabur-terminals", std::slice::from_ref(&alone), &roles);
-        assert_eq!(untrusted.len(), 1, "{untrusted:?}");
-        let other = json!({"kind": "ServiceAccount", "name": "zeabur", "namespace": "shop"});
-        let beside = bound(&json!([zeabur, other]));
-        let found = exposures_except("zeabur-terminals", &[beside], &roles, trusted);
-        let subjects: Vec<_> = found.iter().flat_map(|e| &e.subjects).collect();
-        assert_eq!(
-            subjects,
-            [&Subject {
-                kind: "ServiceAccount".to_owned(),
-                name: "zeabur".to_owned(),
-                namespace: Some("shop".to_owned()),
-            }]
-        );
     }
 
     #[test]
     fn a_shell_is_claimed_once_and_only_at_the_version_read() {
-        let mut body = pod_body(&request("vps-1"));
-        body["metadata"]["resourceVersion"] = json!("7");
+        let mut body = shell_pod();
+        body.metadata.resource_version = Some("7".to_owned());
         let operations = claim(&body, "2026-10-23T05:00:00Z").unwrap();
         assert_eq!(
             operations.first(),
             Some(&json!({"op": "test", "path": "/metadata/resourceVersion", "value": "7"}))
         );
         let mut claimed = body.clone();
-        claimed["metadata"]["annotations"][SESSION_ANNOTATION] = json!("2026-10-23T05:00:00Z");
+        claimed.metadata.annotations.get_or_insert_default().insert(
+            SESSION_ANNOTATION.to_owned(),
+            "2026-10-23T05:00:00Z".to_owned(),
+        );
         assert_eq!(
-            crate::json::apply_patch(&body, &operations).unwrap(),
-            claimed
+            crate::json::apply_patch(&value_of(&body), &operations).unwrap(),
+            value_of(&claimed)
         );
         assert_eq!(claim(&claimed, "later"), None);
         let mut moved = body.clone();
-        moved["metadata"]["resourceVersion"] = json!("8");
-        assert!(crate::json::apply_patch(&moved, &operations).is_err());
+        moved.metadata.resource_version = Some("8".to_owned());
+        assert!(crate::json::apply_patch(&value_of(&moved), &operations).is_err());
         let mut bare = body;
-        bare["metadata"]
-            .as_object_mut()
-            .unwrap()
-            .remove("annotations");
-        let applied = crate::json::apply_patch(&bare, &claim(&bare, "now").unwrap()).unwrap();
+        bare.metadata.annotations = None;
+        let applied =
+            crate::json::apply_patch(&value_of(&bare), &claim(&bare, "now").unwrap()).unwrap();
+        let applied: Pod = serde_json::from_value(applied).unwrap();
         assert_eq!(
-            applied["metadata"]["annotations"][SESSION_ANNOTATION],
-            "now"
+            applied
+                .metadata
+                .annotations
+                .unwrap()
+                .get(SESSION_ANNOTATION)
+                .map(String::as_str),
+            Some("now")
         );
     }
 
-    #[test]
-    fn cluster_wide_create_pods_does_not_block_but_attach_and_namespaced_create_do() {
-        let roles = [
-            rbac(
-                "ClusterRole",
-                None,
-                "local-path-provisioner-role",
-                json!({"rules": [
-                {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "create", "patch", "update", "delete"]},
-                {"apiGroups": [""], "resources": ["persistentvolumes"], "verbs": ["*"]}]}),
-            ),
-            rbac(
-                "ClusterRole",
-                None,
-                "attacher",
-                json!({"rules": [
-                {"apiGroups": [""], "resources": ["pods/attach"], "verbs": ["create"]}]}),
-            ),
-        ];
-        let provisioner = binding(
-            "ClusterRoleBinding",
-            None,
-            "local-path-provisioner-bind",
-            ("ClusterRole", "local-path-provisioner-role"),
-            &json!([{"kind": "ServiceAccount", "name": "local-path-provisioner-service-account",
-                     "namespace": "local-path-storage"}]),
-        );
-        assert_eq!(
-            exposures(NAMESPACE, std::slice::from_ref(&provisioner), &roles),
-            []
-        );
-        let in_namespace = binding(
-            "RoleBinding",
-            Some(NAMESPACE),
-            "provisioner-here",
-            ("ClusterRole", "local-path-provisioner-role"),
-            &json!([{"kind": "User", "name": "zeabur:erin"}]),
-        );
-        let attach = binding(
-            "ClusterRoleBinding",
-            None,
-            "attach",
-            ("ClusterRole", "attacher"),
-            &json!([{"kind": "Group", "name": "ops"}]),
-        );
-        let found = exposures(NAMESPACE, &[provisioner, in_namespace, attach], &roles);
-        let rights: Vec<(&str, &[String])> = found
-            .iter()
-            .map(|e| (e.name.as_str(), e.rights.as_slice()))
-            .collect();
-        assert_eq!(
-            rights,
-            [
-                ("attach", ["create pods/attach".to_owned()].as_slice()),
-                ("provisioner-here", ["create pods".to_owned()].as_slice()),
-            ]
-        );
-    }
-
-    fn pod(status: &Value) -> Value {
-        let mut body = pod_body(&request("vps-1"));
-        body["metadata"]["creationTimestamp"] = json!("2026-10-23T05:00:00Z");
-        body["status"] = status.clone();
+    fn pod(status: &Value) -> Pod {
+        let mut body = shell_pod();
+        body.metadata.creation_timestamp = Some(Time("2026-10-23T05:00:00Z".parse().unwrap()));
+        body.status = Some(serde_json::from_value(status.clone()).unwrap());
         body
     }
 
     #[test]
     fn a_shell_pod_starts_runs_and_ends_at_its_deadline_without_failing() {
         let starting = pod(&json!({"phase": "Pending", "containerStatuses": [
-            {"name": "shell", "state": {"waiting": {"reason": "ErrImagePull", "message": "no"}}}]}));
+            {"name": "shell", "image": "i", "imageID": "", "ready": false, "restartCount": 0,
+             "state": {"waiting": {"reason": "ErrImagePull", "message": "no"}}}]}));
         let running = pod(
             &json!({"phase": "Running", "startTime": "2026-10-23T05:00:03Z",
-            "containerStatuses": [{"name": "shell", "state": {"running": {}}}]}),
+            "containerStatuses": [{"name": "shell", "image": "i", "imageID": "", "ready": true,
+                "restartCount": 0, "state": {"running": {}}}]}),
         );
         let expired = pod(&json!({"phase": "Failed", "reason": "DeadlineExceeded",
             "startTime": "2026-10-23T05:00:03Z"}));
-        let found = shells(&[
-            starting,
-            running,
-            expired,
-            json!({"metadata": {"name": "other"}}),
-        ]);
+        let other: Pod = serde_json::from_value(json!({"metadata": {"name": "other"}})).unwrap();
+        let found = shells(&[starting, running, expired, other]);
         assert_eq!(found.len(), 3);
         assert_eq!(
             found[0].state,
@@ -1317,9 +874,15 @@ mod tests {
                 message: Some("no".to_owned())
             }
         );
-        assert_eq!(found[0].stops_at.as_deref(), Some("2026-10-23T05:30:00Z"));
+        assert_eq!(
+            found[0].stops_at,
+            Some("2026-10-23T05:30:00Z".parse().unwrap())
+        );
         assert_eq!(found[1].state, ShellState::Running);
-        assert_eq!(found[1].stops_at.as_deref(), Some("2026-10-23T05:30:03Z"));
+        assert_eq!(
+            found[1].stops_at,
+            Some("2026-10-23T05:30:03Z".parse().unwrap())
+        );
         assert_eq!(
             found[2].state,
             ShellState::Ended {

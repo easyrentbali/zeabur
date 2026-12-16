@@ -1,41 +1,44 @@
-//! The planner for Pod Security [k8s-pss]: the level a workload's pods meet.
+//! The planner for Pod Security [k8s-pss]: the settings that make a workload's pods meet a level.
 //!
 //! `restricted` sets, on the pod template, `runAsNonRoot: true` and a
 //! `RuntimeDefault` seccomp profile unless it names a confined one, and on every container
 //! `allowPrivilegeEscalation: false` and `capabilities.drop: [ALL]`; it removes a container's
-//! `runAsNonRoot: false` and `Unconfined` seccomp profile, which would override the pod's. It is
-//! refused when the template still breaks the level afterwards (`runAsUser: 0`, a `hostPath`
-//! volume, an added capability), which only an edit of those fields can change. `baseline`
-//! removes `runAsNonRoot: true` and the dropped `ALL`, which stop an image that runs as root from
+//! `runAsNonRoot: false` and `Unconfined` seccomp profile, which would override the pod's. A
+//! template can still break the level through fields only an edit changes (`runAsUser: 0`, a
+//! `hostPath` volume, an added capability). Zeabur does not check that itself: a project's
+//! Namespace warns at `restricted` (`crate::project`), so the plan's dry run carries
+//! kube-apiserver's warning, which names what still breaks the level. `baseline` removes
+//! `runAsNonRoot: true` and the dropped `ALL`, which stop an image that runs as root from
 //! starting or from using the capabilities a root process expects; it keeps the seccomp profile
 //! and `allowPrivilegeEscalation: false`, which do not.
 //!
-//! A project's Namespace enforces `baseline` (`crate::project`), so either profile is admitted;
-//! an administrator may label it `restricted` to refuse every pod that breaks that level.
+//! A project's Namespace enforces `baseline`, so either profile is admitted; an administrator may
+//! label it `restricted` to refuse every pod that breaks that level.
 //!
 //! [k8s-pss]: https://kubernetes.io/docs/concepts/security/pod-security-standards/
 
-use k8s_openapi::api::core::v1::PodSpec;
 use serde_json::{Map, Value, json};
-use zeabur_graph::fields::Step;
-use zeabur_graph::pod_security;
 use zeabur_model::{PodSecurityLevel, WorkloadKind, WorkloadRef};
 
 use crate::json::{add, pointer, remove, replace, test};
-use crate::plan::{
-    ErrorKind, PlanError, Planner, error, pod_spec_steps, workload_json, workload_target,
-};
+use crate::plan::{ErrorKind, PlanError, Planner, error, workload_json, workload_target};
 
-/// A `securityContext` to write: where, who may own it, and its value before and after.
+/// A `securityContext` to write: where, and its value before and after.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 struct Edit {
     pointer: String,
     name_test: Option<(String, String)>,
-    steps: Vec<Step>,
-    shown: String,
     before: Option<Value>,
     after: Option<Value>,
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn object(value: Option<&Value>) -> Map<String, Value> {
     value
         .and_then(Value::as_object)
@@ -43,16 +46,29 @@ fn object(value: Option<&Value>) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn non_empty(map: Map<String, Value>) -> Option<Value> {
     (!map.is_empty()).then_some(Value::Object(map))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn seccomp(map: &Map<String, Value>) -> Option<&str> {
     map.get("seccompProfile")
         .and_then(|p| p.get("type"))
         .and_then(Value::as_str)
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn pod_context(before: Option<&Value>, profile: PodSecurityLevel) -> Option<Value> {
     let mut map = object(before);
     if profile == PodSecurityLevel::Restricted {
@@ -69,6 +85,10 @@ fn pod_context(before: Option<&Value>, profile: PodSecurityLevel) -> Option<Valu
     non_empty(map)
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn container_context(before: Option<&Value>, profile: PodSecurityLevel) -> Option<Value> {
     let mut map = object(before);
     let mut capabilities = object(map.get("capabilities"));
@@ -108,21 +128,17 @@ fn container_context(before: Option<&Value>, profile: PodSecurityLevel) -> Optio
 }
 
 /// The `securityContext` edits of the pod and each of its containers, `spec` being the pod
-/// spec at `spec_pointer` of a workload of `kind`.
-fn edits(
-    spec: &Value,
-    kind: WorkloadKind,
-    spec_pointer: &str,
-    profile: PodSecurityLevel,
-) -> Vec<Edit> {
+/// spec at `spec_pointer`.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
+fn edits(spec: &Value, spec_pointer: &str, profile: PodSecurityLevel) -> Vec<Edit> {
     let before = spec.get("securityContext").cloned();
-    let mut pod_steps = pod_spec_steps(kind);
-    pod_steps.push(Step::field("securityContext"));
     let mut edits = vec![Edit {
         pointer: format!("{spec_pointer}/securityContext"),
         name_test: None,
-        steps: pod_steps,
-        shown: "the pod's securityContext".to_owned(),
         after: pod_context(before.as_ref(), profile),
         before,
     }];
@@ -139,17 +155,9 @@ fn edits(
                 .unwrap_or_default();
             let at = format!("{spec_pointer}/{list}/{position}");
             let before = container.get("securityContext").cloned();
-            let mut steps = pod_spec_steps(kind);
-            steps.extend([
-                Step::field(list),
-                Step::named(name),
-                Step::field("securityContext"),
-            ]);
             edits.push(Edit {
                 pointer: format!("{at}/securityContext"),
                 name_test: Some((format!("{at}/name"), name.to_owned())),
-                steps,
-                shown: format!("securityContext of container {name}"),
                 after: container_context(before.as_ref(), profile),
                 before,
             });
@@ -169,6 +177,10 @@ fn spec_tokens(kind: WorkloadKind) -> Vec<&'static str> {
     reason = "the planner's change kinds are split across modules by area"
 )]
 impl Planner<'_> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn security_profile(
         &mut self,
         reference: &WorkloadRef,
@@ -190,7 +202,7 @@ impl Planner<'_> {
             .pointer(&spec_pointer)
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let mut edits = edits(&spec, kind, &spec_pointer, profile);
+        let mut edits = edits(&spec, &spec_pointer, profile);
         edits.retain(|e| e.before != e.after);
         if edits.is_empty() {
             return Err(error(
@@ -206,7 +218,6 @@ impl Planner<'_> {
         }
         let mut operations = Vec::new();
         for edit in &edits {
-            self.claim(index, &edit.steps, &edit.shown)?;
             if let Some((path, name)) = &edit.name_test {
                 operations.push(test(path, json!(name)));
             }
@@ -223,33 +234,7 @@ impl Planner<'_> {
             });
         }
         self.impact.insert(reference.clone());
-        self.patch(index, operations)?;
-        if profile == PodSecurityLevel::Restricted {
-            let spec: Option<PodSpec> = self
-                .current(index)
-                .pointer(&spec_pointer)
-                .and_then(|s| serde_json::from_value(s.clone()).ok());
-            let left: Vec<&str> = spec
-                .as_ref()
-                .map_or_else(Vec::new, pod_security::breaches)
-                .iter()
-                .map(|b| b.field)
-                .collect();
-            if !left.is_empty() {
-                return Err(error(
-                    ErrorKind::Conflict,
-                    "not_restricted",
-                    format!(
-                        "{} {} still breaks the restricted level through {}; change those in its \
-                         YAML.",
-                        reference.kind.as_str(),
-                        reference.name,
-                        left.join(", ")
-                    ),
-                ));
-            }
-        }
-        Ok(())
+        self.patch(index, operations)
     }
 }
 

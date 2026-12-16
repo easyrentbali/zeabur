@@ -1,4 +1,9 @@
 #![doc = include_str!("../README.md")]
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "development tool, not shipped"
+)]
 
 mod checkout;
 mod dev_cluster;
@@ -6,6 +11,7 @@ mod e2e_proxy;
 mod openapi;
 mod output;
 mod process;
+mod scene;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,8 +19,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 const AFTER_HELP: &str = "\
-ZEABUR_IDENTITY_PINNED and ZEABUR_IDENTITY_GIT give the commit Zeabur Identity is built from
-without --identity-src; ZEABUR_BUILDER_PINNED and ZEABUR_BUILDER_GIT likewise for Zeabur Builder.
+Without --identity-src, Zeabur Identity is the signed release that the chart's identity dependency names.
+xtask/pins/zeabur-builder and ZEABUR_BUILDER_GIT give the commit Zeabur Builder is built from.
 ZEABUR_REGISTRY_MIRRORS (`docker.io=http://mirror:5001,ghcr.io=...`) makes the node pull through
 those mirrors; K3S_IMAGE picks the k3s release; CATALOG_STOP_AT leaves out the catalog's releases
 from that one on. State is in target/dev-cluster (kubeconfig, CA, zeabur-identityctl).";
@@ -37,16 +43,25 @@ enum Task {
     /// KUBECONFIG pointing at it. `ZEABUR_NAMESPACE`, `ZEABUR_PROXY_SERVICE` and `ZEABUR_LOGS_URL`
     /// say where they run; `ZEABUR_PROXY_E2E_KEEP=1` keeps what it made.
     E2eProxy,
+    /// Write the namespace `SCENE` of the current kubeconfig context as the scene
+    /// `fixtures/scenes/SCENE`, with its times as offsets from now. Run it on a VM's cluster
+    /// soon after the scene's `make.sh`: Events last about an hour.
+    CaptureScene {
+        scene: String,
+        /// One sentence: what the scene shows.
+        #[arg(long)]
+        description: String,
+    },
     /// Regenerate `crates/zeabur-api/openapi.yaml` from the handlers, then
-    /// `web/src/api/zeabur.ts` from it. Runs inside `nix develop`.
+    /// `web/src/api/zeabur.ts` and `web/src/api/rules.ts` from it. Runs inside `nix develop`.
     Openapi,
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
 enum DevCluster {
-    /// Create the cluster, installed with zeabur-installer's own objects and values. Runs on Linux
-    /// with Docker and Nix inside `nix develop`; uses this machine's port 443. A second `up` on a
-    /// running cluster brings it in line with the checkout.
+    /// Create the cluster, with Zeabur from its chart. Runs on Linux with Docker and Nix inside
+    /// `nix develop`; uses this machine's port 443. A second `up` on a running cluster brings it in
+    /// line with the checkout.
     Up(dev_cluster::Up),
     /// Delete the cluster, its volume and its images.
     Down,
@@ -70,6 +85,7 @@ impl Task {
                 checkout::Pin::parse(&pin).and_then(|pin| checkout::checkout(&dir, &pin, &url))
             }
             Self::E2eProxy => e2e_proxy::run(),
+            Self::CaptureScene { scene, description } => scene::capture(&scene, &description),
             Self::Openapi => openapi::generate(),
         }
     }

@@ -1,7 +1,6 @@
-//! Creating a project, adopting a namespace, letting it go and a project's details through the
-//! API, against an
-//! in-memory cluster: the write is one patch of the Namespace, cluster-scoped; the list shows the
-//! result; a system namespace and a refused patch get typed problems.
+//! Creating a project, adopting a namespace, letting it go and a project's details through the API,
+//! against an in-memory cluster: the write is one patch of the Namespace, cluster-scoped; the list
+//! shows the result; a system namespace and a refused patch get typed problems.
 
 #[cfg(test)]
 mod tests {
@@ -10,12 +9,14 @@ mod tests {
     use serde_json::{Value, json};
     use zeabur_api::Settings;
     use zeabur_api::settings::IdentitySettings;
-    use zeabur_core::problem::KubernetesStatus;
+    use zeabur_core::names::MANAGE_VERB;
+    use zeabur_core::problem::Status;
     use zeabur_kube::k8s_openapi::api::core::v1::Namespace;
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{AccessRule, AccessRules, Identity, WriteBody};
 
-    use crate::common::{app, app_with, plan_and_apply, send};
+    use crate::common::{app, plan_and_apply, send};
+    use crate::support::TestApi;
 
     fn namespace(name: &str, labels: &Value) -> Namespace {
         serde_json::from_value(json!({"apiVersion": "v1", "kind": "Namespace",
@@ -28,6 +29,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: vec!["developers".to_owned()],
+                ..Identity::default()
             },
             namespaces: vec![
                 namespace("kube-system", &json!({})),
@@ -93,7 +95,11 @@ mod tests {
                 {"op": "add", "path": "/metadata/labels/zeabur.com~1project", "value": "true"}
             ]))
         );
-        assert_eq!(cluster.inspect(|s| s.dry_runs), Some(1));
+        assert_eq!(
+            cluster.inspect(|s| s.dry_runs),
+            Some(2),
+            "the plan and the apply each dry-run the patch"
+        );
 
         let (status, applied) = plan_and_apply(
             &app,
@@ -157,7 +163,10 @@ mod tests {
         let app = app(&cluster);
         let (status, namespace) = send(&app, "GET", "/api/v1/projects/shop/namespace", None).await;
         assert_eq!(status, StatusCode::OK, "{namespace}");
-        assert_eq!(namespace["canChange"], "denied");
+        assert_eq!(
+            namespace["canChange"],
+            json!({"allowed": false, "denied": true})
+        );
         assert_eq!(namespace["adopted"], false);
         assert_eq!(namespace["system"], false);
 
@@ -168,19 +177,6 @@ mod tests {
             json!({"verb": "patch", "group": "", "resource": "namespaces", "name": "shop"})
         );
         assert_eq!(cluster.inspect(|s| s.writes.len()), Some(0));
-    }
-
-    /// What `zeabur-project-developer` holds on the Namespace through its RoleBinding.
-    fn developer_rules() -> AccessRules {
-        AccessRules {
-            rules: vec![AccessRule {
-                verbs: vec!["get".to_owned(), "patch".to_owned()],
-                groups: vec![String::new()],
-                resources: vec!["namespaces".to_owned()],
-                names: Vec::new(),
-            }],
-            incomplete: false,
-        }
     }
 
     fn with_roles(project_roles: bool) -> Settings {
@@ -199,11 +195,18 @@ mod tests {
     async fn adopting_needs_the_manage_verb_only_where_the_policy_guards_the_labels() {
         let cluster = cluster();
         cluster.update(|s| {
-            s.access_rules
-                .insert("shop".to_owned(), Some(developer_rules()));
+            s.refused_rights.insert(format!("{MANAGE_VERB} namespaces"));
         });
         let uri = "/api/v1/projects/shop/namespace";
-        let (status, guarded) = send(&app_with(&cluster, with_roles(true)), "GET", uri, None).await;
+        let (status, guarded) = send(
+            &TestApi::new(&cluster)
+                .with_settings(with_roles(true))
+                .router(),
+            "GET",
+            uri,
+            None,
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{guarded}");
         assert_eq!(
             (
@@ -211,48 +214,45 @@ mod tests {
                 &guarded["canAdopt"],
                 &guarded["labelsGuarded"]
             ),
-            (&json!("allowed"), &json!("denied"), &json!(true))
+            (
+                &json!({"allowed": true}),
+                &json!({"allowed": false, "denied": true}),
+                &json!(true)
+            )
         );
-        // The rules hold no `pods/log`, as for a Viewer.
-        assert_eq!(guarded["can"]["readLogs"], "denied");
-        assert_eq!(
-            guarded["workloadPatch"][0],
-            json!({"kind": "Deployment", "all": "denied", "names": []})
-        );
-        let (_, open) = send(&app_with(&cluster, with_roles(false)), "GET", uri, None).await;
+        let (_, open) = send(
+            &TestApi::new(&cluster)
+                .with_settings(with_roles(false))
+                .router(),
+            "GET",
+            uri,
+            None,
+        )
+        .await;
         assert_eq!(
             (
                 &open["canChange"],
                 &open["canAdopt"],
                 &open["labelsGuarded"]
             ),
-            (&json!("allowed"), &json!("allowed"), &json!(false))
+            (
+                &json!({"allowed": true}),
+                &json!({"allowed": true}),
+                &json!(false)
+            )
         );
 
-        cluster.update(|s| {
-            let mut manager = developer_rules();
-            manager.rules[0].verbs.push("zeabur-manage".to_owned());
-            s.access_rules.insert("shop".to_owned(), Some(manager));
-        });
-        let (_, manager) = send(&app_with(&cluster, with_roles(true)), "GET", uri, None).await;
-        assert_eq!(manager["canAdopt"], "allowed");
-
-        // A rule limited to names allows patching only those.
-        cluster.update(|s| {
-            let mut named = developer_rules();
-            named.rules.push(AccessRule {
-                verbs: vec!["patch".to_owned()],
-                groups: vec!["apps".to_owned()],
-                resources: vec!["deployments".to_owned()],
-                names: vec!["web".to_owned()],
-            });
-            s.access_rules.insert("shop".to_owned(), Some(named));
-        });
-        let (_, named) = send(&app_with(&cluster, with_roles(true)), "GET", uri, None).await;
-        assert_eq!(
-            named["workloadPatch"][0],
-            json!({"kind": "Deployment", "all": "denied", "names": ["web"]})
-        );
+        cluster.update(|s| s.refused_rights.clear());
+        let (_, manager) = send(
+            &TestApi::new(&cluster)
+                .with_settings(with_roles(true))
+                .router(),
+            "GET",
+            uri,
+            None,
+        )
+        .await;
+        assert_eq!(manager["canAdopt"], json!({"allowed": true}));
     }
 
     fn node(name: &str, memory: &str, cpu: &str) -> zeabur_kube::k8s_openapi::api::core::v1::Node {
@@ -310,103 +310,77 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
     }
 
-    fn rule(verbs: &[&str], group: &str, resources: &[&str]) -> AccessRule {
+    fn rule(verbs: &[&str], group: &str) -> AccessRule {
         AccessRule {
             verbs: verbs.iter().map(|&v| v.to_owned()).collect(),
             groups: vec![group.to_owned()],
-            resources: resources.iter().map(|&r| r.to_owned()).collect(),
-            names: Vec::new(),
         }
     }
 
-    /// A Viewer's rules: read what runs, change nothing.
+    /// A Viewer's rules: read what runs, change nothing, and ask about themselves.
     fn viewer_rules() -> AccessRules {
         AccessRules {
             rules: vec![
-                rule(
-                    &["get", "list", "watch"],
-                    "",
-                    &["pods", "services", "configmaps"],
-                ),
-                rule(&["get", "list", "watch"], "apps", &["deployments"]),
+                rule(&["get", "list", "watch"], ""),
+                rule(&["get", "list", "watch"], "apps"),
+                rule(&["create"], "authorization.k8s.io"),
             ],
             incomplete: false,
         }
     }
 
-    /// The namespace says what the person may change there and their role, from the one review;
-    /// what an incomplete review does not allow, or a failed one, is unknown.
+    /// A project is read-only when its rules review has no write verb; an incomplete or failed
+    /// review leaves it unknown.
     #[tokio::test]
-    async fn the_namespace_says_what_the_person_may_change_and_their_role() {
+    async fn the_namespace_says_whether_the_project_is_read_only_and_the_role() {
         let cluster = cluster();
+        cluster.update(|s| {
+            s.refused_rights.insert("create rolebindings".to_owned());
+        });
         let uri = "/api/v1/projects/shop/namespace";
         let app = app(&cluster);
+        let shown = |rules: Option<AccessRules>| {
+            cluster.update(|s| {
+                s.access_rules.insert("shop".to_owned(), rules);
+            });
+            async {
+                let (status, body) = send(&app, "GET", uri, None).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                (body["readOnly"].clone(), body["role"].clone())
+            }
+        };
 
-        cluster.update(|s| {
-            s.access_rules
-                .insert("shop".to_owned(), Some(viewer_rules()));
-        });
-        let (status, viewer) = send(&app, "GET", uri, None).await;
-        assert_eq!(status, StatusCode::OK, "{viewer}");
-        assert_eq!(viewer["role"], "viewer");
-        for (right, answer) in viewer["can"].as_object().unwrap() {
-            assert_eq!(answer, "denied", "{right}");
-        }
-
-        cluster.update(|s| {
-            let mut developer = viewer_rules();
-            developer.rules.extend([
-                rule(&["get"], "", &["pods/log", "secrets"]),
-                rule(&["create"], "", &["pods/exec"]),
-                rule(
-                    &["create", "update", "patch", "delete"],
-                    "apps",
-                    &["deployments"],
-                ),
-                rule(&["create", "update", "patch", "delete"], "", &["services"]),
-            ]);
-            s.access_rules.insert("shop".to_owned(), Some(developer));
-        });
-        let (_, developer) = send(&app, "GET", uri, None).await;
-        assert_eq!(developer["role"], "developer");
-        let can = &developer["can"];
+        let viewer = viewer_rules();
         assert_eq!(
-            (
-                &can["deploy"],
-                &can["changeServices"],
-                &can["deleteServices"]
-            ),
-            (&json!("allowed"), &json!("allowed"), &json!("allowed"))
+            shown(Some(viewer.clone())).await,
+            (json!(true), json!("viewer"))
         );
-        assert_eq!(
-            (&can["readLogs"], &can["openTerminal"], &can["readSecrets"]),
-            (&json!("allowed"), &json!("allowed"), &json!("allowed"))
-        );
-        assert_eq!(
-            (&can["changeDomains"], &can["changeMembers"], &can["scale"]),
-            (&json!("denied"), &json!("denied"), &json!("denied"))
-        );
-
         cluster.update(|s| {
-            let mut incomplete = viewer_rules();
-            incomplete.incomplete = true;
-            s.access_rules.insert("shop".to_owned(), Some(incomplete));
+            s.refused_rights.insert("get pods/log".to_owned());
         });
-        let (_, incomplete) = send(&app, "GET", uri, None).await;
-        assert_eq!(incomplete["can"]["deploy"], "unknown");
-        assert_eq!(incomplete["role"], "viewer");
-
-        cluster.update(|s| {
-            s.access_rules.insert("shop".to_owned(), None);
-        });
-        let (status, failed) = send(&app, "GET", uri, None).await;
-        assert_eq!(status, StatusCode::OK, "{failed}");
-        assert!(failed.get("role").is_none(), "{failed}");
-        assert_eq!(failed["can"]["changeMembers"], "unknown");
+        let (_, logs) = send(&app, "GET", uri, None).await;
+        assert_eq!(
+            logs["canReadLogs"],
+            json!({"allowed": false, "denied": true})
+        );
+        // A read-only project may still let the person read secret values.
+        assert_eq!(logs["canReadSecrets"], json!({"allowed": true}));
+        let mut developer = viewer.clone();
+        developer.rules.push(rule(&["patch"], "apps"));
+        assert_eq!(
+            shown(Some(developer)).await,
+            (json!(false), json!("developer"))
+        );
+        let incomplete = AccessRules {
+            incomplete: true,
+            ..viewer
+        };
+        assert_eq!(shown(Some(incomplete)).await, (Value::Null, Value::Null));
+        assert_eq!(shown(None).await, (Value::Null, Value::Null));
     }
 
-    /// The cluster says whether the person may install components, from a review in
-    /// `kube-system`.
+    /// Cluster actions are cluster-wide access reviews: every right in `kube-system`, as a
+    /// RoleBinding of `cluster-admin` there gives, allows none of them.
     #[tokio::test]
     async fn the_cluster_says_whether_the_person_may_change_nodes_and_backups() {
         let cluster = cluster();
@@ -415,21 +389,17 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{open}");
         assert_eq!(
             open["can"],
-            json!({"changeNodes": "allowed", "changeBackups": "allowed"})
+            json!({"changeNodes": {"allowed": true}, "deleteNodes": {"allowed": true}, "changeBackups": {"allowed": true}})
         );
         cluster.update(|s| {
-            s.access_rules.insert(
-                "kube-system".to_owned(),
-                Some(AccessRules {
-                    rules: vec![rule(&["get", "list"], "", &["nodes", "namespaces"])],
-                    incomplete: false,
-                }),
-            );
+            s.access_rules
+                .insert("kube-system".to_owned(), Some(AccessRules::everything()));
+            s.cluster_wide_denied = true;
         });
         let (_, member) = send(&app, "GET", "/api/v1/cluster", None).await;
         assert_eq!(
             member["can"],
-            json!({"changeNodes": "denied", "changeBackups": "denied"})
+            json!({"changeNodes": {"allowed": false, "denied": true}, "deleteNodes": {"allowed": false, "denied": true}, "changeBackups": {"allowed": false, "denied": true}})
         );
     }
 
@@ -442,7 +412,7 @@ mod tests {
         cluster.update(|s| {
             s.admission_refusals.insert(
                 "Namespace/shop".to_owned(),
-                KubernetesStatus::new(
+                Status::new(
                     403,
                     "Forbidden",
                     format!(
@@ -453,7 +423,9 @@ mod tests {
                 ),
             );
         });
-        let app = app_with(&cluster, with_roles(true));
+        let app = TestApi::new(&cluster)
+            .with_settings(with_roles(true))
+            .router();
         let (status, problem) = plan_and_apply(&app, "shop", json!([{"op": "adopt"}])).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
         assert_eq!(problem["kind"], "policy-denied");
@@ -497,7 +469,7 @@ mod tests {
         let app = app(&cluster);
         let (status, namespace) = send(&app, "GET", "/api/v1/projects/blog/namespace", None).await;
         assert_eq!(status, StatusCode::OK, "{namespace}");
-        assert_eq!(namespace["canChange"], "allowed");
+        assert_eq!(namespace["canChange"], json!({"allowed": true}));
         assert_eq!(namespace["adopted"], true);
         assert_eq!(namespace["displayName"], "Blog");
         // An icon outside the built-in set is no icon.
@@ -506,12 +478,74 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// Given a cluster that refuses objects in a namespace that does not exist, when a new project
+    /// is applied, then the Namespace is written first and every write inside it is dry-run after
+    /// that and before it is sent.
+    #[tokio::test]
+    async fn a_new_projects_writes_are_each_dry_run_once_its_namespace_exists() {
+        let cluster = cluster();
+        cluster.update(|s| s.namespace_lifecycle = true);
+        let app = app(&cluster);
+        let (status, applied) = plan_and_apply(
+            &app,
+            "my-app",
+            json!([{"op": "createProject", "displayName": "My app"}]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        let (writes, dry_runs) = cluster.inspect(|s| (s.writes.len(), s.dry_runs)).unwrap();
+        assert!(writes > 1, "{applied}");
+        assert_eq!(dry_runs, writes, "every write is dry-run first");
+    }
+
+    /// Given kube-apiserver made the new namespace's `default` ServiceAccount before the apply
+    /// reaches it, when the project is applied, then the dry run and the write patch its token
+    /// off instead of refusing the create.
+    #[tokio::test]
+    async fn a_new_project_whose_default_account_is_already_made_patches_it() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        let changes = json!([{"op": "createProject", "displayName": "My app"}]);
+        let (status, planned) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/my-app/plan",
+            Some(&json!({"changes": changes})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        cluster.update(|s| {
+            s.dynamic.push(
+                serde_json::from_value(json!({"apiVersion": "v1", "kind": "ServiceAccount",
+                    "metadata": {"name": "default", "namespace": "my-app"}}))
+                .unwrap(),
+            );
+        });
+        let (status, applied) = send(
+            &app,
+            "POST",
+            "/api/v1/projects/my-app/apply",
+            Some(&crate::common::apply_body(&changes, &planned)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        let writes = cluster.inspect(|s| s.writes.clone()).unwrap();
+        let account = writes
+            .iter()
+            .find(|w| w.target.kind == "ServiceAccount")
+            .expect("the default ServiceAccount is written");
+        assert!(
+            matches!(account.body, WriteBody::JsonPatch(_)),
+            "{account:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_new_project_is_one_created_namespace_with_the_label_and_shows_in_the_list() {
         let cluster = cluster();
         let app = app(&cluster);
         let (_, list) = send(&app, "GET", "/api/v1/projects", None).await;
-        assert_eq!(list["canCreate"], "allowed", "{list}");
+        assert_eq!(list["canCreate"], json!({"allowed": true}), "{list}");
 
         let (status, applied) = plan_and_apply(
             &app,
@@ -553,13 +587,53 @@ mod tests {
         assert_eq!(status, StatusCode::CONFLICT, "{taken}");
     }
 
+    /// Adopting patches the namespace, so the list asks for that right on each namespace that is
+    /// not a project, not for the right to create one.
+    #[tokio::test]
+    async fn the_list_says_whether_the_person_may_adopt_each_namespace() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.cluster_wide_denied = true;
+            s.namespaces
+                .push(serde_json::from_value(json!({"metadata": {"name": "legacy"}})).unwrap());
+        });
+        let app = app(&cluster);
+        let (_, list) = send(&app, "GET", "/api/v1/projects", None).await;
+        let legacy = |list: &Value| {
+            list["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|p| p["name"] == "legacy"))
+                .map(|p| p["canAdopt"].clone())
+        };
+        assert_eq!(
+            list["canCreate"],
+            json!({"allowed": false, "denied": true}),
+            "{list}"
+        );
+        assert_eq!(legacy(&list), Some(json!({"allowed": true})), "{list}");
+
+        cluster.update(|s| {
+            s.refused_rights.insert("patch namespaces".to_owned());
+        });
+        let (_, list) = send(&app, "GET", "/api/v1/projects", None).await;
+        assert_eq!(
+            legacy(&list),
+            Some(json!({"allowed": false, "denied": true})),
+            "{list}"
+        );
+    }
+
     #[tokio::test]
     async fn without_the_right_to_create_namespaces_the_list_says_so_and_the_apply_is_refused() {
         let cluster = cluster();
         cluster.update(|s| s.cluster_wide_denied = true);
         let app = app(&cluster);
         let (_, list) = send(&app, "GET", "/api/v1/projects", None).await;
-        assert_eq!(list["canCreate"], "denied", "{list}");
+        assert_eq!(
+            list["canCreate"],
+            json!({"allowed": false, "denied": true}),
+            "{list}"
+        );
         let (status, refused) =
             plan_and_apply(&app, "my-app", json!([{"op": "createProject"}])).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");

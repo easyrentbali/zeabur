@@ -16,8 +16,21 @@ fail() {
   failures=$((failures + 1))
 }
 
-render() { # $@ = extra helm arguments
+# Zeabur Identity's chart, which deploy/chart/zeabur/Chart.yaml names.
+[[ -d "$chart/charts" ]] || helm dependency build "$chart" >/dev/null
+
+# Everything the chart renders, Zeabur Identity's objects and the install-time Jobs included.
+render_all() { # $@ = extra helm arguments
   helm template zeabur "$chart" --namespace zeabur "$@"
+}
+
+# Zeabur's own objects, without Zeabur Identity's, helm-controller's (checked below) or the
+# install-time Jobs and their rights.
+render() { # $@ = extra helm arguments
+  render_all "$@" | yq 'select((.metadata.labels."helm.sh/chart" // "zeabur-") | test("^zeabur-"))
+    | select(.metadata.labels."app.kubernetes.io/name" != "helm-controller")
+    | select(.metadata.annotations."helm.sh/hook" == null)
+    | select(.metadata.annotations."argocd.argoproj.io/hook" == null)'
 }
 
 # Prints the value of a yq expression over every rendered document, one per line.
@@ -45,7 +58,7 @@ for values in "$chart"/ci/*-values.yaml; do
   # and metrics readers.
   expect "$name" "$out" '[select(.kind == "ClusterRoleBinding")] | length' 0
   expect "$name" "$out" '[select(.kind == "ClusterRole") | .metadata.name] | sort | join(",")' \
-    zeabur-gateway-routes-reader,zeabur-member,zeabur-project-builds-read,zeabur-project-builds-write,zeabur-project-developer,zeabur-project-developer-rules,zeabur-project-viewer,zeabur-project-viewer-rules,zeabur-proxy-logs-reader,zeabur-proxy-metrics-reader
+    zeabur-gateway-routes-reader,zeabur-member,zeabur-project-builds-read,zeabur-project-builds-write,zeabur-project-developer,zeabur-project-developer-rules,zeabur-project-viewer,zeabur-project-viewer-rules,zeabur-proxy-logs-reader,zeabur-proxy-metrics-reader,zeabur-registry-client
   # A project role is exactly what its own label selects: nothing else of the chart's widens it.
   expect "$name" "$out" \
     '[select(.kind == "ClusterRole" and .aggregationRule) | .metadata.name + "=" + (.aggregationRule.clusterRoleSelectors[].matchLabels | keys | join("+")) + ((.rules // []) | length | tostring)] | join(",")' \
@@ -77,26 +90,41 @@ for values in "$chart"/ci/*-values.yaml; do
   expect "$name" "$out" \
     "[select(.kind == \"ClusterRole\") | .metadata.name as \$n | .rules[] | select(.resources[] == \"namespaces\") | .verbs[] | select(. != \"get\" and . != \"list\") | \$n + \" \" + .] | join(\",\")" \
     "zeabur-project-developer-rules patch"
+  # With an HTTPRoute for Zeabur, a second policy keeps its domains, which no Ingress holds.
+  policies="zeabur-project-namespace,Fail,namespaces/UPDATE,zeabur-system-hosts,Fail,ingresses/CREATE/UPDATE,httproutes/CREATE/UPDATE"
+  bindings="zeabur-project-namespace,Deny,,zeabur-system-hosts,Deny,zeabur,zeabur-system-hosts,Deny,zeabur-identity"
+  params="zeabur-system-hosts=Ingress"
+  if [[ "$(yq '.httpRoute.enabled // false' "$values")" == true ]]; then
+    policies+=",zeabur-system-hosts-httproutes,Fail,ingresses/CREATE/UPDATE,httproutes/CREATE/UPDATE"
+    bindings+=",zeabur-system-hosts-httproutes,Deny,zeabur"
+    params+=",zeabur-system-hosts-httproutes=HTTPRoute"
+  fi
   vap='select(.kind == "ValidatingAdmissionPolicy")'
   expect "$name" "$out" "$vap | [.metadata.name, .spec.failurePolicy, (.spec.matchConstraints.resourceRules[] | .resources + .operations | join(\"/\"))] | join(\",\")" \
-    "zeabur-project-namespace,Fail,namespaces/UPDATE"
-  expect "$name" "$out" 'select(.kind == "ValidatingAdmissionPolicyBinding") | [.spec.policyName, (.spec.validationActions | join("/"))] | join(",")' \
-    "zeabur-project-namespace,Deny"
-  # Secret values and shells in containers belong to developers only.
+    "$policies"
+  expect "$name" "$out" 'select(.kind == "ValidatingAdmissionPolicyBinding") | [.spec.policyName, (.spec.validationActions | join("/")), .spec.paramRef.namespace // ""] | join(",")' \
+    "$bindings"
+  expect "$name" "$out" "[$vap | select(.metadata.name | test(\"^zeabur-system-hosts\")) | .metadata.name + \"=\" + .spec.paramKind.kind] | join(\",\")" \
+    "$params"
+  # Secret values and shells in containers belong to developers only. The registry client
+  # forwards a port, and Zeabur binds it in the build registry's namespace only.
   expect "$name" "$out" \
     '[select(.kind == "ClusterRole") | select(.rules | any_c(.resources | any_c(test("^(secrets|pods/(exec|attach|portforward|ephemeralcontainers))$")))) | .metadata.name] | join(",")' \
-    zeabur-project-developer-rules
+    zeabur-project-developer-rules,zeabur-registry-client
   expect "$name" "$out" \
     "[select(.kind == \"RoleBinding\") | (.metadata.namespace + \"/\" + .metadata.name + \">\" + .roleRef.name) as \$b | .subjects[] | select(.kind == \"ServiceAccount\") | \$b + \">\" + .namespace + \"/\" + .name] | join(\",\")" \
-    "$terminals/zeabur-terminals>zeabur-terminals>zeabur/zeabur"
+    "zeabur/zeabur-catalog>zeabur-catalog>zeabur/zeabur,$terminals/zeabur-terminals>zeabur-terminals>zeabur/zeabur"
   expect "$name" "$out" \
     "[select(.kind == \"Role\" and .metadata.namespace != \"$terminals\") | .metadata.namespace + \"/\" + .metadata.name + \":\" + (.rules[] | [.apiGroups, .resources, .resourceNames // [], .verbs] | map(join(\",\")) | join(\"|\"))] | sort | join(\" \")" \
-    'kube-public/zeabur-info-reader:|configmaps|zeabur-info|get zeabur-s3-destinations/zeabur-s3-destinations-reader:|configmaps||get,list zeabur/zeabur-settings-reader:|configmaps|zeabur-settings|get'
+    'kube-public/zeabur-info-reader:|configmaps|zeabur-info|get zeabur-s3-destinations/zeabur-s3-destinations-reader:|configmaps||get,list zeabur/zeabur-catalog:|configmaps|zeabur-catalog|get,patch zeabur/zeabur-settings-reader:|configmaps|zeabur-settings|get'
   expect "$name" "$out" \
     "[select(.kind == \"Role\" and .metadata.namespace == \"$terminals\") | .metadata.name + \":\" + (.rules[] | [.apiGroups, .resources, .resourceNames // [], .verbs] | map(join(\",\")) | join(\"|\"))] | join(\" \")" \
     'zeabur-terminals:|pods||create,get,list,delete zeabur-terminals:|pods/exec||create,get'
   expect "$name" "$out" \
     "select(.kind == \"Namespace\" and .metadata.name == \"$terminals\") | .metadata.labels[\"pod-security.kubernetes.io/enforce\"]" \
+    restricted
+  expect "$name" "$out" \
+    'select(.kind == "Namespace" and .metadata.name == "zeabur-api-tokens") | .metadata.labels["pod-security.kubernetes.io/enforce"]' \
     restricted
   expect "$name" "$out" '[select(.kind == "ServiceAccount") | .automountServiceAccountToken == false] | all' true
   expect "$name" "$out" '[select(.kind == "Deployment") | .spec.template.spec.automountServiceAccountToken == false] | all' true
@@ -122,40 +150,55 @@ for values in "$chart"/ci/*-values.yaml; do
     /api/healthz,/api/healthz
   # The secrets reach the process as files, never as environment values.
   expect "$name" "$out" "[$container | .env[] | select(.valueFrom.secretKeyRef)] | length" 0
-  # Every variable the chart sets is one Zeabur reads (crates/zeabur/src/config.rs).
+  # Every variable the chart sets is one Zeabur reads (crates/zeabur/src/config.rs), except the
+  # proxy variables, which crates/zeabur-http reads (Proxies::from_env).
   for env in $(query "$out" "$container | .env[].name"); do
-    grep -q "env = \"$env\"" "$root/crates/zeabur/src/config.rs" ||
+    case "$env" in HTTP_PROXY | HTTPS_PROXY | NO_PROXY) continue ;; esac
+    rg -qF "env = \"$env\"" "$root/crates/zeabur/src/config.rs" ||
       fail "$name: Zeabur does not read $env"
   done
   # ZEABUR_MEMBER_ROLES is parsed as a bool: exactly true or false.
   expect "$name" "$out" "$container | .env[] | select(.name == \"ZEABUR_MEMBER_ROLES\") | .value | test(\"^(true|false)$\")" true
   expect "$name" "$out" "$container | .env[] | select(.name == \"ZEABUR_UPDATE_CHECK\") | .value | test(\"^(true|false)$\")" true
+  expect "$name" "$out" "$container | .env[] | select(.name == \"ZEABUR_TEMPLATE_FETCH\") | .value | test(\"^(true|false)$\")" true
 done
 
 # The update check is on unless turned off, and Zeabur knows its own Deployment's name.
 update_env='select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].env[] | select(.name == "ZEABUR_UPDATE_CHECK") | .value'
 expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" "$update_env" true
+expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" \
+  'select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].env[] | select(.name == "ZEABUR_CATALOG_URL") | .value' https://oss-catalog.zeabur.com/v3/
 expect "updateCheck=false" "$(render -f "$chart/ci/minimal-values.yaml" --set updateCheck.enabled=false)" "$update_env" false
+
+# Template updates are on unless turned off.
+fetch_env='select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].env[] | select(.name == "ZEABUR_TEMPLATE_FETCH*") | .name + "=" + .value'
+expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" "$fetch_env" ZEABUR_TEMPLATE_FETCH=true
+expect "templateFetch=false" "$(render -f "$chart/ci/minimal-values.yaml" --set templateFetch.enabled=false)" "$fetch_env" ZEABUR_TEMPLATE_FETCH=false
 expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" \
   'select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].env[] | select(.name == "ZEABUR_DEPLOYMENT") | .value' zeabur
 
 # The plan key: generated when no Secret is named, else the named one is mounted.
 out=$(render -f "$chart/ci/minimal-values.yaml")
 # 32 bytes, which is 44 characters of Base64 with one `=` of padding.
-expect minimal "$out" 'select(.kind == "Secret") | .data["plan-key"] | test("^[A-Za-z0-9+/]{43}=$")' true
+expect minimal "$out" 'select(.kind == "Secret" and .metadata.name == "zeabur-plan-key") | .data["plan-key"] | test("^[A-Za-z0-9+/]{43}=$")' true
 out=$(render -f "$chart/ci/full-values.yaml")
 expect full "$out" '[select(.kind == "Secret")] | length' 0
 expect full "$out" 'select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.volumes[] | select(.name == "plan-key") | .secret.secretName' \
   zeabur-plan-key
 
-# The image: the published one at the chart's appVersion, or exactly the digest a release pins
-# (`scripts/release.ts publish`).
+# The image: the published one at the chart's version, or exactly the digest a release pins
+# (the `publish` job of release.yml).
 image='select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].image'
-app_version=$(yq '.appVersion' "$chart/Chart.yaml")
-expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" "$image" "ghcr.io/zeabur-oss/zeabur:$app_version"
+chart_version=$(yq '.version' "$chart/Chart.yaml")
+expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" "$image" "ghcr.io/zeabur-oss/zeabur:$chart_version"
 digest="sha256:$(printf '%064d' 0)"
 expect digest "$(render -f "$chart/ci/minimal-values.yaml" --set image.tag=ignored --set image.digest="$digest")" \
   "$image" "ghcr.io/zeabur-oss/zeabur@$digest"
+# The release publishes only these two images, so a chart that runs any other cannot install.
+expected_images="ghcr.io/zeabur-oss/proxy:$chart_version
+ghcr.io/zeabur-oss/zeabur:$chart_version"
+images=$("$root/scripts/chart-images.sh" "$chart")
+[[ "$images" == "$expected_images" ]] || fail "the chart runs $images, not only Zeabur and Zeabur Proxy"
 
 # Everyone signed in reads the settings unless that is turned off.
 expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" \
@@ -166,9 +209,13 @@ expect "everyoneReads=false" "$(render -f "$chart/ci/minimal-values.yaml" --set 
 
 # Without the member roles there is no ClusterRole, and Zeabur offers only admin or no rights.
 out=$(render -f "$chart/ci/minimal-values.yaml" --set memberRoles.enabled=false)
-expect "memberRoles=false" "$out" '[select(.kind == "ClusterRole" or .kind == "ValidatingAdmissionPolicy" or .kind == "ValidatingAdmissionPolicyBinding")] | length' 0
+expect "memberRoles=false" "$out" '[select(.kind == "ClusterRole" or .metadata.name == "zeabur-project-namespace")] | length' 0
 expect "memberRoles=false" "$out" \
   'select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].env[] | select(.name == "ZEABUR_MEMBER_ROLES") | .value' false
+
+# Without systemHosts, projects may use any domain.
+out=$(render -f "$chart/ci/minimal-values.yaml" --set systemHosts.enabled=false)
+expect "systemHosts=false" "$out" '[select(.metadata.name | test("^zeabur-system-hosts"))] | length' 0
 
 # The terminal settings reach Zeabur as its flags; empty images stay Zeabur's pinned defaults.
 terminal_env='select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].env[] | select(.name | test("^ZEABUR_(DEBUG|TOOLS)_")) | .name + "=" + .value'
@@ -184,8 +231,26 @@ expect full "$(render -f "$chart/ci/full-values.yaml")" "$cluster_env" shop-prod
 
 # New public URLs: the suffixes and a ClusterIssuer reach Zeabur only when given.
 domain_env='[select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].env[] | select(.name == "ZEABUR_DOMAIN_SUFFIXES" or .name == "ZEABUR_CLUSTER_ISSUER") | .value] | join(",")'
-expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" "$domain_env" ""
+expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" "$domain_env" letsencrypt
 expect full "$(render -f "$chart/ci/full-values.yaml")" "$domain_env" "apps.example.test,example.test,letsencrypt"
+expect sslip "$(render -f "$chart/ci/minimal-values.yaml" --set global.domain=192.0.2.10.sslip.io)" \
+  "$domain_env" "192.0.2.10.sslip.io,letsencrypt"
+
+# A node's address becomes its sslip.io name; an IPv6 address has "-" for ":". `helm template` reads no
+# nodes, so a copy of the chart renders the helper for each address.
+sslip_chart="$(mktemp -d)/zeabur"
+cp -R "$chart" "$sslip_chart"
+printf '%s\n' 'names: {{ range list "192.0.2.10" "2001:DB8::10" }}{{ include "zeabur.sslipDomain" . }} {{ end }}' \
+  >"$sslip_chart/templates/sslip-names.yaml"
+got=$(helm template zeabur "$sslip_chart" -f "$chart/ci/minimal-values.yaml" --show-only templates/sslip-names.yaml | yq .names)
+[[ "$got" == "192.0.2.10.sslip.io 2001-db8--10.sslip.io" ]] || fail "sslip.io names: got '$got'"
+rm -rf "$(dirname "$sslip_chart")"
+
+# A client secret from a Secret of one's own: Identity gets the given hash, and the chart makes no Secret.
+own_client='[(select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.volumes[] | select(.name == "client-secret") | .secret.secretName), (select(.kind == "OAuthClient" and .metadata.name == "zeabur") | .spec.secretHash), (select(.kind == "Secret" and (.metadata.name | test("-client$"))) | .metadata.name)] | join(",")'
+client_hash="sha256:$(printf '%064d' 0)"
+expect "own client secret" "$(render -f "$chart/ci/minimal-values.yaml" --set issuer.clientSecret.existingSecret=zeabur-client \
+  --set issuer.clientSecret.hash="$client_hash")" "$own_client" "zeabur-client,$client_hash"
 
 # Extra CAs reach Zeabur only when given, from a ConfigMap or a Secret.
 extra_ca='select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec | [(.containers[0].env[] | select(.name == "ZEABUR_EXTRA_CA_FILE") | .value), (.volumes[] | select(.name == "extra-ca") | .secret.secretName // .configMap.name)] | join(",")'
@@ -193,6 +258,16 @@ expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" "$extra_ca" ""
 expect full "$(render -f "$chart/ci/full-values.yaml")" "$extra_ca" "/etc/zeabur/extra-ca/ca.crt,corp-ca"
 expect configMap "$(render -f "$chart/ci/minimal-values.yaml" --set extraTrustedCA.configMap=corp-ca)" \
   "$extra_ca" "/etc/zeabur/extra-ca/ca.crt,corp-ca"
+
+# The outbound proxy reaches Zeabur only when enabled, with the cluster's own names and ranges
+# bypassed, and leaves Zeabur Proxy alone.
+outbound_env='select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].env | map(select(.name == "HTTP_PROXY" or .name == "HTTPS_PROXY" or .name == "NO_PROXY") | .name + "=" + .value) | join(" ")'
+expect minimal "$(render -f "$chart/ci/minimal-values.yaml")" "$outbound_env" ""
+expect "outboundProxy off" "$(render -f "$chart/ci/minimal-values.yaml" --set outboundProxy.httpsProxy=http://p.example.test:3128)" "$outbound_env" ""
+expect full "$(render -f "$chart/ci/full-values.yaml")" "$outbound_env" \
+  "HTTPS_PROXY=http://proxy.example.test:3128 NO_PROXY=localhost,.svc,.cluster.local,10.42.0.0/16,10.43.0.0/16,.corp.example.test"
+expect "outboundProxy leaves proxy.*" "$(render -f "$chart/ci/full-values.yaml" --set proxy.enabled=false)" \
+  '[select(.metadata.name | test("proxy"))] | map(.kind) | join(",")' ClusterRole,ClusterRole
 
 # Zeabur Proxy: off unless asked for; on, a locked-down pod with no token that only Zeabur reaches,
 # over TLS whose CA (and only the CA) Zeabur trusts.
@@ -211,7 +286,7 @@ proxy_check() { # $1 = values name, $2 = rendered YAML
   expect "$1" "$2" "$container | .resources.limits.memory" 64Mi
   expect "$1" "$2" "$container | [.livenessProbe.httpGet.scheme, .readinessProbe.httpGet.scheme] | join(\",\")" HTTPS,HTTPS
   for env in $(query "$2" "$container | .env[].name"); do
-    grep -q "env = \"$env\"" "$root/crates/zeabur-proxy/src/main.rs" ||
+    rg -qF "env = \"$env\"" "$root/crates/zeabur-proxy/src/main.rs" ||
       fail "$1: Zeabur Proxy does not read $env"
   done
   expect "$1" "$2" "$zeabur | .volumes[] | select(.name == \"proxy-ca\") | .secret.items | map(.key) | join(\",\")" ca.crt
@@ -251,10 +326,20 @@ refuse() { # $1 = why, $@ = helm arguments
 refuse "a plain http public URL" --set publicUrl=http://zeabur.example.test
 refuse "a public URL with a path" --set publicUrl=https://zeabur.example.test/ui
 refuse "an issuer with a trailing slash" --set issuer.url=https://identity.example.test/
-refuse "no client secret" --set issuer.clientSecret.existingSecret=
+refuse "no domain where the nodes cannot be read" --set global.domain=
+refuse "a domain that is not a domain" --set global.domain=Example_Test
+refuse "no issuer without Zeabur Identity" --set identity.enabled=false
+refuse "no client secret without Zeabur Identity" --set identity.enabled=false \
+  --set issuer.url=https://identity.example.test
+refuse "a client Secret without its hash" --set issuer.clientSecret.existingSecret=zeabur-client
+refuse "a client secret hash that is not sha256" --set issuer.clientSecret.existingSecret=zeabur-client \
+  --set issuer.clientSecret.hash="$(printf '%064d' 0)"
 refuse "an HTTPRoute with no parent" --set httpRoute.enabled=true
 refuse "a metrics store without a port" --set metricsStore.service=observability/vm
+refuse "a plain http catalog" --set catalog.url=http://catalog.example.test/v1/
 refuse "an unknown value" --set replicas=2
+refuse "an outbound proxy with no address" --set outboundProxy.enabled=true
+refuse "an outbound proxy over https" --set outboundProxy.enabled=true --set outboundProxy.httpsProxy=https://p.example.test
 refuse "an extra CA from both a ConfigMap and a Secret" --set extraTrustedCA.configMap=a --set extraTrustedCA.secret=b
 refuse "a cluster name longer than 63 characters" --set clusterName="$(printf 'x%.0s' {1..64})"
 refuse "a cluster name on two lines" --set-json 'clusterName="a\nb"'
@@ -267,18 +352,123 @@ refuse "a tools resource Zeabur does not set" --set terminal.toolsResources.limi
 refuse "an image digest without its algorithm" --set image.digest="$(printf '%064d' 0)"
 refuse "a logs URL with https or a path" --set proxy.logs.url=https://vl.example.test:9428/select
 refuse "metrics through the proxy from a named port" --set proxy.enabled=true --set metricsStore.service=monitoring/prometheus:web
-refuse "the experience program without an installation ID" --set telemetry.enabled=true
 refuse "an installation ID that is not a UUID" --set telemetry.enabled=true --set telemetry.installationId=machine-1
 refuse "an installation ID that is not a UUID" --set telemetry.installationId=machine-1
 refuse "an apiServer address that is not a CIDR" --set 'proxy.apiServer[0]=kubernetes.default'
 if render >/dev/null 2>&1; then fail "accepted no values at all"; fi
 
-# The experience program is off unless it is turned on with an installation ID.
+# The experience program is on by default, with an installation ID the chart makes and keeps in a
+# ConfigMap; a set ID replaces it, and telemetry.enabled=false sends nothing.
 env='select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].env[]'
+telemetry_env="[$env | select(.name == \"ZEABUR_TELEMETRY_ENABLED\" or .name == \"ZEABUR_INSTALLATION_ID\")]"
+id_map='select(.kind == "ConfigMap" and .metadata.name == "zeabur-installation-id")'
 id=0a1b2c3d-0000-4000-8000-000000000000
-expect telemetry "$(render -f "$chart/ci/minimal-values.yaml")" "[$env | select(.name == \"ZEABUR_TELEMETRY_ENABLED\" or .name == \"ZEABUR_INSTALLATION_ID\")] | length" 0
-expect telemetry "$(render -f "$chart/ci/minimal-values.yaml" --set telemetry.enabled=true --set telemetry.installationId=$id)" \
-  "[$env | select(.name == \"ZEABUR_TELEMETRY_ENABLED\" or .name == \"ZEABUR_INSTALLATION_ID\") | .value] | join(\",\")" "true,$id"
+out=$(render -f "$chart/ci/minimal-values.yaml")
+expect telemetry "$out" "$telemetry_env | map(.value // .valueFrom.configMapKeyRef.name + \"/\" + .valueFrom.configMapKeyRef.key) | join(\",\")" \
+  "true,zeabur-installation-id/id"
+[[ "$(query "$out" "$id_map | .data.id")" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] ||
+  fail "telemetry: the chart's installation ID is not a random UUID"
+out=$(render -f "$chart/ci/minimal-values.yaml" --set telemetry.installationId=$id)
+expect telemetry "$out" "$telemetry_env | map(.value) | join(\",\")" "true,$id"
+expect telemetry "$out" "[$id_map] | length" 0
+out=$(render -f "$chart/ci/minimal-values.yaml" --set telemetry.enabled=false)
+expect telemetry "$out" "$telemetry_env | length" 0
+expect telemetry "$out" "[$id_map] | length" 0
+
+# With Zeabur Identity, the chart registers Zeabur as its client: the redirect URI at the public
+# URL, the hash of the client secret Zeabur reads, and the addresses under global.domain. It also
+# registers kubectl, a public client for kubelogin on 127.0.0.1:8000.
+out=$(render_all -f "$chart/ci/minimal-values.yaml")
+client='select(.kind == "OAuthClient" and .metadata.name == "zeabur")'
+expect identity "$out" 'select(.kind == "OAuthClient" and .metadata.name == "kubectl") | [.metadata.namespace, .spec.type, .spec.redirectUris[0], (.spec.audiences | join(",")), has("secretHash")] | join(" ")' \
+  "zeabur-identity Public http://127.0.0.1:8000/ kubernetes false"
+expect identity "$out" "$client | [.metadata.namespace, .metadata.name, .spec.type, .spec.redirectUris[0], .spec.homeUrl, (.spec.audiences | join(\",\"))] | join(\" \")" \
+  "zeabur-identity zeabur Confidential https://zeabur.example.test/auth/callback https://zeabur.example.test/ kubernetes"
+secret=$(query "$out" 'select(.kind == "Secret" and .metadata.name == "zeabur-client") | .data["client-secret"]' | base64 -d)
+sum=$(printf %s "$secret" | sha256sum)
+[[ "$(query "$out" "$client | .spec.secretHash")" == "sha256:${sum%% *}" ]] ||
+  fail "identity: the OAuthClient's secretHash is not the hash of the client secret Zeabur reads"
+expect identity "$out" '[select(.kind == "Deployment" and .metadata.name == "zeabur") | .spec.template.spec.containers[0].env[] | select(.name == "ZEABUR_PUBLIC_URL" or .name == "ZEABUR_ISSUER_URL") | .value] | join(",")' \
+  "https://zeabur.example.test,https://identity.example.test"
+expect identity "$out" '[select(.kind == "Ingress") | .metadata.annotations["cert-manager.io/cluster-issuer"] + " " + .spec.tls[0].hosts[0]] | sort | join(",")' \
+  "letsencrypt identity.example.test,letsencrypt zeabur.example.test"
+expect full "$(render_all -f "$chart/ci/full-values.yaml")" '[select(.kind == "OAuthClient" or .metadata.namespace == "zeabur-identity")] | length' 0
+
+# The components are installed once, after `helm install`, in order, by a Job that is not a Helm
+# hook, so its failure does not fail the release. Its cluster-admin binding is gone when it
+# succeeds, and an upgrade renders none of it.
+hook='select(.metadata.annotations."helm.sh/hook")'
+expect components "$out" "[$hook | .kind + \"/\" + .metadata.name] | sort | join(\",\")" \
+  "Job/zeabur-identity-setup,Role/zeabur-identity-setup,RoleBinding/zeabur-identity-setup,ServiceAccount/zeabur-identity-setup"
+expect components "$out" "[select(.metadata.name == \"zeabur-components\") | .metadata.annotations.\"argocd.argoproj.io/hook-delete-policy\"] | unique | join(\",\")" \
+  BeforeHookCreation,HookSucceeded
+expect components "$out" 'select(.kind == "ClusterRoleBinding" and .metadata.name == "zeabur-components") | .roleRef.name' cluster-admin
+expect components "$(render_all -f "$chart/ci/full-values.yaml")" \
+  'select(.kind == "Job" and .metadata.name == "zeabur-components") | .spec.template.spec | [(.initContainers[], .containers[]) | .args | join(" ")] | join(",")' \
+  "components install cert-manager --timeout=4m,components install local-path --timeout=4m --revoke=zeabur-components"
+expect components "$out" \
+  'select(.kind == "Job" and .metadata.name == "zeabur-components") | .spec.template.metadata.labels."app.kubernetes.io/name"' \
+  zeabur-components
+for args in "--set components.install=null" "--is-upgrade"; do
+  # shellcheck disable=SC2086 # $args is several helm arguments.
+  expect "components ($args)" "$(render_all -f "$chart/ci/minimal-values.yaml" $args)" \
+    '[select(.metadata.name == "zeabur-components")] | length' 0
+done
+
+# Each components container reaches the catalog as Zeabur does: the same extra CAs and proxy.
+outbound='.spec.template.spec | (.initContainers // []) + .containers | map([(.env | map(select(.name | test("^(ZEABUR_EXTRA_CA_FILE|HTTPS?_PROXY|NO_PROXY)$")) | .name + "=" + .value) | join(" ")), (.volumeMounts // [] | map(select(.name == "extra-ca") | .mountPath) | join(" "))] | join(" ")) | unique | join(",")'
+extra_ca_volume='.spec.template.spec.volumes // [] | map(select(.name == "extra-ca")) | to_json'
+for args in "-f $chart/ci/minimal-values.yaml" \
+  "-f $chart/ci/full-values.yaml --set outboundProxy.enabled=true --set outboundProxy.httpsProxy=http://proxy.example.test:3128" \
+  "-f $chart/ci/minimal-values.yaml --set extraTrustedCA.configMap=corp-ca"; do
+  # shellcheck disable=SC2086 # $args is several helm arguments.
+  rendered=$(render_all $args)
+  for expression in "$outbound" "$extra_ca_volume"; do
+    server=$(query "$rendered" "select(.kind == \"Deployment\" and .metadata.name == \"zeabur\") | $expression")
+    expect "components ($args)" "$rendered" \
+      "select(.kind == \"Job\" and .metadata.name == \"zeabur-components\") | $expression" "$server"
+  done
+done
+
+# The security contexts, the ServiceAccount's annotations and the priority class: the defaults
+# are the locked-down contexts the checks above assert, and each value reaches every pod it names.
+sec_args=(-f "$chart/ci/minimal-values.yaml" --set proxy.enabled=true
+  --set podSecurityContext.runAsUser=1000 --set podSecurityContext.runAsGroup=null
+  --set securityContext.readOnlyRootFilesystem=false
+  --set-string 'serviceAccount.annotations.example\.test/role=zeabur'
+  --set priorityClassName=system-cluster-critical)
+rendered=$(render_all "${sec_args[@]}")
+for workload in 'Deployment" and .metadata.name == "zeabur' 'Deployment" and .metadata.name == "zeabur-proxy' 'Job" and .metadata.name == "zeabur-components'; do
+  pod_spec="select(.kind == \"$workload\") | .spec.template.spec"
+  expect "pod security context" "$rendered" "$pod_spec | .securityContext | [.runAsUser, .runAsGroup, .runAsNonRoot, .fsGroup] | join(\",\")" "1000,,true,65532"
+  expect "priorityClassName" "$rendered" "$pod_spec | .priorityClassName" system-cluster-critical
+done
+for workload in 'Deployment" and .metadata.name == "zeabur' 'Deployment" and .metadata.name == "zeabur-proxy'; do
+  expect "container security context" "$rendered" \
+    "select(.kind == \"$workload\") | .spec.template.spec.containers[0].securityContext | [.readOnlyRootFilesystem, .allowPrivilegeEscalation, .runAsNonRoot] | join(\",\")" "false,false,true"
+done
+expect "serviceAccount.annotations" "$rendered" \
+  'select(.kind == "ServiceAccount" and .metadata.name == "zeabur") | .metadata.annotations["example.test/role"]' zeabur
+expect "serviceAccount.annotations" "$rendered" \
+  '[select(.kind == "ServiceAccount" and .metadata.name != "zeabur") | .metadata.annotations["example.test/role"]] | map(select(. != null)) | length' 0
+rendered=$(render_all -f "$chart/ci/minimal-values.yaml" --set proxy.enabled=true)
+expect "priorityClassName unset" "$rendered" '[select(.kind == "Deployment" or .kind == "Job") | .spec.template.spec.priorityClassName] | map(select(. != null)) | length' 0
+expect "serviceAccount.annotations unset" "$rendered" '[select(.kind == "ServiceAccount" and (.metadata.name | test("^zeabur(-proxy)?$"))) | .metadata.annotations] | map(select(. != null)) | length' 0
+
+# helm-controller is off unless asked for. On, it watches kube-system with a pinned Job image, and
+# it is a cluster administrator, as K3s's own; the chart has no CRDs, so removing it keeps every
+# HelmChart and what they installed.
+hc='select(.metadata.labels."app.kubernetes.io/name" == "helm-controller")'
+expect "helmController off" "$(render_all -f "$chart/ci/minimal-values.yaml")" "[$hc] | length" 0
+rendered=$(render_all -f "$chart/ci/minimal-values.yaml" --set helmController.enabled=true)
+expect "helmController" "$rendered" "[$hc | .kind] | sort | join(\",\")" ClusterRoleBinding,Deployment,ServiceAccount
+expect "helmController" "$rendered" '[select(.kind == "CustomResourceDefinition")] | length' 0
+expect "helmController" "$rendered" "$hc | select(.kind == \"ClusterRoleBinding\") | .roleRef.name + \">\" + (.subjects[] | .namespace + \"/\" + .name)" \
+  cluster-admin\>zeabur/zeabur-helm-controller
+hc_container="$hc | select(.kind == \"Deployment\") | .spec.template.spec.containers[0]"
+expect "helmController" "$rendered" "$hc_container | .env[] | select(.name == \"NAMESPACE\") | .value" kube-system
+expect "helmController" "$rendered" "$hc_container | [.image, (.env[] | select(.name == \"DEFAULT_JOB_IMAGE\") | .value)] | map(test(\"@sha256:[0-9a-f]{64}$\")) | all" true
+expect "helmController" "$rendered" "$hc_container | .securityContext | [.readOnlyRootFilesystem, .allowPrivilegeEscalation, .runAsNonRoot] | join(\",\")" true,false,true
 
 if ((failures > 0)); then
   echo "$failures chart check(s) failed" >&2

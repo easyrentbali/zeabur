@@ -4,9 +4,6 @@ import type { Health } from "@/model/service"
 
 type NodeShell = Schemas.NodeShellView
 
-/** Never a project's: only cluster administrators may create or exec pods in it. */
-export const NODE_SHELL_NAMESPACE = "zeabur-node-shell"
-
 export function nodeShellUrl(location: Pick<Location, "protocol" | "host">, pod: string): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:"
   return `${scheme}//${location.host}/api/v1/cluster/node-shells/${encodeURIComponent(pod)}/terminal`
@@ -34,7 +31,3 @@ export function shellsOn(shells: readonly NodeShell[], node: string): NodeShell[
 /** Only its opener may enter, and only while it runs. */
 export const enters = (shell: Pick<NodeShell, "mine" | "phase">) =>
   shell.mine && shell.phase === "running"
-
-export function subjectName(subject: Schemas.ShellSubject): string {
-  return subject.namespace ? `${subject.namespace}/${subject.name}` : subject.name
-}

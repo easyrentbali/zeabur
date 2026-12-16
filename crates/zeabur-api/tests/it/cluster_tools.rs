@@ -1,32 +1,27 @@
 //! A kubectl terminal for the whole cluster: the plan that starts its pod in the terminal
 //! namespace with Zeabur's own service account, reuse, the list, the terminal whose kubeconfig
 //! starts in `default`, and the refusals: someone who is not a cluster administrator, a binding
-//! that lets anyone but Zeabur into the pod's namespace, the person's own computer, a plan the
-//! cluster moved past. Project and cluster tools pods stay apart.
+//! that lets anyone but Zeabur into the pod's namespace, the person's own computer, an apply by
+//! someone no longer an administrator. Project and cluster tools pods stay apart.
 
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
-    use std::sync::Arc;
     use std::time::Duration;
 
     use axum::Router;
     use axum::http::StatusCode;
-    use axum::http::request::Parts;
     use futures_util::StreamExt as _;
-    use secrecy::SecretString;
     use serde_json::{Value, json};
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     use zeabur_api::Settings;
-    use zeabur_api::access::{ClusterAccess, Handoff};
-    use zeabur_core::problem::Problem;
     use zeabur_kube::k8s_openapi::api::core::v1::Namespace;
-    use zeabur_kube::k8s_openapi::jiff::{SignedDuration, Timestamp};
     use zeabur_kube::memory::{MemoryCluster, State};
-    use zeabur_kube::{Cluster, DynamicObject, Identity, ServedResource};
+    use zeabur_kube::{Identity, ServedResource};
 
     use crate::common::{app, send};
+    use crate::support::TestApi;
 
     const NAMESPACE: &str = "zeabur-terminals";
     const TOKEN: &str = "eyJhbGciOi.secret-token-of-alice.sig";
@@ -41,6 +36,7 @@ mod tests {
             identity: Identity {
                 username: "zeabur:alice@example.com".to_owned(),
                 groups: vec!["zeabur:admins".to_owned()],
+                ..Identity::default()
             },
             namespaces: vec![namespace("shop")],
             ..State::default()
@@ -53,50 +49,29 @@ mod tests {
             identity: Identity {
                 username: "system:serviceaccount:zeabur:zeabur".to_owned(),
                 groups: Vec::new(),
+                ..Identity::default()
             },
             namespaces: vec![namespace(NAMESPACE)],
             ..State::default()
         })
     }
 
-    /// The in-cluster server's view of one administrator, whose token is handed to tools pods.
-    struct Signed(Arc<dyn Cluster>);
-
-    impl ClusterAccess for Signed {
-        fn for_request(&self, _parts: &Parts) -> Result<Arc<dyn Cluster>, Box<Problem>> {
-            Ok(Arc::clone(&self.0))
-        }
-
-        fn handoff(&self, _parts: &Parts) -> Option<Handoff> {
-            Some(Handoff {
-                token: zeabur_kube::UserToken::new(SecretString::from(TOKEN)).unwrap(),
-                expires_at: Timestamp::now() + SignedDuration::from_mins(10),
-            })
-        }
-    }
-
     fn signed(cluster: &MemoryCluster, zeabur: &MemoryCluster) -> Router {
         let mut settings = Settings::default();
         settings.terminal.tools_grace = Duration::ZERO;
-        zeabur_api::router_with_terminals(
-            Arc::new(Signed(Arc::new(cluster.clone()))),
-            settings,
-            Arc::new(zeabur.clone()),
-        )
+        TestApi::new(cluster)
+            .signed_in(TOKEN)
+            .with_settings(settings)
+            .with_terminals(zeabur)
+            .router()
     }
 
     async fn plan(app: &Router) -> (StatusCode, Value) {
         send(app, "POST", "/api/v1/cluster/tools/plan", None).await
     }
 
-    async fn apply(app: &Router, planned: &Value) -> (StatusCode, Value) {
-        send(
-            app,
-            "POST",
-            "/api/v1/cluster/tools/apply",
-            Some(&json!({"token": planned["token"]})),
-        )
-        .await
+    async fn apply(app: &Router) -> (StatusCode, Value) {
+        send(app, "POST", "/api/v1/cluster/tools/apply", None).await
     }
 
     fn stored(cluster: &MemoryCluster, namespace: &str) -> Vec<Value> {
@@ -126,16 +101,25 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|w| w["kind"].as_str().unwrap())
+            .map(|w| w["target"]["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["Pod"]);
-        assert_eq!(planned["warnings"][0]["code"], "toolsPod");
+        assert_eq!(planned["warnings"][0]["type"], "toolsPod");
         assert_eq!(planned["warnings"][0]["namespace"], NAMESPACE);
-        let name = planned["pod"].as_str().unwrap().to_owned();
+        let prefix = planned["pod"].as_str().unwrap().to_owned();
+        assert!(
+            prefix.ends_with('-'),
+            "kube-apiserver names the pod: {prefix}"
+        );
 
-        let (status, applied) = apply(&app, &planned).await;
+        let (status, applied) = apply(&app).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
-        assert_eq!(applied, json!({"pod": name, "namespace": NAMESPACE}));
+        assert_eq!(applied["namespace"], NAMESPACE);
+        let name = applied["pod"].as_str().unwrap().to_owned();
+        assert!(
+            name.len() > prefix.len() && name.starts_with(&prefix),
+            "{name}"
+        );
         assert_eq!(
             cluster.inspect(|s| s.writes.len()),
             Some(0),
@@ -151,7 +135,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{again}");
         assert_eq!(again["writes"], json!([]));
         assert_eq!(again["pod"], name.as_str());
-        assert_eq!(again["warnings"][0]["code"], "toolsPodReused");
+        assert_eq!(again["warnings"][0]["type"], "toolsPodReused");
 
         let (_, listed) = send(&app, "GET", "/api/v1/cluster/tools", None).await;
         assert_eq!(listed["available"], true);
@@ -167,8 +151,7 @@ mod tests {
         let cluster = cluster();
         let zeabur = zeabur();
         let app = signed(&cluster, &zeabur);
-        let (_, planned) = plan(&app).await;
-        let (status, applied) = apply(&app, &planned).await;
+        let (status, applied) = apply(&app).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         let name = applied["pod"].as_str().unwrap().to_owned();
         zeabur.update(|state| {
@@ -227,19 +210,9 @@ mod tests {
         assert_eq!(tools["available"], false);
     }
 
-    fn rbac(kind: &str, namespace: Option<&str>, body: &Value) -> DynamicObject {
-        let mut object = body.clone();
-        object["apiVersion"] = json!("rbac.authorization.k8s.io/v1");
-        object["kind"] = json!(kind);
-        if let Some(namespace) = namespace {
-            object["metadata"]["namespace"] = json!(namespace);
-        }
-        serde_json::from_value(object).unwrap()
-    }
-
-    /// RBAC served, a Role in the terminal namespace and in `shop` that lets in `pods/exec`, and
-    /// Zeabur's own binding.
-    fn with_exec_roles(cluster: &MemoryCluster) {
+    /// RBAC served, and an operator's service account that may exec into pods in every namespace,
+    /// as CloudNativePG's `cnpg-cloudnative-pg` ClusterRole grants.
+    fn with_operator_exec(cluster: &MemoryCluster) {
         cluster.update(|s| {
             for (plural, kind, namespaced) in [
                 ("clusterroles", "ClusterRole", false),
@@ -255,94 +228,68 @@ mod tests {
                     namespaced,
                 ));
             }
-            s.dynamic.push(rbac(
-                "RoleBinding",
-                Some(NAMESPACE),
-                &json!({"metadata": {"name": "zeabur-terminals"},
-                    "roleRef": {"kind": "Role", "name": "exec"},
-                    "subjects": [{"kind": "ServiceAccount", "name": "zeabur",
-                                  "namespace": "zeabur"}]}),
-            ));
-            for namespace in [NAMESPACE, "shop"] {
-                s.dynamic.push(rbac(
-                    "Role",
-                    Some(namespace),
-                    &json!({"metadata": {"name": "exec"}, "rules": [
-                        {"apiGroups": [""], "resources": ["pods/exec"], "verbs": ["create"]}]}),
-                ));
-                s.dynamic.push(rbac(
-                    "RoleBinding",
-                    Some(namespace),
-                    &json!({"metadata": {"name": "ops-exec"},
-                        "roleRef": {"kind": "Role", "name": "exec"},
-                        "subjects": [{"kind": "Group", "name": "ops"}]}),
-                ));
+            for (kind, body) in [
+                (
+                    "ClusterRole",
+                    json!({"metadata": {"name": "cnpg-cloudnative-pg"}, "rules": [
+                        {"apiGroups": [""], "resources": ["pods/exec"],
+                         "verbs": ["create", "get"]}]}),
+                ),
+                (
+                    "ClusterRoleBinding",
+                    json!({"metadata": {"name": "cnpg-cloudnative-pg"},
+                        "roleRef": {"kind": "ClusterRole", "name": "cnpg-cloudnative-pg"},
+                        "subjects": [{"kind": "ServiceAccount", "name": "cnpg-cloudnative-pg",
+                                      "namespace": "cnpg-system"}]}),
+                ),
+            ] {
+                let mut object = body;
+                object["apiVersion"] = json!("rbac.authorization.k8s.io/v1");
+                object["kind"] = json!(kind);
+                s.dynamic.push(serde_json::from_value(object).unwrap());
             }
         });
     }
 
     #[tokio::test]
-    async fn a_binding_that_lets_others_into_its_namespace_blocks_the_plan() {
+    async fn an_operator_that_may_exec_everywhere_does_not_keep_the_terminal_closed() {
         let cluster = cluster();
-        with_exec_roles(&cluster);
+        with_operator_exec(&cluster);
         let zeabur = zeabur();
         let app = signed(&cluster, &zeabur);
         let (status, planned) = plan(&app).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
-        assert_eq!(planned.get("token"), None);
-        assert_eq!(
-            planned["exposed"],
-            json!([{"kind": "RoleBinding", "name": "ops-exec", "role": "Role/exec",
-                    "rights": ["create pods/exec"],
-                    "subjects": [{"kind": "Group", "name": "ops"}]}])
-        );
-
-        cluster.update(|s| {
-            s.dynamic.retain(|o| {
-                !(o.metadata.name.as_deref() == Some("ops-exec")
-                    && o.metadata.namespace.as_deref() == Some(NAMESPACE))
-            });
-        });
-        let (_, planned) = plan(&app).await;
-        assert_eq!(
-            planned["exposed"],
-            json!([]),
-            "a binding in shop does not count"
-        );
-        assert!(planned["token"].is_string(), "{planned}");
-
-        cluster.update(|s| {
-            s.dynamic.push(rbac(
-                "RoleBinding",
-                Some(NAMESPACE),
-                &json!({"metadata": {"name": "late"},
-                    "roleRef": {"kind": "Role", "name": "exec"},
-                    "subjects": [{"kind": "User", "name": "zeabur:bob"}]}),
-            ));
-        });
-        let (status, refused) = apply(&app, &planned).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
-        assert_eq!(refused["kind"], "conflict", "{refused}");
-        assert_eq!(stored(&zeabur, NAMESPACE), Vec::<Value>::new());
+        let (status, applied) = apply(&app).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        assert_eq!(stored(&zeabur, NAMESPACE).len(), 1);
     }
 
     #[tokio::test]
-    async fn a_plan_the_cluster_moved_past_is_refused() {
+    async fn an_apply_works_the_plan_out_again_so_a_pod_started_since_is_used() {
         let cluster = cluster();
         let zeabur = zeabur();
         let app = signed(&cluster, &zeabur);
         let (_, planned) = plan(&app).await;
-        let (status, _) = apply(&app, &planned).await;
-        assert_eq!(status, StatusCode::OK);
-        let (_, stale) = plan(&app).await;
-        assert_eq!(stale["warnings"][0]["code"], "toolsPodReused", "{stale}");
-        zeabur.update(|s| {
-            let pod = &mut s.objects.get_mut(NAMESPACE).unwrap().pods[0];
-            pod.metadata.name = Some("zeabur-tools-other".to_owned());
-        });
-        let (status, refused) = apply(&app, &stale).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(planned["writes"].as_array().unwrap().len(), 1);
+        let (status, first) = apply(&app).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let (status, second) = apply(&app).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second["pod"], first["pod"]);
         assert_eq!(stored(&zeabur, NAMESPACE).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_apply_is_refused_to_someone_no_longer_a_cluster_administrator() {
+        let cluster = cluster();
+        let zeabur = zeabur();
+        let app = signed(&cluster, &zeabur);
+        let (status, planned) = plan(&app).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        cluster.update(|s| s.cluster_wide_denied = true);
+        let (status, refused) = apply(&app).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+        assert_eq!(stored(&zeabur, NAMESPACE), Vec::<Value>::new());
     }
 
     type Socket = tokio_tungstenite::WebSocketStream<

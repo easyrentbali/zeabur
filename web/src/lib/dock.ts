@@ -1,6 +1,9 @@
 // The terminals docked under every page: which are open and which is shown. Kept here, outside the
 // pages, so a terminal lives on while the person moves between pages and services.
-import { load, save, store } from "@/lib/stores"
+import * as z from "zod/mini"
+
+import { persisted, store } from "@/lib/stores"
+import { databaseKind } from "@/lib/place"
 
 export interface ServiceRef {
   kind: string
@@ -8,6 +11,7 @@ export interface ServiceRef {
 }
 
 export interface DatabaseRef {
+  /** `databaseKind`: the engine, or the provider of a database Zeabur did not create. */
   engine: string
   name: string
 }
@@ -22,6 +26,8 @@ export type DockTab =
       asked: number
       /** The tools pod the last ask named. */
       pod?: string
+      /** Typed into the terminal for the last ask, in place of the line being typed. */
+      input?: string
     }
   | {
       id: string
@@ -52,21 +58,12 @@ export interface DockState {
 
 export const dock = store<DockState>({ open: false, tabs: [], focus: 0 })
 
-const heightKey = "zeabur.dock.height"
 export const dockMinHeight = 160
-const dockDefaultHeight = 320
-
-export const dockHeight = (() => {
-  const saved = Number(load(heightKey))
-  const value = store(Number.isFinite(saved) && saved >= dockMinHeight ? saved : dockDefaultHeight)
-  return {
-    ...value,
-    set: (height: number) => {
-      value.set(height)
-      save(heightKey, String(height))
-    },
-  }
-})()
+export const dockHeight = persisted(
+  "zeabur.dock.height",
+  z.number().check(z.gte(dockMinHeight)),
+  320,
+)
 
 const update = (patch: Partial<DockState>) => dock.set({ ...dock.get(), ...patch })
 
@@ -104,11 +101,11 @@ export function openShell(
 /** Opens a terminal in the database's server, or shows the one already open. */
 export const openDatabaseShell = (
   project: string,
-  database: DatabaseRef & { kind: string },
+  database: DatabaseRef & { kind: string; provider?: string; unmanaged?: boolean },
   pod?: string,
 ) =>
   openShell(project, { kind: database.kind, name: database.name }, pod, {
-    engine: database.engine,
+    engine: databaseKind(database),
     name: database.name,
   })
 
@@ -122,21 +119,33 @@ export const openClusterKubectl = (options?: KubectlOptions) => openTools(undefi
 
 interface KubectlOptions {
   pod?: string
+  /** Typed into the terminal once it is open, in place of the line being typed. */
+  command?: string
+  /** Runs `command` at once; otherwise the person reads it and presses Enter. */
+  run?: boolean
 }
+
+/** Ctrl+U first: the shell drops what is typed before the cursor, so the command never joins a
+ * half-typed one. */
+const typed = (command: string | undefined, run = false) =>
+  command === undefined ? undefined : `\u0015${command}${run ? "\r" : ""}`
 
 /** `@` is in no namespace's name, so the cluster's never meets a project's. */
 const kubectlId = (project: string | undefined) =>
   project === undefined ? "kubectl@cluster" : `kubectl:${project}`
 
-function openTools(project: string | undefined, { pod }: KubectlOptions = {}) {
+function openTools(project: string | undefined, { pod, command, run }: KubectlOptions = {}) {
   const state = dock.get()
+  const input = typed(command, run)
   const id = kubectlId(project)
   const found = state.tabs.find((tab) => tab.id === id)
   const tabs = found
     ? state.tabs.map((tab) =>
-        tab.id === id && tab.kind === "kubectl" ? { ...tab, asked: tab.asked + 1, pod } : tab,
+        tab.id === id && tab.kind === "kubectl"
+          ? { ...tab, asked: tab.asked + 1, pod, input }
+          : tab,
       )
-    : [...state.tabs, { id, kind: "kubectl" as const, project, asked: 1, pod }]
+    : [...state.tabs, { id, kind: "kubectl" as const, project, asked: 1, pod, input }]
   dock.set({ tabs, active: id, open: true, focus: state.focus + 1 })
 }
 
@@ -155,6 +164,16 @@ export function updateShell(id: string, patch: { pod?: string; container?: strin
   update({
     tabs: state.tabs.map((tab) =>
       tab.id === id && tab.kind === "shell" ? { ...tab, ...patch } : tab,
+    ),
+  })
+}
+
+/** Clears a kubectl tab's input once the terminal has it, so a new session does not type it again. */
+export function clearInput(id: string) {
+  const state = dock.get()
+  update({
+    tabs: state.tabs.map((tab) =>
+      tab.id === id && tab.kind === "kubectl" ? { ...tab, input: undefined } : tab,
     ),
   })
 }

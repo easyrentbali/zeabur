@@ -4,19 +4,16 @@
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use zeabur_api::Settings;
-    use zeabur_api::access::SingleCluster;
-    use zeabur_api::account::Fixed;
-    use zeabur_api::plan_token::PlanKey;
     use zeabur_kube::k8s_openapi::api::core::v1::Namespace;
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{AccessRule, AccessRules, Identity};
 
-    use crate::common::{app, app_with, send};
+    use crate::common::{app, send};
+    use crate::support::TestApi;
 
     fn namespace(name: &str, adopted: bool) -> Namespace {
         let labels = if adopted {
@@ -29,16 +26,13 @@ mod tests {
         .unwrap()
     }
 
-    fn rules(verbs: &[&str], resources: &[&str]) -> AccessRules {
-        let owned = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
+    fn rules(verbs: &[&str]) -> AccessRules {
         AccessRules {
             rules: vec![AccessRule {
-                verbs: owned(verbs),
+                verbs: verbs.iter().map(|s| (*s).to_owned()).collect(),
                 groups: vec![String::new()],
-                resources: owned(resources),
-                names: Vec::new(),
             }],
-            incomplete: true,
+            incomplete: false,
         }
     }
 
@@ -50,6 +44,7 @@ mod tests {
                     "zeabur:developers".to_owned(),
                     "system:authenticated".to_owned(),
                 ],
+                ..Identity::default()
             },
             namespaces: vec![
                 namespace("web", true),
@@ -60,6 +55,7 @@ mod tests {
             ],
             access_rules,
             cluster_wide_denied: !admin,
+            refused_rights: ["create rolebindings".to_owned()].into(),
             ..State::default()
         })
     }
@@ -74,11 +70,8 @@ mod tests {
     async fn you_are_who_the_cluster_says_with_a_role_per_adopted_project() {
         let cluster = cluster(
             BTreeMap::from([
-                (
-                    "web".to_owned(),
-                    Some(rules(&["get", "list"], &["pods", "pods/log"])),
-                ),
-                ("api".to_owned(), Some(rules(&["get"], &["configmaps"]))),
+                ("web".to_owned(), Some(rules(&["get", "list"]))),
+                ("api".to_owned(), Some(rules(&["get", "patch"]))),
                 ("billing".to_owned(), None),
             ]),
             false,
@@ -93,12 +86,30 @@ mod tests {
         assert_eq!(
             body["projects"],
             json!([
-                {"name": "api", "role": "none"},
+                {"name": "api", "role": "developer"},
                 {"name": "billing"},
                 {"name": "web", "role": "viewer"},
             ])
         );
         assert!(body.get("manageSignInUrl").is_none());
+    }
+
+    /// Without pods to list, a read-only project gives no role; the right to create RoleBindings
+    /// there gives Admin.
+    #[tokio::test]
+    async fn the_role_follows_the_access_reviews_of_the_project() {
+        let cluster = cluster(
+            BTreeMap::from([("web".to_owned(), Some(rules(&["get"])))]),
+            false,
+        );
+        cluster.update(|s| {
+            s.refused_rights.insert("list pods".to_owned());
+        });
+        let body = account(&cluster).await;
+        assert_eq!(body["projects"][2], json!({"name": "web", "role": "none"}));
+        cluster.update(|s| s.refused_rights.clear());
+        let body = account(&cluster).await;
+        assert_eq!(body["projects"][2], json!({"name": "web", "role": "admin"}));
     }
 
     #[tokio::test]
@@ -128,13 +139,10 @@ mod tests {
     async fn the_page_for_sign_in_methods_is_the_configured_one_else_the_issuers() {
         let cluster = cluster(BTreeMap::new(), false);
         let found = |url: Option<&str>, settings: Settings| {
-            zeabur_api::router_with_key(
-                Arc::new(SingleCluster(Arc::new(cluster.clone()))),
-                PlanKey::from_bytes([7; 32]),
-                settings,
-                Arc::new(Fixed(url.map(str::to_owned))),
-                None,
-            )
+            TestApi::new(&cluster)
+                .with_settings(settings)
+                .with_sign_in(url)
+                .router()
         };
         let configured = Settings {
             account_url: Some("https://id.example.com/me".to_owned()),
@@ -151,7 +159,7 @@ mod tests {
             ),
             (found(None, Settings::default()), Value::Null),
             (
-                app_with(&cluster, configured),
+                TestApi::new(&cluster).with_settings(configured).router(),
                 json!("https://id.example.com/me"),
             ),
         ] {

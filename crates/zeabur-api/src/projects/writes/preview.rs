@@ -1,6 +1,8 @@
 //! What a plan does once applied, beyond the fields it writes: which workloads roll and whether
-//! that leaves a moment with no pod, whether the new pods fit, what data goes, and which fields
-//! it removes.
+//! that leaves a moment with no pod, what data goes, and which fields it removes.
+//!
+//! The preview does not predict whether new pods fit. After apply, the rollout shows its progress
+//! and the reason a pod cannot start.
 //!
 //! # Rollouts
 //!
@@ -9,33 +11,26 @@
 //! [k8s-statefulset-updates] [k8s-daemonset-updates]:
 //!
 //! - a Deployment's `Recreate` stops every pod before starting new ones: a moment with none;
-//! - a Deployment's `RollingUpdate` keeps `replicas - maxUnavailable` pods (25% each by default,
-//!   `maxSurge` rounded up and `maxUnavailable` down) and adds up to `maxSurge` new ones first;
-//!   with no surge and every pod allowed to be unavailable, there is a moment with none;
+//! - a Deployment's `RollingUpdate` keeps `replicas - maxUnavailable` pods (`maxSurge` rounded up
+//!   and `maxUnavailable` down) and adds up to `maxSurge` new ones first; with no surge and every
+//!   pod allowed to be unavailable, there is a moment with none;
 //! - a StatefulSet replaces one pod at a time, stopping it first: with one replica, a moment with
 //!   none. With `OnDelete` the pods change only when they are deleted;
 //! - a DaemonSet replaces the pod of each node, stopping it first unless `maxSurge` is set.
 //!
+//! The workload after the write is the answer to the plan's dry run, so its strategy, replicas and
+//! their numbers are those kube-apiserver fills in when the object leaves them out.
+//!
 //! A ConfigMap or Secret change reaches containers that read it into variables only when they
 //! restart (the plan's `restartNeeded` warning); those workloads are listed as `pendingRestart`.
-//!
-//! # Fit
-//!
-//! The pods a plan adds (the surge of a rolling Deployment, new replicas) and the growth of each
-//! replaced pod's requests are checked against the namespace's `ResourceQuotas` (`hard - used`)
-//! [k8s-quota] and against what the ready, schedulable nodes have left (`allocatable` minus the
-//! requests of their pods, summed as `kubectl describe node` sums them, see
-//! `crate::cluster::capacity`) [k8s-scheduling]. Only requests are compared: node selectors,
-//! affinity, taints and volume topology can still keep a pod off a node with room, so `fits`
-//! means the requests fit, and a blocker is certain.
 //!
 //! # Data
 //!
 //! A deleted claim's data may go with it (the plan's `claimDataMayBeLost` warning names the reclaim
 //! policy). A pod's `emptyDir` volumes live only as long as the pod [k8s-emptydir], so a workload
-//! that rolls or is deleted loses them. A StatefulSet whose
-//! `persistentVolumeClaimRetentionPolicy` says `Delete` takes its claims with it when it is
-//! deleted or scaled down [k8s-statefulset-pvc-retention].
+//! that rolls or is deleted loses them. A StatefulSet whose `persistentVolumeClaimRetentionPolicy`
+//! says `Delete` takes its claims with it when it is deleted or scaled down
+//! [k8s-statefulset-pvc-retention].
 //!
 //! # Removed fields
 //!
@@ -46,29 +41,37 @@
 //! [k8s-deployment-strategy]: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#strategy
 //! [k8s-statefulset-updates]: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#update-strategies
 //! [k8s-daemonset-updates]: https://kubernetes.io/docs/tasks/manage-daemon/update-daemon-set/
-//! [k8s-quota]: https://kubernetes.io/docs/concepts/policy/resource-quotas/
-//! [k8s-scheduling]: https://kubernetes.io/docs/concepts/scheduling-eviction/kube-scheduler/
 //! [k8s-emptydir]: https://kubernetes.io/docs/concepts/storage/volumes/#emptydir
 //! [k8s-statefulset-pvc-retention]: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#persistentvolumeclaim-retention
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
 use serde_json::Value;
 use utoipa::ToSchema;
-use zeabur_kube::k8s_openapi::api::core::v1::{Node, PodSpec, ResourceQuota};
-use zeabur_kube::{Cluster, ClusterExt as _, ClusterPod, NamespaceObjects};
+use zeabur_core::problem::{Kind, Problem};
+use zeabur_kube::k8s_openapi::api::apps::v1::{
+    DaemonSetUpdateStrategy, DeploymentStrategy, StatefulSetPersistentVolumeClaimRetentionPolicy,
+    StatefulSetUpdateStrategy,
+};
+use zeabur_kube::k8s_openapi::api::core::v1::{Container, PersistentVolumeClaim, Volume};
+use zeabur_kube::k8s_openapi::api::networking::v1::IngressRule;
+use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use zeabur_kube::k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use zeabur_kube::{Cluster, DynamicObject, NamespaceObjects};
 use zeabur_model::{WorkloadKind, WorkloadRef};
+use zeabur_modules::databases::{DatabaseProvider, Engine, Objects};
+use zeabur_plan::json::{list_at, read_at};
 use zeabur_plan::{Change, ObjectName, Plan, PlanRequest, PlannedObject, Warning, Write};
 
-use crate::cluster::WIDE_LIMIT;
-use crate::cluster::capacity::{Amount, bytes, millicores, pod_amounts, spec_amounts};
 use crate::error::ApiError;
-use crate::incidents::allowed;
-use crate::views::UnreadableView;
 
 /// What happens to a workload's pods.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum RolloutAction {
     /// Its pods are replaced: the pod template changes.
@@ -85,7 +88,7 @@ pub enum RolloutAction {
 }
 
 /// One workload whose pods a plan changes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Rollout {
     /// The workload.
@@ -108,66 +111,8 @@ pub struct Rollout {
     pub fields: Vec<String>,
 }
 
-/// Whether the plan's new pods fit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum FitStatus {
-    /// The plan adds no pod and grows none.
-    NotNeeded,
-    /// Their requests fit the quotas and the nodes' room.
-    Fits,
-    /// A quota or the nodes' room keeps at least one from being created or placed.
-    Blocked,
-    /// Quotas or nodes could not be read (see `unreadable`), or the read stopped early.
-    Unknown,
-}
-
-/// What keeps a pod from being created or placed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum BlockerKind {
-    /// A `ResourceQuota` of the namespace: kube-apiserver refuses the pod.
-    Quota,
-    /// No ready, schedulable node has room: the pod stays `Pending`.
-    Node,
-}
-
-/// One limit the new pods exceed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Blocker {
-    /// A quota or the nodes.
-    pub kind: BlockerKind,
-    /// The quota's name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    /// The resource: `requests.cpu`, `limits.memory`, `pods`, `cpu`, `memory`, …
-    pub resource: String,
-    /// What the plan needs, in the resource's unit: millicores, bytes or pods.
-    pub need: u64,
-    /// What is left.
-    pub available: u64,
-}
-
-/// Whether the plan's new pods fit, and what blocks them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct Fit {
-    /// The verdict.
-    pub status: FitStatus,
-    /// Pods the plan adds at its peak.
-    pub pods: u64,
-    /// CPU requests it adds at its peak, millicores.
-    pub cpu_millicores: u64,
-    /// Memory requests it adds at its peak, bytes.
-    pub memory_bytes: u64,
-    /// What blocks them, quotas first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blockers: Vec<Blocker>,
-}
-
 /// What kind of data a plan loses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum DataLossKind {
     /// A deleted PersistentVolumeClaim; its volume follows its reclaim policy.
@@ -180,7 +125,7 @@ pub enum DataLossKind {
 }
 
 /// Data a plan loses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DataLoss {
     /// What kind.
@@ -200,7 +145,7 @@ pub struct DataLoss {
 }
 
 /// A field the plan removes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Removal {
     /// The object.
@@ -213,101 +158,34 @@ pub struct Removal {
     pub left_out_of_edit: bool,
 }
 
-/// A CloudNativePG `Cluster` a plan creates: its operator starts its instances.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+/// A database object a plan creates: its operator starts its members.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseStart {
-    /// The `Cluster`'s name.
+    /// The object's name.
     pub name: String,
-    /// The engine, as people write it (`PostgreSQL`).
-    pub engine: String,
-    /// Its instances (`spec.instances`).
+    /// The engine.
+    pub engine: Engine,
+    /// The members it asks for.
     pub instances: i32,
 }
 
 /// What a plan does once applied.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Preview {
     /// The workloads whose pods change, sorted.
     pub rollouts: Vec<Rollout>,
-    /// The databases it creates, by name. Their instances count in `fit`.
+    /// The databases it creates, by name.
     pub databases: Vec<DatabaseStart>,
+    /// The names of the databases it deletes.
+    pub deleted_databases: Vec<String>,
     /// The public domains its new Ingresses and `HTTPRoutes` route, sorted.
     pub domains: Vec<String>,
-    /// Whether the new pods fit.
-    pub fit: Fit,
     /// The data it loses.
     pub data_loss: Vec<DataLoss>,
     /// The fields it removes, by object then path.
     pub removals: Vec<Removal>,
-    /// Reads the person was refused, and what they left unchecked.
-    pub unreadable: Vec<UnreadableView>,
-}
-
-/// What the nodes and quotas give the fit, as far as they were read.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Room {
-    /// Per ready, schedulable node: CPU, memory and pods left. `None` when nodes or pods could
-    /// not be read, or the pod read stopped early.
-    pub(crate) nodes: Option<Vec<(Amount, u64)>>,
-    /// The namespace's quotas; `None` when they could not be read.
-    pub(crate) quotas: Option<Vec<ResourceQuota>>,
-}
-
-/// The room on each ready, schedulable node: allocatable less its pods' requests.
-pub(crate) fn node_room(nodes: &[Node], pods: &[ClusterPod]) -> Vec<(Amount, u64)> {
-    let mut used: BTreeMap<&str, (Amount, u64)> = BTreeMap::new();
-    for pod in pods {
-        if matches!(pod.phase.as_deref(), Some("Succeeded" | "Failed")) {
-            continue;
-        }
-        if let Some(node) = pod.node_name.as_deref() {
-            let entry = used.entry(node).or_default();
-            entry.0.add(pod_amounts(pod).0);
-            entry.1 += 1;
-        }
-    }
-    nodes
-        .iter()
-        .filter(|node| {
-            let spec_ok = !node
-                .spec
-                .as_ref()
-                .and_then(|s| s.unschedulable)
-                .unwrap_or(false);
-            let ready = node
-                .status
-                .as_ref()
-                .and_then(|s| s.conditions.as_ref())
-                .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
-            spec_ok && ready
-        })
-        .map(|node| {
-            let allocatable = node.status.as_ref().and_then(|s| s.allocatable.as_ref());
-            let quantity = |key: &str| allocatable.and_then(|a| a.get(key)).map(|q| q.0.as_str());
-            let (taken, count) = used
-                .get(node.metadata.name.as_deref().unwrap_or_default())
-                .copied()
-                .unwrap_or_default();
-            (
-                Amount {
-                    cpu: quantity("cpu")
-                        .and_then(millicores)
-                        .unwrap_or(0)
-                        .saturating_sub(taken.cpu),
-                    memory: quantity("memory")
-                        .and_then(bytes)
-                        .unwrap_or(0)
-                        .saturating_sub(taken.memory),
-                },
-                quantity("pods")
-                    .and_then(|p| p.parse::<u64>().ok())
-                    .unwrap_or(110)
-                    .saturating_sub(count),
-            )
-        })
-        .collect()
 }
 
 /// The workload a planned object is, when it is one.
@@ -323,24 +201,30 @@ fn workload_of(object: &PlannedObject) -> Option<WorkloadRef> {
     })
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
 fn after_of(object: &PlannedObject) -> Option<&Value> {
     (!object.raw_after.is_null()).then_some(&object.raw_after)
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
 fn replicas(object: Option<&Value>) -> Option<i32> {
-    object?
-        .pointer("/spec/replicas")
-        .and_then(Value::as_i64)
-        .and_then(|r| i32::try_from(r).ok())
+    read_at(object?, "/spec/replicas")
 }
 
-/// A percentage or count of `replicas`, rounded up or down, as Kubernetes resolves
-/// `maxSurge` and `maxUnavailable`.
-fn resolve(value: Option<&Value>, default: &str, replicas: i32, up: bool) -> i32 {
-    let text = value.map_or_else(
-        || default.to_owned(),
-        |v| v.as_str().map_or_else(|| v.to_string(), str::to_owned),
-    );
+/// A count or a percentage of `replicas`, rounded up or down, as Kubernetes resolves `maxSurge`
+/// and `maxUnavailable`; 0 when the workload has none.
+fn resolve(value: Option<&IntOrString>, replicas: i32, up: bool) -> i32 {
+    let text = match value {
+        None => return 0,
+        Some(IntOrString::Int(count)) => return *count,
+        Some(IntOrString::String(text)) => text,
+    };
     text.strip_suffix('%').map_or_else(
         || text.parse().unwrap_or(0),
         |percent| {
@@ -356,75 +240,50 @@ fn resolve(value: Option<&Value>, default: &str, replicas: i32, up: bool) -> i32
     )
 }
 
-/// The strategy of `object`, whether it leaves a moment with no pod, and how many pods it adds
-/// while rolling.
-fn strategy(kind: WorkloadKind, object: &Value) -> (String, bool, i32) {
-    let replicas = replicas(Some(object)).unwrap_or(1);
+/// The strategy of `object`, and whether it leaves a moment with no pod.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
+fn strategy(kind: WorkloadKind, object: &Value) -> (Option<String>, bool) {
+    let replicas = replicas(Some(object)).unwrap_or_default();
     match kind {
         WorkloadKind::Deployment => {
-            let strategy = object.pointer("/spec/strategy");
-            let kind = strategy
-                .and_then(|s| s.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("RollingUpdate")
-                .to_owned();
-            if kind == "Recreate" {
-                return (kind, replicas > 0, 0);
+            let strategy: DeploymentStrategy =
+                read_at(object, "/spec/strategy").unwrap_or_default();
+            if strategy.type_.as_deref() == Some("Recreate") {
+                return (strategy.type_, replicas > 0);
             }
-            let rolling = strategy.and_then(|s| s.get("rollingUpdate"));
-            let surge = resolve(
-                rolling.and_then(|r| r.get("maxSurge")),
-                "25%",
-                replicas,
-                true,
-            );
-            let unavailable = resolve(
-                rolling.and_then(|r| r.get("maxUnavailable")),
-                "25%",
-                replicas,
-                false,
-            );
+            let rolling = strategy.rolling_update.unwrap_or_default();
+            let surge = resolve(rolling.max_surge.as_ref(), replicas, true);
+            let unavailable = resolve(rolling.max_unavailable.as_ref(), replicas, false);
             (
-                kind,
+                strategy.type_,
                 replicas > 0 && surge == 0 && unavailable >= replicas,
-                surge.max(0),
             )
         }
         WorkloadKind::StatefulSet => {
-            let kind = object
-                .pointer("/spec/updateStrategy/type")
-                .and_then(Value::as_str)
-                .unwrap_or("RollingUpdate")
-                .to_owned();
-            let down = kind != "OnDelete" && replicas == 1;
-            (kind, down, 0)
+            let strategy: StatefulSetUpdateStrategy =
+                read_at(object, "/spec/updateStrategy").unwrap_or_default();
+            let down = strategy.type_.as_deref() != Some("OnDelete") && replicas == 1;
+            (strategy.type_, down)
         }
         WorkloadKind::DaemonSet => {
-            let strategy = object.pointer("/spec/updateStrategy");
-            let kind = strategy
-                .and_then(|s| s.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or("RollingUpdate")
-                .to_owned();
-            let surge = strategy
-                .and_then(|s| s.pointer("/rollingUpdate/maxSurge"))
-                .map_or(0, |v| resolve(Some(v), "0", 1, true));
-            let down = kind != "OnDelete" && surge == 0;
-            (kind, down, 0)
+            let strategy: DaemonSetUpdateStrategy =
+                read_at(object, "/spec/updateStrategy").unwrap_or_default();
+            let surge = resolve(
+                strategy
+                    .rolling_update
+                    .as_ref()
+                    .and_then(|r| r.max_surge.as_ref()),
+                1,
+                true,
+            );
+            let down = strategy.type_.as_deref() != Some("OnDelete") && surge == 0;
+            (strategy.type_, down)
         }
-        WorkloadKind::Job | WorkloadKind::CronJob => (String::new(), false, 0),
+        WorkloadKind::Job | WorkloadKind::CronJob => (None, false),
     }
-}
-
-/// What one pod of a template requests and limits.
-fn template_amounts(object: &Value) -> (Amount, Amount) {
-    let Some(spec) = object
-        .pointer("/spec/template/spec")
-        .and_then(|s| serde_json::from_value::<PodSpec>(s.clone()).ok())
-    else {
-        return (Amount::default(), Amount::default());
-    };
-    spec_amounts(&spec)
 }
 
 fn template_fields(object: &PlannedObject) -> Vec<String> {
@@ -437,36 +296,13 @@ fn template_fields(object: &PlannedObject) -> Vec<String> {
         .collect()
 }
 
-/// What the plan adds at its peak: pods, requests and limits.
-#[derive(Debug, Clone, Copy, Default)]
-struct Need {
-    pods: u64,
-    requests: Amount,
-    limits: Amount,
-    /// One new pod's requests, for the node check.
-    pod: Amount,
-    /// Pods that each need `pod` on some node.
-    placed: u64,
-}
-
-const fn times(amount: Amount, n: u64) -> Amount {
-    Amount {
-        cpu: amount.cpu.saturating_mul(n),
-        memory: amount.memory.saturating_mul(n),
-    }
-}
-
-const fn growth(new: Amount, old: Amount) -> Amount {
-    Amount {
-        cpu: new.cpu.saturating_sub(old.cpu),
-        memory: new.memory.saturating_sub(old.memory),
-    }
-}
-
-/// The rollouts of `plan` and what they add at their peak.
-fn rollouts(plan: &Plan) -> (Vec<Rollout>, Need) {
+/// The rollouts of `plan`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a plan write carries the raw object of any kind"
+)]
+fn rollouts(plan: &Plan) -> Vec<Rollout> {
     let mut out: BTreeMap<WorkloadRef, Rollout> = BTreeMap::new();
-    let mut need = Need::default();
     for object in &plan.objects {
         let Some(workload) = workload_of(object) else {
             continue;
@@ -488,51 +324,20 @@ fn rollouts(plan: &Plan) -> (Vec<Rollout>, Need) {
                 rollout.replicas = None;
                 rollout.downtime = true;
             }
-            (None, Some(after), _) => {
-                rollout.actions.push(RolloutAction::Start);
-                let (requests, limits) = template_amounts(after);
-                let count = u64::try_from(replicas(Some(after)).unwrap_or(1)).unwrap_or(0);
-                need.pods += count;
-                need.requests.add(times(requests, count));
-                need.limits.add(times(limits, count));
-                need.pod = requests;
-                need.placed += count;
-            }
+            (None, Some(_), _) => rollout.actions.push(RolloutAction::Start),
             (Some(before), Some(after), _) => {
-                let (old_requests, old_limits) = template_amounts(before);
-                let (new_requests, new_limits) = template_amounts(after);
-                let from = replicas(Some(before)).unwrap_or(1);
-                let to = replicas(Some(after)).unwrap_or(1);
+                let from = replicas(Some(before));
+                // The template as written, compared whole: any change to it rolls the pods.
                 if before.pointer("/spec/template") != after.pointer("/spec/template") {
-                    let (kind, downtime, surge) = strategy(workload.kind, after);
+                    let (kind, downtime) = strategy(workload.kind, after);
                     rollout.actions.push(RolloutAction::Roll);
                     rollout.downtime = downtime;
                     rollout.fields = template_fields(object);
-                    let surge = u64::try_from(surge.min(to)).unwrap_or(0);
-                    let kept = u64::try_from(to).unwrap_or(0);
-                    if kind != "OnDelete" {
-                        need.pods += surge;
-                        need.requests.add(times(new_requests, surge));
-                        need.limits.add(times(new_limits, surge));
-                        need.requests
-                            .add(times(growth(new_requests, old_requests), kept));
-                        need.limits.add(times(growth(new_limits, old_limits), kept));
-                        need.pod = new_requests;
-                        need.placed += surge.max(u64::from(new_requests != old_requests));
-                    }
-                    rollout.strategy = Some(kind);
+                    rollout.strategy = kind;
                 }
-                if from != to {
+                if from != rollout.replicas {
                     rollout.actions.push(RolloutAction::Scale);
-                    rollout.from_replicas = Some(from);
-                    if to > from {
-                        let added = u64::try_from(to - from).unwrap_or(0);
-                        need.pods += added;
-                        need.requests.add(times(new_requests, added));
-                        need.limits.add(times(new_limits, added));
-                        need.pod = new_requests;
-                        need.placed += added;
-                    }
+                    rollout.from_replicas = from;
                 }
             }
             _ => {}
@@ -559,53 +364,47 @@ fn rollouts(plan: &Plan) -> (Vec<Rollout>, Need) {
             }
         }
     }
-    (out.into_values().collect(), need)
+    out.into_values().collect()
 }
 
-/// The CloudNativePG `Clusters` `plan` creates, with what their instances add to `need`.
-fn databases(plan: &Plan, need: &mut Need) -> Vec<DatabaseStart> {
-    let mut out = Vec::new();
+/// The databases `plan` creates, and the names of those it deletes.
+///
+/// # Errors
+///
+/// When a database the plan creates does not read as its definition: its members would be a guess.
+fn databases(
+    plan: &Plan,
+) -> Result<(Vec<DatabaseStart>, Vec<String>), zeabur_modules::NotReadable> {
+    let mut starts = Vec::new();
+    let mut deletes = Vec::new();
     for object in &plan.objects {
-        let Some(after) = after_of(object) else {
+        let Some(provider) = DatabaseProvider::of(&object.target.api_version, &object.target.kind)
+        else {
             continue;
         };
-        if object.before.is_some()
-            || object.target.kind != "Cluster"
-            || !object.target.api_version.starts_with("postgresql.cnpg.io/")
-        {
-            continue;
+        if matches!(object.write, Write::Delete { .. }) {
+            deletes.push(object.target.name.clone());
+        } else if let (None, Some(after)) = (&object.before, after_of(object)) {
+            let after = DynamicObject {
+                types: Some(kube::api::TypeMeta {
+                    api_version: object.target.api_version.clone(),
+                    kind: object.target.kind.clone(),
+                }),
+                metadata: ObjectMeta {
+                    name: Some(object.target.name.clone()),
+                    ..ObjectMeta::default()
+                },
+                data: after.clone(),
+            };
+            let database = (provider.database)("", &after, &Objects::default())?;
+            starts.push(DatabaseStart {
+                name: object.target.name.clone(),
+                engine: provider.engine,
+                instances: i32::try_from(database.members).unwrap_or(1),
+            });
         }
-        let instances = after
-            .pointer("/spec/instances")
-            .and_then(Value::as_i64)
-            .and_then(|n| i32::try_from(n).ok())
-            .unwrap_or(1);
-        let amount = |at: &str| Amount {
-            cpu: after
-                .pointer(&format!("/spec/resources/{at}/cpu"))
-                .and_then(Value::as_str)
-                .and_then(millicores)
-                .unwrap_or(0),
-            memory: after
-                .pointer(&format!("/spec/resources/{at}/memory"))
-                .and_then(Value::as_str)
-                .and_then(bytes)
-                .unwrap_or(0),
-        };
-        let count = u64::try_from(instances).unwrap_or(0);
-        let requests = amount("requests");
-        need.pods += count;
-        need.requests.add(times(requests, count));
-        need.limits.add(times(amount("limits"), count));
-        need.pod = requests;
-        need.placed += count;
-        out.push(DatabaseStart {
-            name: object.target.name.clone(),
-            engine: "PostgreSQL".to_owned(),
-            instances,
-        });
     }
-    out
+    Ok((starts, deletes))
 }
 
 /// The hosts the Ingresses and `HTTPRoutes` of the namespace serve now.
@@ -619,9 +418,7 @@ fn serving(objects: &NamespaceObjects) -> BTreeSet<String> {
     let routes = objects
         .http_routes
         .iter()
-        .filter_map(|r| r.pointer("/spec/hostnames")?.as_array())
-        .flatten()
-        .filter_map(|h| h.as_str().map(str::to_owned));
+        .flat_map(|r| r.spec.hostnames.iter().flatten().cloned());
     ingresses.chain(routes).collect()
 }
 
@@ -634,166 +431,29 @@ fn domains(plan: &Plan, serving: &BTreeSet<String>) -> Vec<String> {
         let Some(after) = after_of(object) else {
             continue;
         };
-        let hosts: Vec<&Value> = match object.target.kind.as_str() {
-            "Ingress" => after
-                .pointer("/spec/rules")
-                .and_then(Value::as_array)
+        let hosts: Vec<String> = match object.target.kind.as_str() {
+            "Ingress" => list_at::<IngressRule>(after, "/spec/rules")
                 .into_iter()
-                .flatten()
-                .filter_map(|r| r.get("host"))
+                .filter_map(|r| r.host)
                 .collect(),
-            "HTTPRoute" => after
-                .pointer("/spec/hostnames")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .collect(),
+            "HTTPRoute" => list_at(after, "/spec/hostnames"),
             _ => Vec::new(),
         };
-        out.extend(
-            hosts
-                .into_iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned),
-        );
+        out.extend(hosts);
     }
     out.into_iter().filter(|h| !serving.contains(h)).collect()
 }
 
-/// The quotas `need` exceeds.
-fn quota_blockers(need: Need, quotas: &[ResourceQuota]) -> Vec<Blocker> {
-    let mut out = Vec::new();
-    for quota in quotas {
-        let status = quota.status.as_ref();
-        let hard = status.and_then(|s| s.hard.as_ref());
-        let used = status.and_then(|s| s.used.as_ref());
-        for (resource, limit) in hard.into_iter().flatten() {
-            let wanted = match resource.as_str() {
-                "pods" => need.pods,
-                "requests.cpu" | "cpu" => need.requests.cpu,
-                "requests.memory" | "memory" => need.requests.memory,
-                "limits.cpu" => need.limits.cpu,
-                "limits.memory" => need.limits.memory,
-                _ => continue,
-            };
-            if wanted == 0 {
-                continue;
-            }
-            let amount = |text: &str| match resource.as_str() {
-                "pods" => text.parse::<u64>().ok(),
-                r if r.ends_with("cpu") => millicores(text),
-                _ => bytes(text),
-            };
-            let left = amount(&limit.0).unwrap_or(0).saturating_sub(
-                used.and_then(|u| u.get(resource))
-                    .and_then(|u| amount(&u.0))
-                    .unwrap_or(0),
-            );
-            if wanted > left {
-                out.push(Blocker {
-                    kind: BlockerKind::Quota,
-                    name: quota.metadata.name.clone(),
-                    resource: resource.clone(),
-                    need: wanted,
-                    available: left,
-                });
-            }
-        }
-    }
-    out
-}
-
-/// What keeps `need`'s new pods off the nodes: the resource one pod needs more of than any node
-/// has left, else the count of pods that fit.
-fn node_blockers(need: Need, nodes: &[(Amount, u64)]) -> Vec<Blocker> {
-    if need.placed == 0 {
-        return Vec::new();
-    }
-    let per_node = |(free, pods): &(Amount, u64)| -> u64 {
-        let by = |free: u64, one: u64| free.checked_div(one).unwrap_or(u64::MAX);
-        by(free.cpu, need.pod.cpu)
-            .min(by(free.memory, need.pod.memory))
-            .min(*pods)
-    };
-    let placeable: u64 = nodes.iter().map(per_node).fold(0, u64::saturating_add);
-    if placeable >= need.placed {
-        return Vec::new();
-    }
-    let most =
-        |pick: fn(&Amount) -> u64| nodes.iter().map(|(free, _)| pick(free)).max().unwrap_or(0);
-    let short: Vec<Blocker> = [
-        ("cpu", need.pod.cpu, most(|a| a.cpu)),
-        ("memory", need.pod.memory, most(|a| a.memory)),
-    ]
-    .into_iter()
-    .filter(|(_, one, available)| one > available)
-    .map(|(resource, one, available)| Blocker {
-        kind: BlockerKind::Node,
-        name: None,
-        resource: resource.to_owned(),
-        need: one,
-        available,
-    })
-    .collect();
-    if short.is_empty() {
-        vec![Blocker {
-            kind: BlockerKind::Node,
-            name: None,
-            resource: "pods".to_owned(),
-            need: need.placed,
-            available: placeable,
-        }]
-    } else {
-        short
-    }
-}
-
-/// Whether `need` fits the quotas and nodes of `room`.
-fn fit(need: Need, room: &Room) -> Fit {
-    let mut fit = Fit {
-        status: FitStatus::NotNeeded,
-        pods: need.pods,
-        cpu_millicores: need.requests.cpu,
-        memory_bytes: need.requests.memory,
-        blockers: Vec::new(),
-    };
-    if need.pods == 0 && need.requests == Amount::default() {
-        return fit;
-    }
-    if let Some(quotas) = &room.quotas {
-        fit.blockers.extend(quota_blockers(need, quotas));
-    }
-    if let Some(nodes) = &room.nodes {
-        fit.blockers.extend(node_blockers(need, nodes));
-    }
-    fit.status = if !fit.blockers.is_empty() {
-        FitStatus::Blocked
-    } else if room.quotas.is_none() || room.nodes.is_none() {
-        FitStatus::Unknown
-    } else {
-        FitStatus::Fits
-    };
-    fit
-}
-
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan write carries the raw object of any kind"
+)]
 fn mounts(template: &Value, volume: &str) -> Vec<String> {
-    template
-        .pointer("/spec/template/spec/containers")
-        .and_then(Value::as_array)
+    list_at::<Container>(template, "/spec/template/spec/containers")
         .into_iter()
-        .flatten()
-        .flat_map(|c| {
-            c.get("volumeMounts")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .filter(|m| m.get("name").and_then(Value::as_str) == Some(volume))
-        .filter_map(|m| {
-            m.get("mountPath")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        })
+        .flat_map(|c| c.volume_mounts.unwrap_or_default())
+        .filter(|m| m.name == volume)
+        .map(|m| m.mount_path)
         .collect()
 }
 
@@ -825,55 +485,39 @@ fn data_loss(plan: &Plan, rollouts: &[Rollout]) -> Vec<DataLoss> {
                 && r.strategy.as_deref() != Some("OnDelete")
         });
         if replaced {
-            for volume in before
-                .pointer("/spec/template/spec/volumes")
-                .and_then(Value::as_array)
+            for volume in list_at::<Volume>(before, "/spec/template/spec/volumes")
                 .into_iter()
-                .flatten()
-                .filter(|v| v.get("emptyDir").is_some())
+                .filter(|v| v.empty_dir.is_some())
             {
-                let name = volume
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
                 out.push(DataLoss {
                     kind: DataLossKind::EmptyDir,
                     workload: Some(workload.clone()),
                     claim: None,
-                    volume: Some(name.to_owned()),
-                    mount_paths: mounts(before, name),
+                    mount_paths: mounts(before, &volume.name),
+                    volume: Some(volume.name),
                 });
             }
         }
         if workload.kind == WorkloadKind::StatefulSet {
-            let policy = |when: &str| {
-                before
-                    .pointer(&format!(
-                        "/spec/persistentVolumeClaimRetentionPolicy/{when}"
-                    ))
-                    .and_then(Value::as_str)
-                    == Some("Delete")
-            };
+            let retention: StatefulSetPersistentVolumeClaimRetentionPolicy =
+                read_at(before, "/spec/persistentVolumeClaimRetentionPolicy").unwrap_or_default();
+            let policy = |when: &Option<String>| when.as_deref() == Some("Delete");
             let deleted = matches!(object.write, Write::Delete { .. });
             let scaled_down =
                 replicas(Some(before)) > replicas(after_of(object)) && after_of(object).is_some();
-            if (deleted && policy("whenDeleted")) || (scaled_down && policy("whenScaled")) {
-                for template in before
-                    .pointer("/spec/volumeClaimTemplates")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
+            if (deleted && policy(&retention.when_deleted))
+                || (scaled_down && policy(&retention.when_scaled))
+            {
+                for template in
+                    list_at::<PersistentVolumeClaim>(before, "/spec/volumeClaimTemplates")
                 {
-                    let name = template
-                        .pointer("/metadata/name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
+                    let name = template.metadata.name.unwrap_or_default();
                     out.push(DataLoss {
                         kind: DataLossKind::ClaimsOfStatefulSet,
                         workload: Some(workload.clone()),
-                        claim: Some(name.to_owned()),
+                        claim: Some(name.clone()),
                         volume: None,
-                        mount_paths: mounts(before, name),
+                        mount_paths: mounts(before, &name),
                     });
                 }
             }
@@ -913,57 +557,36 @@ fn removals(plan: &Plan, request: &PlanRequest) -> Vec<Removal> {
         .collect()
 }
 
-/// What `plan`, made for `request`, does once applied, with the room `room` gives its pods.
+/// What `plan`, made for `request`, does once applied.
 pub(crate) fn preview(
     plan: &Plan,
     request: &PlanRequest,
-    room: &Room,
     serving: &BTreeSet<String>,
-    unreadable: Vec<UnreadableView>,
-) -> Preview {
-    let (rollouts, mut need) = rollouts(plan);
-    let databases = databases(plan, &mut need);
-    Preview {
-        fit: fit(need, room),
+) -> Result<Preview, ApiError> {
+    let rollouts = rollouts(plan);
+    let (databases, deleted_databases) = databases(plan).map_err(|error| {
+        ApiError::from(Problem::new(
+            Kind::Invalid,
+            format!("The plan creates a database that cannot be previewed: {error}"),
+        ))
+    })?;
+    Ok(Preview {
         data_loss: data_loss(plan, &rollouts),
         removals: removals(plan, request),
-        rollouts,
         databases,
+        deleted_databases,
         domains: domains(plan, serving),
-        unreadable,
-    }
+        rollouts,
+    })
 }
 
-/// Reads what `plan`'s new pods need to fit, when it adds or grows any, and previews it.
+/// Reads the routes the namespace serves now, when `plan` creates one, and previews it.
 pub(crate) async fn read(
     cluster: &dyn Cluster,
     project: &str,
     plan: &Plan,
     request: &PlanRequest,
 ) -> Result<Preview, ApiError> {
-    let mut unreadable = Vec::new();
-    let (_, mut need) = rollouts(plan);
-    databases(plan, &mut need);
-    let room = if need.pods == 0 && need.requests == Amount::default() {
-        Room::default()
-    } else {
-        let (quotas, nodes, pods) = futures_util::join!(
-            cluster.list::<ResourceQuota>(Some(project)),
-            cluster.list::<Node>(None),
-            cluster.cluster_pods(WIDE_LIMIT),
-        );
-        let quotas_read = quotas.is_ok();
-        let quotas = allowed(quotas, "resourcequotas", &mut unreadable)?;
-        let nodes_read = nodes.is_ok();
-        let nodes = allowed(nodes, "nodes", &mut unreadable)?;
-        let pods_read = pods.is_ok();
-        let pods = allowed(pods, "pods", &mut unreadable)?;
-        Room {
-            nodes: (nodes_read && pods_read && !pods.truncated)
-                .then(|| node_room(&nodes, &pods.pods)),
-            quotas: quotas_read.then_some(quotas),
-        }
-    };
     let creates_route = plan
         .objects
         .iter()
@@ -976,26 +599,126 @@ pub(crate) async fn read(
     } else {
         BTreeSet::new()
     };
-    Ok(preview(plan, request, &room, &serving, unreadable))
+    preview(plan, request, &serving)
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use zeabur_plan::Target;
 
     use super::*;
 
-    #[test]
-    fn surge_and_unavailable_resolve_as_kubernetes_rounds_them() {
-        assert_eq!(resolve(None, "25%", 1, true), 1);
-        assert_eq!(resolve(None, "25%", 1, false), 0);
-        assert_eq!(resolve(Some(&json!("50%")), "25%", 3, true), 2);
-        assert_eq!(resolve(Some(&json!(0)), "25%", 3, true), 0);
+    fn object(api_version: &str, kind: &str, name: &str, write: Write) -> PlannedObject {
+        let creates = matches!(write, Write::Create { .. });
+        let deletes = matches!(write, Write::Delete { .. });
+        let body = json!({ "spec": {
+            "replicas": 2, "instances": 2,
+            "podTemplate": { "spec": { "containers": [] } },
+            "volumeClaimTemplates": []
+        } });
+        PlannedObject {
+            target: Target {
+                api_version: api_version.to_owned(),
+                kind: kind.to_owned(),
+                plural: String::new(),
+                name: name.to_owned(),
+            },
+            before: (!creates).then(|| body.clone()),
+            after: (!deletes).then(|| body.clone()),
+            before_yaml: None,
+            after_yaml: None,
+            changes: Vec::new(),
+            owners: Vec::new(),
+            resource_version: None,
+            write,
+            change: None,
+            warnings: Vec::new(),
+            raw_before: None,
+            raw_after: if deletes { Value::Null } else { body },
+            fills: Vec::new(),
+            after_from_dry_run: false,
+            conflicts: Vec::new(),
+        }
+    }
+
+    fn create() -> Write {
+        Write::Create { body: json!({}) }
+    }
+
+    fn plan_of(objects: Vec<PlannedObject>) -> Plan {
+        Plan {
+            objects,
+            impact: Vec::new(),
+            warnings: Vec::new(),
+        }
     }
 
     #[test]
+    fn a_database_of_each_engine_starts_with_its_members() {
+        let kinds = [
+            ("postgresql.cnpg.io/v1", "Cluster", Engine::Postgresql, 2),
+            (
+                "psmdb.percona.com/v1",
+                "PerconaServerMongoDB",
+                Engine::Mongodb,
+                3,
+            ),
+            ("moco.cybozu.com/v1beta2", "MySQLCluster", Engine::Mysql, 2),
+            ("k8s.mariadb.com/v1alpha1", "MariaDB", Engine::Mariadb, 2),
+            ("dragonflydb.io/v1alpha1", "Dragonfly", Engine::Dragonfly, 2),
+        ];
+        let objects = kinds
+            .iter()
+            .map(|(api, kind, ..)| object(api, kind, "db", create()))
+            .collect();
+        let (starts, deletes) = databases(&plan_of(objects)).unwrap();
+        let expected: Vec<_> = kinds
+            .iter()
+            .map(|(_, _, engine, instances)| (*engine, *instances))
+            .collect();
+        let found: Vec<_> = starts.iter().map(|d| (d.engine, d.instances)).collect();
+        assert_eq!(found, expected);
+        assert_eq!(deletes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_a_new_database_starts_and_a_deleted_one_is_named() {
+        let delete = Write::Delete {
+            uid: None,
+            resource_version: Some("1".to_owned()),
+            foreground: false,
+        };
+        let patch = Write::Patch {
+            operations: Vec::new(),
+        };
+        let (starts, deletes) = databases(&plan_of(vec![
+            object("postgresql.cnpg.io/v1", "Cluster", "edited", patch),
+            object("moco.cybozu.com/v1beta2", "MySQLCluster", "gone", delete),
+            object("apps/v1", "Deployment", "web", create()),
+        ]))
+        .unwrap();
+        assert_eq!(starts, Vec::new());
+        assert_eq!(deletes, ["gone"]);
+    }
+
+    #[test]
+    fn surge_and_unavailable_resolve_as_kubernetes_rounds_them() {
+        let percent = |text: &str| IntOrString::String(text.to_owned());
+        assert_eq!(resolve(Some(&percent("25%")), 1, true), 1);
+        assert_eq!(resolve(Some(&percent("25%")), 1, false), 0);
+        assert_eq!(resolve(Some(&percent("50%")), 3, true), 2);
+        assert_eq!(resolve(Some(&IntOrString::Int(0)), 3, true), 0);
+    }
+
+    /// The workloads are as kube-apiserver answers them, with their defaults.
+    #[test]
     fn a_strategy_says_when_no_pod_serves() {
         let deployment = |strategy: Value, replicas: i32| json!({"spec": {"replicas": replicas, "strategy": strategy}});
+        let rolling = |surge: Value, unavailable: Value| {
+            json!({"type": "RollingUpdate",
+                   "rollingUpdate": {"maxSurge": surge, "maxUnavailable": unavailable}})
+        };
         assert!(
             strategy(
                 WorkloadKind::Deployment,
@@ -1003,75 +726,42 @@ mod tests {
             )
             .1
         );
-        assert!(!strategy(WorkloadKind::Deployment, &deployment(json!({}), 1)).1);
         assert!(
-            strategy(
+            !strategy(
                 WorkloadKind::Deployment,
-                &deployment(
-                    json!({"rollingUpdate": {"maxSurge": 0, "maxUnavailable": "100%"}}),
-                    2
-                )
+                &deployment(rolling(json!("25%"), json!("25%")), 1)
             )
             .1
         );
-        assert!(strategy(WorkloadKind::StatefulSet, &json!({"spec": {"replicas": 1}})).1);
-        assert!(!strategy(WorkloadKind::StatefulSet, &json!({"spec": {"replicas": 3}})).1);
-        assert!(strategy(WorkloadKind::DaemonSet, &json!({"spec": {}})).1);
+        assert!(
+            strategy(
+                WorkloadKind::Deployment,
+                &deployment(rolling(json!(0), json!("100%")), 2)
+            )
+            .1
+        );
+        let stateful_set = |replicas: i32| {
+            json!({"spec": {"replicas": replicas, "updateStrategy": {"type": "RollingUpdate",
+                "rollingUpdate": {"partition": 0}}}})
+        };
+        assert!(strategy(WorkloadKind::StatefulSet, &stateful_set(1)).1);
+        assert!(!strategy(WorkloadKind::StatefulSet, &stateful_set(3)).1);
+        let daemon_set = |surge: i32| {
+            json!({"spec": {"updateStrategy": {"type": "RollingUpdate",
+                "rollingUpdate": {"maxSurge": surge, "maxUnavailable": 1}}}})
+        };
+        assert!(strategy(WorkloadKind::DaemonSet, &daemon_set(0)).1);
+        assert!(!strategy(WorkloadKind::DaemonSet, &daemon_set(1)).1);
     }
 
     #[test]
-    fn a_quota_and_full_nodes_each_block_with_numbers() {
-        let need = Need {
-            pods: 1,
-            requests: Amount {
-                cpu: 500,
-                memory: 256 << 20,
-            },
-            limits: Amount::default(),
-            pod: Amount {
-                cpu: 500,
-                memory: 256 << 20,
-            },
-            placed: 1,
-        };
-        let quota: ResourceQuota = serde_json::from_value(json!({
-            "metadata": {"name": "compute"},
-            "status": {"hard": {"requests.cpu": "1", "pods": "10"},
-                "used": {"requests.cpu": "800m", "pods": "2"}}
-        }))
-        .unwrap();
-        let room = Room {
-            nodes: Some(vec![(
-                Amount {
-                    cpu: 200,
-                    memory: 1 << 30,
-                },
-                50,
-            )]),
-            quotas: Some(vec![quota]),
-        };
-        let fit = fit(need, &room);
-        assert_eq!(fit.status, FitStatus::Blocked);
-        assert_eq!(fit.blockers.len(), 2);
-        assert_eq!(fit.blockers[0].kind, BlockerKind::Quota);
-        assert_eq!(fit.blockers[0].available, 200);
-        assert_eq!(fit.blockers[1].kind, BlockerKind::Node);
-        assert_eq!(fit.blockers[1].resource, "cpu");
-
-        let roomy = Room {
-            nodes: Some(vec![(
-                Amount {
-                    cpu: 4000,
-                    memory: 8 << 30,
-                },
-                50,
-            )]),
-            quotas: Some(Vec::new()),
-        };
-        assert_eq!(super::fit(need, &roomy).status, FitStatus::Fits);
+    fn a_database_that_does_not_read_as_its_definition_is_an_error() {
+        let mut broken = object("moco.cybozu.com/v1beta2", "MySQLCluster", "db", create());
+        broken.raw_after = json!({ "spec": "two" });
+        let error = databases(&plan_of(vec![broken])).unwrap_err();
         assert_eq!(
-            super::fit(need, &Room::default()).status,
-            FitStatus::Unknown
+            (error.kind.as_str(), error.name.as_str()),
+            ("MySQLCluster", "db")
         );
     }
 }

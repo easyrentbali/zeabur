@@ -70,9 +70,9 @@ const installation = (
 
 const cluster = (over: Partial<Schemas.GitHubApp>): Schemas.GitHubApp => ({
   namespace: "builder-system",
-  canChange: "allowed",
+  canChange: { allowed: true },
   webUrl: "https://github.com",
-  unreadable: [],
+  errors: [],
   app: {
     htmlUrl: "https://github.com/apps/z",
     installUrl: "https://github.com/apps/z/installations/new",
@@ -85,10 +85,13 @@ const cluster = (over: Partial<Schemas.GitHubApp>): Schemas.GitHubApp => ({
 describe("connecting GitHub from the Git form", () => {
   test("without an App, someone who may make one makes it; anyone else asks", () => {
     expect(connectStep(cluster({ app: undefined }), "shop")?.step).toBe("create")
-    expect(connectStep(cluster({ app: undefined, canChange: "denied" }), "shop")?.step).toBe("ask")
+    expect(
+      connectStep(cluster({ app: undefined, canChange: { allowed: false, denied: true } }), "shop")
+        ?.step,
+    ).toBe("ask")
     const hidden = cluster({
       app: undefined,
-      unreadable: [{ resource: "secrets" } as Schemas.UnreadableView],
+      errors: [{ code: 403, reason: "Forbidden", message: "", details: { kind: "secrets" } }],
     })
     expect(connectStep(hidden, "shop")?.step).toBe("ask")
   })
@@ -115,7 +118,10 @@ describe("connecting GitHub from the Git form", () => {
   })
 
   test("only someone who may change the App grants", () => {
-    const data = cluster({ canChange: "denied", installations: [installation(2, ["blog"])] })
+    const data = cluster({
+      canChange: { allowed: false, denied: true },
+      installations: [installation(2, ["blog"])],
+    })
     expect(connectStep(data, "shop")?.step).toBe("ask")
   })
 
@@ -136,17 +142,15 @@ describe("a typed GitHub URL of a granted repository", () => {
     ],
   })
 
-  test("is read through the App, however it is written", () => {
-    for (const url of [
-      "https://github.com/acme/web",
-      "https://github.com/acme/web.git",
-      "git@github.com:acme/web.git",
-    ])
-      expect(grantedRepository(repos, url)?.installationId).toBe(7)
+  test("is read through the App, whatever the case of its name", () => {
+    expect(grantedRepository(repos, { host: "github.com", path: "acme/web" })?.installationId).toBe(
+      7,
+    )
   })
 
-  test("on another host or another repository is not", () => {
-    expect(grantedRepository(repos, "https://gitlab.com/acme/web")).toBeUndefined()
-    expect(grantedRepository(repos, "https://github.com/acme/api")).toBeUndefined()
+  test("on another host or another repository, or an address not read, is not", () => {
+    expect(grantedRepository(repos, { host: "gitlab.com", path: "acme/web" })).toBeUndefined()
+    expect(grantedRepository(repos, { host: "github.com", path: "acme/api" })).toBeUndefined()
+    expect(grantedRepository(repos, undefined)).toBeUndefined()
   })
 })

@@ -1,12 +1,21 @@
 //! Projection behaviours the language-neutral fixtures do not cover.
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "tests build JSON fixtures"
+)]
 
 #[cfg(test)]
 mod tests {
     use serde_json::{from_value, json};
     use zeabur_graph::{
-        Snapshot, attribution, env_from, project, relations, with_http_routes, workloads,
+        OtherObject, Snapshot, attribution, env_from, project, relations, with_http_routes,
+        workloads,
     };
-    use zeabur_model::{DataStore, Ownership, PageServer, ReadOnlyReason, RelationKind, Tool};
+    use zeabur_model::{
+        DataStore, LocalObjectRef, Ownership, PageServer, ReadOnlyReason, RelationKind, Tool,
+        WorkloadKind, WorkloadRef,
+    };
 
     fn deployment(managed_fields: &serde_json::Value) -> serde_json::Value {
         json!({
@@ -66,8 +75,9 @@ mod tests {
             }))
             .unwrap(),
         ];
-        let routes = [
+        let routes: Vec<zeabur_model::http_route::HttpRoute> = [
             json!({
+                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
                 "metadata": {"name": "down", "namespace": "demo"},
                 "spec": {"hostnames": ["down.example.test"], "rules": [{"backendRefs": [
                     {"name": "web", "port": 8080, "weight": 0},
@@ -75,6 +85,7 @@ mod tests {
                 ]}]}
             }),
             json!({
+                "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
                 "metadata": {"name": "moved", "namespace": "demo"},
                 "spec": {"hostnames": ["moved.example.test"], "rules": [
                     {
@@ -87,7 +98,10 @@ mod tests {
                     {"backendRefs": [{"name": "web", "port": 8080}]}
                 ]}
             }),
-        ];
+        ]
+        .into_iter()
+        .map(|route| from_value(route).unwrap())
+        .collect();
         let mut project = project(&snapshot);
         with_http_routes(&mut project, &routes);
         assert_eq!(project.services[0].route_names, ["down", "moved"]);
@@ -100,6 +114,45 @@ mod tests {
         assert_eq!(moved.rules[0].service, "web");
         assert_eq!(moved.redirects[0].to.as_deref(), Some("example.test"));
         assert_eq!(moved.redirects[0].permanent, Some(true));
+    }
+
+    #[test]
+    fn a_route_whose_spec_does_not_read_is_still_a_row_with_the_gap() {
+        let route: zeabur_model::http_route::HttpRoute = from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "HTTPRoute",
+            "metadata": {"name": "odd", "namespace": "demo"},
+            "spec": {"hostnames": "odd.example.test"}
+        }))
+        .unwrap();
+        let mut project = project(&snapshot(deployment(&json!([])), &json!({})));
+        with_http_routes(&mut project, &[route]);
+        let odd = project.route("odd").unwrap();
+        let fields: Vec<_> = odd
+            .errors
+            .iter()
+            .flat_map(zeabur_model::Status::causes)
+            .map(|c| c.field.as_str())
+            .collect();
+        assert_eq!(fields, ["spec"]);
+    }
+
+    #[test]
+    fn a_service_links_the_documentation_its_workload_names() {
+        let documented = |url: &str| {
+            let mut workload = deployment(&json!([]));
+            workload["metadata"]["annotations"] =
+                json!({"org.opencontainers.image.documentation": url});
+            project(&snapshot(workload, &json!({}))).services[0]
+                .workload
+                .documentation
+                .clone()
+        };
+        let ghost = "https://oss.zeabur.com/catalog/templates/ghost/";
+        assert_eq!(documented(ghost).as_deref(), Some(ghost));
+        assert_eq!(documented("javascript:alert(1)"), None);
+
+        let own = snapshot(deployment(&json!([])), &json!({}));
+        assert_eq!(project(&own).services[0].workload.documentation, None);
     }
 
     #[test]
@@ -135,6 +188,20 @@ mod tests {
     }
 
     #[test]
+    fn a_service_lists_its_own_containers_before_its_init_containers() {
+        let mut web = deployment(&json!([]));
+        web["spec"]["template"]["spec"]["initContainers"] = json!([{"name": "wait-1"}]);
+        let snapshot = snapshot(web, &json!({}));
+        let service = &project(&snapshot).services[0];
+        let names: Vec<(&str, bool)> = service
+            .containers
+            .iter()
+            .map(|c| (c.name.as_str(), c.init))
+            .collect();
+        assert_eq!(names, [("app", false), ("wait-1", true)]);
+    }
+
+    #[test]
     fn an_import_list_another_manager_owns_is_read_only() {
         let snapshot = snapshot(deployment(&owner_of_env_from("helm")), &json!({}));
         let imports = env_from(&snapshot, workloads(&snapshot)[0], "app").unwrap();
@@ -153,6 +220,57 @@ mod tests {
         let imports = env_from(&snapshot, workloads(&snapshot)[0], "app").unwrap();
         assert!(!imports[0].read_only);
         assert_eq!(imports[0].key_count, Some(1));
+    }
+
+    /// `web` imports the Secret `tokens`, which holds `count` keys and whose managers own
+    /// `data.API_KEY` and `stringData.TOKEN`.
+    fn secret_import(count: usize) -> Snapshot {
+        let mut deployment = deployment(&json!([]));
+        deployment["spec"]["template"]["spec"]["containers"][0]["envFrom"] =
+            json!([{"secretRef": {"name": "tokens"}}]);
+        let mut snapshot = snapshot(deployment, &json!({}));
+        snapshot.secrets = vec![
+            from_value(json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": "tokens", "namespace": "demo", "managedFields": [
+                    {"manager": "kubectl", "operation": "Update", "fieldsType": "FieldsV1",
+                     "fieldsV1": {"f:data": {".": {}, "f:API_KEY": {}}, "f:type": {}}},
+                    {"manager": "zeabur", "operation": "Apply", "fieldsType": "FieldsV1",
+                     "fieldsV1": {"f:stringData": {"f:TOKEN": {}}}}
+                ]}
+            }))
+            .unwrap(),
+        ];
+        snapshot
+            .secret_key_counts
+            .insert("tokens".to_owned(), count);
+        snapshot
+    }
+
+    #[test]
+    fn a_secret_import_names_its_keys_from_managed_fields() {
+        let snapshot = secret_import(2);
+        let imports = env_from(&snapshot, workloads(&snapshot)[0], "app").unwrap();
+        assert_eq!(
+            imports[0].keys,
+            Some(vec!["API_KEY".to_owned(), "TOKEN".to_owned()])
+        );
+    }
+
+    #[test]
+    fn a_secret_whose_managed_fields_miss_a_key_gives_only_its_count() {
+        let snapshot = secret_import(3);
+        let imports = env_from(&snapshot, workloads(&snapshot)[0], "app").unwrap();
+        assert_eq!(imports[0].key_count, Some(3));
+        assert_eq!(imports[0].keys, None);
+    }
+
+    #[test]
+    fn a_config_map_import_names_its_keys() {
+        let snapshot = snapshot(deployment(&json!([])), &json!({}));
+        let imports = env_from(&snapshot, workloads(&snapshot)[0], "app").unwrap();
+        assert_eq!(imports[0].keys, Some(vec!["A".to_owned()]));
     }
 
     #[test]
@@ -194,7 +312,11 @@ mod tests {
             .unwrap(),
         );
         let attribution = attribution(&snapshot);
-        assert_eq!(attribution.ingresses["public"].ownership, Ownership::Owned);
+        assert_eq!(
+            attribution.objects[&LocalObjectRef::new("networking.k8s.io", "Ingress", "public")]
+                .ownership,
+            Ownership::Owned
+        );
         let route = relations(&snapshot)
             .into_iter()
             .find(|relation| relation.kind == RelationKind::Route)
@@ -202,6 +324,80 @@ mod tests {
         assert_eq!(
             route.origin.field_path.as_deref(),
             Some("spec.rules[0].http.paths[0].backend.service")
+        );
+    }
+
+    #[test]
+    fn an_autoscaler_and_a_custom_resource_belong_to_the_deployment_they_name_or_it_owns() {
+        let mut snapshot = snapshot(deployment(&json!([])), &json!({}));
+        snapshot.deployments[0].metadata.uid = Some("web-uid".to_owned());
+        let owned_by = |api_version: &str, kind: &str, name: &str, uid: &str| {
+            json!([{
+                "apiVersion": api_version, "kind": kind, "name": name, "uid": uid, "controller": true
+            }])
+        };
+        snapshot.horizontal_pod_autoscalers.push(
+            from_value(json!({
+                "apiVersion": "autoscaling/v2",
+                "kind": "HorizontalPodAutoscaler",
+                "metadata": {"name": "web", "namespace": "demo"},
+                "spec": {
+                    "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+                    "maxReplicas": 3
+                }
+            }))
+            .unwrap(),
+        );
+        snapshot.others.push(OtherObject {
+            api_version: "monitoring.coreos.com/v1".to_owned(),
+            kind: "ServiceMonitor".to_owned(),
+            metadata: from_value(json!({
+                "name": "web",
+                "namespace": "demo",
+                "uid": "monitor-uid",
+                "ownerReferences": owned_by("apps/v1", "Deployment", "web", "web-uid")
+            }))
+            .unwrap(),
+        });
+        snapshot.secrets.push(
+            from_value(json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {
+                    "name": "web-monitor-auth",
+                    "namespace": "demo",
+                    "ownerReferences": owned_by(
+                        "monitoring.coreos.com/v1", "ServiceMonitor", "web", "monitor-uid"
+                    )
+                }
+            }))
+            .unwrap(),
+        );
+
+        let attribution = attribution(&snapshot);
+        let web = vec![WorkloadRef {
+            kind: WorkloadKind::Deployment,
+            name: "web".to_owned(),
+        }];
+        for object in [
+            LocalObjectRef::new("autoscaling", "HorizontalPodAutoscaler", "web"),
+            LocalObjectRef::new("monitoring.coreos.com", "ServiceMonitor", "web"),
+            LocalObjectRef::new("", "Secret", "web-monitor-auth"),
+        ] {
+            assert_eq!(attribution.objects[&object].owners, web, "{object:?}");
+        }
+        let kinds: Vec<RelationKind> = relations(&snapshot)
+            .into_iter()
+            .filter(|relation| relation.object.kind != "ConfigMap")
+            .map(|relation| relation.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                RelationKind::Owner,
+                RelationKind::ScaleTarget,
+                RelationKind::Owner
+            ]
         );
     }
 

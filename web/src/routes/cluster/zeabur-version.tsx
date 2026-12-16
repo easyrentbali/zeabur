@@ -3,7 +3,7 @@ import { useState } from "react"
 import ArrowSquareOutIcon from "~icons/ph/arrow-square-out"
 
 import type { Schemas } from "@/api/client"
-import { zeaburQuery } from "@/api/queries"
+import { upgradeQuery, zeaburQuery } from "@/api/queries"
 import { Command } from "@/components/bits"
 import { StatusPill } from "@/components/status"
 import { Button } from "@zeabur-oss/design-system/components/button"
@@ -18,18 +18,22 @@ import {
 } from "@zeabur-oss/design-system/components/dialog"
 import { useI18n, useT } from "@/i18n"
 import { docsUrl } from "@/lib/docs"
-import { updateQuery, type Newer } from "@/model/update-check"
+import { type Newer } from "@/model/update-check"
 
 export function useNewer(): {
   zeabur?: Schemas.ZeaburVersion
   newer?: Newer
   checked?: boolean
 } {
-  const zeabur = useQuery(zeaburQuery).data
+  const { data: zeabur } = useQuery(zeaburQuery)
   const on = zeabur?.updateCheck === true
-  const update = useQuery(updateQuery(on)).data
+  const { data: upgrade } = useQuery(upgradeQuery(on))
   // A cached answer says nothing once the check is turned off.
-  return { zeabur, newer: (on && update?.newer) || undefined, checked: on && update !== undefined }
+  return {
+    zeabur,
+    newer: (on && upgrade?.newer) || undefined,
+    checked: on && upgrade !== undefined,
+  }
 }
 
 /** "Zeabur v0.1.1", and a pill when a newer release is out. */
@@ -70,26 +74,11 @@ export function OutLink({ href, children }: { href: string; children: string }) 
 }
 
 export const HOW = {
-  installer: "update.how.installer",
   helm: "update.how.helm",
   "argo-cd": "update.how.argoCd",
   flux: "update.how.flux",
   zeaburctl: "update.how.zeaburctl",
 } as const satisfies Record<Schemas.InstallMethod, string>
-
-/** The commands of an upgrade to `version`, where the way Zeabur was installed has them. */
-export function upgradeCommands(by: Schemas.InstallMethod | undefined, version: string): string[] {
-  switch (by) {
-    case "installer":
-      return ["sudo zeabur-installer plan\nsudo zeabur-installer apply"]
-    case "helm":
-      return [
-        `helm upgrade zeabur oci://ghcr.io/zeabur-oss/charts/zeabur \\\n  --version ${version} \\\n  --namespace zeabur --reset-then-reuse-values`,
-      ]
-    default:
-      return []
-  }
-}
 
 /** "How to upgrade", opening the steps for the way Zeabur was installed. */
 export function UpgradeButton({
@@ -152,12 +141,12 @@ function UpgradeDialog({
         <DialogBody>
           <div className="flex flex-col gap-3 type-body">
             {by ? <p className="text-pretty">{t(HOW[by])}</p> : null}
-            {upgradeCommands(by, newer.latest.version).map((command) => (
+            {newer.upgrade.map((command) => (
               <Command key={command} text={command} />
             ))}
             <span className="flex flex-wrap gap-x-4 gap-y-2">
               <OutLink href={newer.latest.url}>{t("update.notesOf", newer.latest.version)}</OutLink>
-              <OutLink href={docsUrl(locale, local ? "reference/releases" : "get-started/upgrade")}>
+              <OutLink href={docsUrl(locale, local ? "reference/releases" : "upgrade/steps")}>
                 {t("update.guideFull")}
               </OutLink>
             </span>

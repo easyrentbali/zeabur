@@ -3,9 +3,12 @@
 import { useQuery } from "@tanstack/react-query"
 import { getRouteApi, Link } from "@tanstack/react-router"
 import { useState, type ReactNode } from "react"
+import FolderIcon from "~icons/ph/folder"
+import FolderOpenIcon from "~icons/ph/folder-open"
 import GearSixIcon from "~icons/ph/gear-six"
 import HardDrivesIcon from "~icons/ph/hard-drives"
 import InfoIcon from "~icons/ph/info"
+import KeyIcon from "~icons/ph/key"
 import ListBulletsIcon from "~icons/ph/list-bullets"
 import PlusIcon from "~icons/ph/plus"
 import TextAlignLeftIcon from "~icons/ph/text-align-left"
@@ -13,14 +16,17 @@ import TrashIcon from "~icons/ph/trash"
 import WarningIcon from "~icons/ph/warning"
 
 import { objectStorageQuery } from "@/api/queries"
+import * as zeabur from "@/api/zeabur"
 import { ConnectServices } from "@/components/connect"
 import { CopyText } from "@/components/copy-text"
-import { NameField } from "@/components/form-field"
+import { FormField, NameField } from "@/components/form-field"
 import { GateTip, useGate } from "@/components/gate"
 import { ObjectStorageState } from "@/components/object-storage"
 import { PlanDrawer, ReviewFooter, ReviewForm } from "@/components/plan/plan-drawer"
-import { usePlanner, usePlanStep } from "@/components/plan/planner"
+import { useDraftPlanner, usePlanner, usePlanStep } from "@/components/plan/planner"
+import { Column } from "@/components/page"
 import { Problem } from "@/components/problem"
+import { RefusedKinds, Unusable } from "@/components/refused"
 import { StatusPill } from "@/components/status"
 import {
   CardRow,
@@ -34,26 +40,33 @@ import {
 import { useT } from "@/i18n"
 import type { Icon } from "@/lib/icon"
 import { useQuantityFormat } from "@/lib/quantity"
-import { stateHealth } from "@/model/databases"
+import { dbWord } from "@/model/databases"
 import {
   bucketProblem,
   connectable,
-  createBucket,
-  deleteBucket,
+  createKey,
   deleteObjectStorage,
+  keyGrants,
+  keyProblem,
+  revokeKey,
+  scopedKeys,
   storeEvents,
+  type AccessKey,
   type Bucket,
+  type BucketAccess,
   type ObjectStorage,
 } from "@/model/object-storage"
 import type { Event } from "@/model/service"
 import { useProjectEvents } from "@/routes/project/data"
+import { BucketFilesTab } from "@/routes/object-storage/files"
 import { ObjectStorageSettings } from "@/routes/object-storage/settings"
 import { objectStorageTabs, type ObjectStorageTab } from "@/routes/search"
-import { StoreMenu, StoreShell, useStorePage } from "@/routes/store/shell"
+import { StoreMenu, StoreShell, useStorePage, type ShellTab } from "@/routes/store/shell"
 import { Events, MemberLogs } from "@/routes/service/views"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
+import { Badge } from "@zeabur-oss/design-system/components/badge"
 import { Button } from "@zeabur-oss/design-system/components/button"
-import { PageColumn } from "@zeabur-oss/design-system/components/page-column"
+import { Select } from "@zeabur-oss/design-system/components/select"
 import {
   SummaryCard,
   SummaryCardAside,
@@ -63,12 +76,14 @@ import {
   SummaryCardStatus,
   SummaryCardWord,
 } from "@zeabur-oss/design-system/components/summary-card"
-import { TabsContent } from "@zeabur-oss/design-system/components/tabs"
+import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
+import { isRefused } from "@/lib/status"
 
 const route = getRouteApi("/projects/$project/object-storage/$name")
 
 const tabIcons: Record<ObjectStorageTab, Icon> = {
   overview: InfoIcon,
+  files: FolderIcon,
   logs: TextAlignLeftIcon,
   events: ListBulletsIcon,
   settings: GearSixIcon,
@@ -76,6 +91,7 @@ const tabIcons: Record<ObjectStorageTab, Icon> = {
 
 const tabLabel = {
   overview: "tab.overview",
+  files: "tab.files",
   logs: "tab.logs",
   events: "tab.events",
   settings: "tab.settings",
@@ -98,7 +114,11 @@ export function ObjectStoragePage() {
   if (!store)
     return (
       <Column>
-        <p className="text-sm text-muted-foreground">{t("s3.notFound")}</p>
+        {isRefused(query.data.error) ? (
+          <RefusedKinds errors={query.data.errors} />
+        ) : (
+          <p className="text-sm text-muted-foreground">{t("s3.notFound")}</p>
+        )}
         <Link to="/projects/$project" params={{ project }} className="text-sm hover:underline">
           {t("projectSettings.back")}
         </Link>
@@ -111,14 +131,6 @@ export function ObjectStoragePage() {
       updatedAt={query.dataUpdatedAt}
       failed={query.isRefetchError}
     />
-  )
-}
-
-function Column({ children }: { children: ReactNode }) {
-  return (
-    <PageColumn width="content" className="my-6 md:my-8">
-      {children}
-    </PageColumn>
   )
 }
 
@@ -135,21 +147,70 @@ function Body({
 }) {
   const t = useT()
   const search = route.useSearch()
+  const navigate = route.useNavigate()
+  const openFiles = (bucket: string, prefix?: string) =>
+    void navigate({ search: { tab: "files", bucket, prefix }, hash: "" })
   const page = useStorePage(project, search.tab, objectStorageTabs)
   const { tab, shown, gates, unreadable, deleter, setTab, setPod } = page
   const events = storeEvents(useProjectEvents(project), store)
+  const entry = (id: ObjectStorageTab, render: () => ReactNode): ShellTab<ObjectStorageTab> => ({
+    id,
+    icon: tabIcons[id],
+    label: t(tabLabel[id]),
+    when: shown.includes(id),
+    render,
+  })
   return (
     <StoreShell
       project={project}
-      icon={HardDrivesIcon}
+      icon={<HardDrivesIcon aria-hidden="true" className="size-5" />}
       name={store.name}
       state={<ObjectStorageState store={store} size="md" />}
       kind={`${t("s3.engine")}${store.version ? ` ${store.version}` : ""}`}
-      created={store.created}
+      created={store.createdAt}
       updatedAt={updatedAt}
       failed={failed}
       tab={tab}
-      tabs={shown.map((value) => ({ value, icon: tabIcons[value], label: t(tabLabel[value]) }))}
+      tabs={[
+        entry("overview", () => (
+          <Overview
+            project={project}
+            store={store}
+            events={events}
+            onEvents={() => setTab("events")}
+            onFiles={openFiles}
+          />
+        )),
+        entry("files", () => (
+          <BucketFilesTab
+            project={project}
+            store={store}
+            bucket={search.bucket}
+            prefix={search.prefix}
+            onOpen={openFiles}
+            onOverview={() => setTab("overview")}
+          />
+        )),
+        entry("logs", () => (
+          <MemberLogs
+            project={project}
+            source={{ name: store.name, pods: store.pods, containers: [] }}
+            pod={search.pod}
+            onPodChange={setPod}
+          />
+        )),
+        entry("events", () => (
+          <Events events={events} pod={search.pod} unreadable={unreadable} onPod={setPod} />
+        )),
+        entry("settings", () => (
+          <ObjectStorageSettings
+            project={project}
+            store={store}
+            mode={search.mode}
+            onMode={page.setMode}
+          />
+        )),
+      ]}
       tabsLabel={t("s3.tabs")}
       onTab={setTab}
       actions={
@@ -166,41 +227,6 @@ function Body({
         />
       }
     >
-      <TabsContent value="overview">
-        {tab === "overview" ? (
-          <Overview
-            project={project}
-            store={store}
-            events={events}
-            onEvents={() => setTab("events")}
-          />
-        ) : null}
-      </TabsContent>
-      <TabsContent value="logs" className={tab === "logs" ? "flex min-h-0 flex-col" : undefined}>
-        {tab === "logs" ? (
-          <MemberLogs
-            project={project}
-            source={{ name: store.name, pods: store.pods, containers: [] }}
-            pod={search.pod}
-            onPodChange={setPod}
-          />
-        ) : null}
-      </TabsContent>
-      <TabsContent value="events">
-        {tab === "events" ? (
-          <Events events={events} pod={search.pod} unreadable={unreadable} onPod={setPod} />
-        ) : null}
-      </TabsContent>
-      <TabsContent value="settings">
-        {tab === "settings" ? (
-          <ObjectStorageSettings
-            project={project}
-            store={store}
-            mode={search.mode}
-            onMode={page.setMode}
-          />
-        ) : null}
-      </TabsContent>
       {deleter.dialog}
     </StoreShell>
   )
@@ -211,11 +237,13 @@ function Overview({
   store,
   events,
   onEvents,
+  onFiles,
 }: {
   project: string
   store: ObjectStorage
   events: Event[]
   onEvents: () => void
+  onFiles: (bucket: string) => void
 }) {
   const t = useT()
   const { amount } = useQuantityFormat()
@@ -223,8 +251,8 @@ function Overview({
     <div className="flex flex-col gap-7">
       <SummaryCard>
         <SummaryCardMain>
-          <SummaryCardStatus tone={stateHealth[store.state]}>
-            <SummaryCardWord>{t(`db.state.${store.state}`)}</SummaryCardWord>
+          <SummaryCardStatus tone={store.status.health}>
+            <SummaryCardWord>{t(dbWord(store.status))}</SummaryCardWord>
           </SummaryCardStatus>
           <SummaryCardFacts>
             <SummaryCardFact label={t("s3.fact.parts")}>
@@ -241,7 +269,7 @@ function Overview({
             <SummaryCardFact label={t("s3.fact.buckets")}>{store.buckets.length}</SummaryCardFact>
           </SummaryCardFacts>
         </SummaryCardMain>
-        {store.message && store.state !== "ready" ? (
+        {store.message && store.status.word !== "ready" ? (
           <SummaryCardAside>
             <p className="type-meta text-muted-foreground">{t("db.fact.operator")}</p>
             <p className="text-sm wrap-anywhere">{store.message}</p>
@@ -252,9 +280,11 @@ function Overview({
         <WarningIcon aria-hidden="true" />
         <AlertDescription>{t("s3.oneCopy")}</AlertDescription>
       </Alert>
+      <Unusable errors={store.errors} />
       <Warnings events={events} onEvents={onEvents} />
       <Connection project={project} store={store} />
-      <Buckets project={project} store={store} />
+      <Buckets project={project} store={store} onFiles={onFiles} />
+      <Keys project={project} store={store} />
     </div>
   )
 }
@@ -281,7 +311,7 @@ function Credentials({
   accessKey?: string | null
 }) {
   const t = useT()
-  const revealed = useReveal(project, c.secret)
+  const revealed = useReveal(project, c.secretName)
   const values = revealed.secret?.values
   const endpoint = `http://${c.host}:${c.port}`
   const id = accessKey ?? (c.usernameKey ? values?.[c.usernameKey]?.value : undefined)
@@ -311,26 +341,33 @@ function Credentials({
         />
       </CardRows>
       {revealed.secret?.problem ? (
-        <Problem problem={revealed.secret.problem} what={c.secret} />
+        <Problem problem={revealed.secret.problem} what={c.secretName} />
       ) : null}
     </>
   )
 }
 
-const phaseHealth = (phase?: string | null) =>
-  phase === "Ready" ? "ok" : phase === "Failed" ? "fail" : phase ? "progress" : "idle"
-
-function Buckets({ project, store }: { project: string; store: ObjectStorage }) {
+function Buckets({
+  project,
+  store,
+  onFiles,
+}: {
+  project: string
+  store: ObjectStorage
+  onFiles: (bucket: string) => void
+}) {
   const t = useT()
   const gate = useGate(project, "changeObjectStorage")
-  const planner = usePlanner(project)
+  const planner = useDraftPlanner(project)
   const { memory } = useQuantityFormat()
   const [adding, setAdding] = useState(false)
   const remove = (bucket: Bucket) =>
-    planner.plan({
+    planner.ask(zeabur.planDeleteBucket(project, store.name, bucket.s3Name), {
       title: t("s3.deleteBucket", bucket.s3Name),
-      changes: deleteBucket(bucket),
-      notes: [t(bucket.deletesContents ? "s3.deletesFiles" : "s3.keepsFiles", bucket.s3Name)],
+      notes:
+        bucket.deletesContents == null
+          ? []
+          : [t(bucket.deletesContents ? "s3.deletesFiles" : "s3.keepsFiles", bucket.s3Name)],
     })
   return (
     <Section
@@ -366,11 +403,21 @@ function Buckets({ project, store }: { project: string; store: ObjectStorage }) 
                   </span>
                 ) : null}
               </div>
-              {bucket.phase && bucket.phase !== "Ready" ? (
-                <StatusPill health={phaseHealth(bucket.phase)} size="sm">
+              {bucket.phase && bucket.health !== "ok" ? (
+                <StatusPill health={bucket.health} size="sm">
                   {bucket.phase}
                 </StatusPill>
               ) : null}
+              <Tooltip content={t("bucketFiles.browse", bucket.s3Name)}>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={t("bucketFiles.browse", bucket.s3Name)}
+                  onClick={() => onFiles(bucket.s3Name)}
+                >
+                  <FolderOpenIcon aria-hidden="true" />
+                </Button>
+              </Tooltip>
               <GateTip gate={gate}>
                 <Button
                   variant="ghost"
@@ -405,6 +452,7 @@ function NewBucketDrawer({
   const t = useT()
   const [name, setName] = useState("")
   const [tried, setTried] = useState(false)
+  const [failure, setFailure] = useState<unknown>(undefined)
   const step = usePlanStep(project, onClose)
   const problem = bucketProblem(
     name,
@@ -413,10 +461,11 @@ function NewBucketDrawer({
   const review = () => {
     setTried(true)
     if (problem) return
-    step.plan({
-      title: t("s3.planBucket", name, store.name),
-      changes: createBucket(store.name, name),
-    })
+    setFailure(undefined)
+    void zeabur
+      .planNewBucket(project, store.name, { bucket: name })
+      .then(({ changes }) => step.plan({ title: t("s3.planBucket", name, store.name), changes }))
+      .catch(setFailure)
   }
   return (
     <PlanDrawer
@@ -433,7 +482,245 @@ function NewBucketDrawer({
           value={name}
           onChange={setName}
         />
+        {failure ? <Problem error={failure} /> : null}
       </ReviewForm>
     </PlanDrawer>
+  )
+}
+
+/** The store's endpoint with a key's Secret; none until the gateway's address is known. */
+function keyConnection(store: ObjectStorage, key: AccessKey): ObjectStorage["connection"] {
+  return (
+    store.connection && {
+      ...store.connection,
+      secretName: key.secret,
+      usernameKey: key.idField,
+      passwordKey: key.secretField,
+    }
+  )
+}
+
+function Keys({ project, store }: { project: string; store: ObjectStorage }) {
+  const t = useT()
+  const gate = useGate(project, "changeObjectStorage")
+  const planner = usePlanner(project)
+  const [adding, setAdding] = useState(false)
+  const keys = scopedKeys(store)
+  const revoke = (key: AccessKey) =>
+    planner.plan({
+      title: t("s3.revokeKey", key.name),
+      changes: revokeKey(key),
+      notes: [t("s3.revokeNote")],
+    })
+  return (
+    <Section
+      id="s3-keys"
+      title={t("s3.keys")}
+      action={
+        <GateTip gate={gate}>
+          <Button variant="outline" size="xs" onClick={() => setAdding(true)}>
+            <PlusIcon aria-hidden="true" data-icon="inline-start" />
+            {t("s3.newKey")}
+          </Button>
+        </GateTip>
+      }
+    >
+      {keys.length === 0 ? (
+        <p className="type-meta text-muted-foreground">{t("s3.keysEmpty")}</p>
+      ) : (
+        <ul className="flex flex-col divide-y divide-main rounded-lg border border-main bg-card">
+          {keys.map((key) => (
+            <KeyRow
+              key={key.name}
+              project={project}
+              store={store}
+              accessKey={key}
+              onRevoke={() => revoke(key)}
+            />
+          ))}
+        </ul>
+      )}
+      {adding ? (
+        <NewKeyDrawer project={project} store={store} onClose={() => setAdding(false)} />
+      ) : null}
+      {planner.dialog}
+    </Section>
+  )
+}
+
+function KeyRow({
+  project,
+  store,
+  accessKey,
+  onRevoke,
+}: {
+  project: string
+  store: ObjectStorage
+  accessKey: AccessKey
+  onRevoke: () => void
+}) {
+  const t = useT()
+  const [open, setOpen] = useState(false)
+  const connection = keyConnection(store, accessKey)
+  return (
+    <li className="flex min-w-0 flex-col gap-2 py-2 pr-2 pl-4">
+      <div className="flex min-w-0 items-center gap-3">
+        <KeyIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+        <div className="flex min-w-0 flex-1 flex-col gap-1">
+          <span className="truncate type-mono" translate="no">
+            {accessKey.name}
+          </span>
+          {accessKey.managed ? (
+            <KeyAccess grants={keyGrants(accessKey)} />
+          ) : (
+            <span className="type-meta text-muted-foreground">{t("s3.keyOutside")}</span>
+          )}
+        </div>
+        <KeyPhase phase={accessKey.phase} />
+        {connection ? (
+          <Button variant="ghost" size="xs" aria-expanded={open} onClick={() => setOpen(!open)}>
+            {t(open ? "s3.keyHide" : "s3.keyShow")}
+          </Button>
+        ) : null}
+        {accessKey.managed ? (
+          <RevokeKey project={project} name={accessKey.name} onRevoke={onRevoke} />
+        ) : null}
+      </div>
+      {open && connection ? (
+        <Credentials project={project} c={connection} accessKey={accessKey.id} />
+      ) : null}
+    </li>
+  )
+}
+
+function KeyPhase({ phase }: { phase: AccessKey["phase"] }) {
+  if (!phase || phase === "Ready") return null
+  return (
+    <StatusPill health={phase === "Failed" ? "fail" : "progress"} size="sm">
+      {phase}
+    </StatusPill>
+  )
+}
+
+function RevokeKey({
+  project,
+  name,
+  onRevoke,
+}: {
+  project: string
+  name: string
+  onRevoke: () => void
+}) {
+  const t = useT()
+  const gate = useGate(project, "changeObjectStorage")
+  return (
+    <GateTip gate={gate}>
+      <Button
+        variant="ghost"
+        size="icon-xs"
+        aria-label={t("s3.revokeKey", name)}
+        onClick={onRevoke}
+      >
+        <TrashIcon aria-hidden="true" />
+      </Button>
+    </GateTip>
+  )
+}
+
+function NewKeyDrawer({
+  project,
+  store,
+  onClose,
+}: {
+  project: string
+  store: ObjectStorage
+  onClose: () => void
+}) {
+  const t = useT()
+  const [name, setName] = useState("")
+  const [grants, setGrants] = useState<Record<string, BucketAccess>>({})
+  const [tried, setTried] = useState(false)
+  const step = usePlanStep(project, onClose)
+  const problem = keyProblem(store, name, grants)
+  const choose = (bucket: string, access: BucketAccess | "none") => {
+    const next = { ...grants }
+    if (access === "none") delete next[bucket]
+    else next[bucket] = access
+    setGrants(next)
+  }
+  const review = () => {
+    setTried(true)
+    if (problem) return
+    step.plan({
+      title: t("s3.planKey", `${store.name}-${name}`, store.name),
+      changes: createKey(store.name, name, grants),
+    })
+  }
+  const options = (["none", "read", "readWrite"] as const).map((value) => ({
+    value,
+    label: t(`s3.keyAccess.${value}`),
+  }))
+  return (
+    <PlanDrawer
+      step={step}
+      onClose={onClose}
+      title={t("s3.newKey")}
+      footer={<ReviewFooter onCancel={onClose} onReview={review} />}
+    >
+      <ReviewForm onReview={review}>
+        <NameField
+          label={t("s3.field.keyName")}
+          hint={t("s3.keyNameHint", store.name)}
+          error={tried && problem && problem !== "noBuckets" ? t(`s3.key.${problem}`) : undefined}
+          value={name}
+          onChange={setName}
+        />
+        <FormField
+          label={t("s3.keyBuckets")}
+          hint={t("s3.keyAccessHint")}
+          errors={tried && problem === "noBuckets" ? [t("s3.key.noBuckets")] : []}
+        >
+          {store.buckets.length === 0 ? (
+            <p className="type-meta text-muted-foreground">{t("s3.keyNoBucketsYet")}</p>
+          ) : (
+            <CardRows>
+              {store.buckets.map((bucket) => (
+                <CardRow key={bucket.name} label={bucket.s3Name}>
+                  <Select
+                    size="sm"
+                    aria-label={t("s3.keyAccessOf", bucket.s3Name)}
+                    value={grants[bucket.s3Name] ?? "none"}
+                    onValueChange={(access) => choose(bucket.s3Name, access)}
+                    items={options}
+                  />
+                </CardRow>
+              ))}
+            </CardRows>
+          )}
+        </FormField>
+      </ReviewForm>
+    </PlanDrawer>
+  )
+}
+
+/** The buckets a key reaches and its access on each. */
+function KeyAccess({ grants }: { grants: Record<string, BucketAccess> | undefined }) {
+  const t = useT()
+  const entries = grants ? Object.entries(grants) : []
+  if (!grants || entries.length === 0)
+    return (
+      <span className="type-meta text-muted-foreground">
+        {t(grants ? "s3.keyNoBuckets" : "s3.keyCustom")}
+      </span>
+    )
+  return (
+    <span className="flex flex-wrap gap-1">
+      {entries.map(([bucket, access]) => (
+        <Badge key={bucket} variant="outline">
+          <span translate="no">{bucket}</span>
+          <span className="text-muted-foreground">{t(`s3.keyAccess.${access}`)}</span>
+        </Badge>
+      ))}
+    </span>
   )
 }

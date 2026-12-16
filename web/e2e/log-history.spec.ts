@@ -1,20 +1,22 @@
 import type { Page } from "@playwright/test"
 
+import type { LogHistory } from "../src/api/zeabur.ts"
+import { answer, refuse } from "./api.ts"
 import { expect, test } from "./fixtures.ts"
 
-// /logs/history is stubbed (page.route) for each state but the first: local mode runs without
+// /logs/history is stubbed for each state but the first: local mode runs without
 // Zeabur Proxy. ZEABUR_E2E_NAMESPACE, ZEABUR_E2E_SERVICE and ZEABUR_E2E_POD as in ui.spec.ts.
 const env = (name: string, fallback = "") => process.env[name] ?? fallback
 const namespace = env("ZEABUR_E2E_NAMESPACE")
 const service = env("ZEABUR_E2E_SERVICE", "talker")
 const pod = env("ZEABUR_E2E_POD")
 const logsPage = `/projects/${encodeURIComponent(namespace)}/services/Deployment/${service}?tab=logs`
-const historyPath = /\/api\/v1\/projects\/[^/]+\/services\/[^/]+\/[^/]+\/logs\/history(\?.*)?$/
-
-function logHistory(state: string, extra: object = {}) {
+function logHistory(state: LogHistory["state"], extra: Partial<LogHistory> = {}): LogHistory {
   return {
     id: `projects/${namespace}/services/deployment/${service}/logs/history`,
     state,
+    source: { service: "observability/vlsingle-victoria-logs:9428", via: "zeabur-proxy" },
+    errors: [],
     range: "1h",
     lines: [],
     limit: 1000,
@@ -23,11 +25,8 @@ function logHistory(state: string, extra: object = {}) {
   }
 }
 
-async function stub(page: Page, body: object) {
-  await page.unroute(historyPath)
-  await page.route(historyPath, (route) =>
-    route.fulfill({ contentType: "application/json", body: JSON.stringify(body) }),
-  )
+async function stub(page: Page, body: LogHistory) {
+  await answer(page, "getServiceLogHistory", [namespace, "deployment", service], body)
 }
 
 async function openHistory(page: Page) {
@@ -45,7 +44,7 @@ test.beforeAll(() => {
 test("without Zeabur Proxy, history says how it is turned on", async ({ page }) => {
   const logs = await openHistory(page)
   await expect(logs).toContainText("Log history isn't turned on")
-  await expect(logs).toContainText("proxy.enabled")
+  await expect(logs).toContainText("install VictoriaLogs")
   // History is every replica's: no replica to pick, nothing to follow.
   await expect(logs.getByRole("button", { name: /^Replica / })).toHaveCount(0)
   await expect(logs.getByRole("button", { name: "Follow" })).toHaveCount(0)
@@ -59,8 +58,13 @@ test("history shows replaced replicas' lines, oldest first, and keeps the range"
     page,
     logHistory("available", {
       lines: [
-        { time: "2026-10-22T09:00:00Z", pod: gone, container: "talker", message: "from before" },
-        { time: "2026-10-22T09:00:01.5Z", pod, container: "talker", message: "error: now" },
+        {
+          writtenAt: "2026-10-22T09:00:00Z",
+          pod: gone,
+          container: "talker",
+          message: "from before",
+        },
+        { writtenAt: "2026-10-22T09:00:01.5Z", pod, container: "talker", message: "error: now" },
       ],
     }),
   )
@@ -77,7 +81,13 @@ test("history shows replaced replicas' lines, oldest first, and keeps the range"
 })
 
 test("history in each state: not allowed, not answering, cut at the limit", async ({ page }) => {
-  await stub(page, logHistory("unreadable"))
+  const forbidden = {
+    code: 403,
+    reason: "Forbidden",
+    message: "logs.proxy.zeabur.com is forbidden",
+    details: { kind: "logs", group: "proxy.zeabur.com" },
+  }
+  await stub(page, logHistory("unreadable", { errors: [forbidden] }))
   const logs = await openHistory(page)
   await expect(logs).toContainText(/Reading this project's log history needs /)
   await logs.getByRole("button", { name: "Details" }).click()
@@ -95,12 +105,38 @@ test("history in each state: not allowed, not answering, cut at the limit", asyn
       limit: 2,
       truncated: true,
       lines: [
-        { time: "2026-10-22T09:00:00Z", pod, container: "talker", message: "one" },
-        { time: "2026-10-22T09:00:01Z", pod, container: "talker", message: "two" },
+        { writtenAt: "2026-10-22T09:00:00Z", pod, container: "talker", message: "one" },
+        { writtenAt: "2026-10-22T09:00:01Z", pod, container: "talker", message: "two" },
       ],
     }),
   )
   await page.reload()
   await page.getByRole("button", { name: "History", exact: true }).click()
   await expect(logs).toContainText("Latest 2 lines")
+})
+
+test("a container that has not started says so and stays, instead of reloading", async ({
+  page,
+}) => {
+  // The kubelet's refusal for a container still pulling its image, as Zeabur answers it.
+  const reads = await refuse(page, "getPodLogs", [namespace, pod], {
+    type: "/problems/log-unavailable",
+    title: "The log is not available",
+    status: 404,
+    detail: `There is no log of pod ${pod} yet: the container has not started.`,
+    fix: "Wait for the container to start; the replica's events say what it is waiting for.",
+    fixKey: { key: "problem.logUnavailable.fix.notStarted" },
+    kind: "log-unavailable",
+    summary: { key: "problem.summary.log-unavailable" },
+    unavailableLog: "not-started",
+  })
+  await page.goto(logsPage)
+  const logs = page.getByRole("tabpanel", { name: "Logs" })
+  await expect(logs).toContainText("No log yet: the container has not started.")
+  // The project is read again every few seconds; the log is not read again with it.
+  const projectPath = `/api/v1/projects/${encodeURIComponent(namespace)}`
+  await page.waitForResponse((response) => new URL(response.url()).pathname === projectPath)
+  await page.waitForResponse((response) => new URL(response.url()).pathname === projectPath)
+  await expect(logs).toContainText("No log yet: the container has not started.")
+  expect(reads()).toBe(1)
 })

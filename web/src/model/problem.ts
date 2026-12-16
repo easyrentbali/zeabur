@@ -1,7 +1,7 @@
 // The server's `title`, `detail` and `fix` are English (RFC 9457, for other clients); `detail` is
 // folded unless it is the only place that says what went wrong.
 import type { Problem, Schemas } from "@/api/client"
-import { writeSentence, type Locale, type Translate } from "@/i18n"
+import { inServerLanguage, writeSentence, type Locale, type Translate } from "@/i18n"
 import { en } from "@/i18n/en"
 
 type Kind = Schemas.Kind
@@ -16,13 +16,18 @@ const kinds = [
   "not-found",
   "log-unavailable",
   "conflict",
+  "already-exists",
+  "expired",
+  "changed",
   "managed",
   "plan-expired",
   "system-namespace",
   "invalid",
+  "refused",
   "too-many-requests",
   "unavailable",
   "internal",
+  "cluster-error",
 ] as const satisfies Kind[]
 
 const known = new Set<string>(kinds)
@@ -31,9 +36,11 @@ const known = new Set<string>(kinds)
 const detailExplains = new Set<string>([
   "bad-request",
   "invalid",
+  "refused",
   "conflict",
   "managed",
   "internal",
+  "cluster-error",
 ] satisfies Kind[])
 
 export interface ProblemText {
@@ -50,7 +57,10 @@ export function isKind(kind: string): kind is Kind {
   return known.has(kind)
 }
 
-export function problemText(t: Translate, locale: Locale, problem: Problem): ProblemText {
+/** A problem as read: its kind may be newer than this build knows. */
+type ReadProblem = Omit<Problem, "kind"> & { kind: string }
+
+export function problemText(t: Translate, locale: Locale, problem: ReadProblem): ProblemText {
   const kind = problem.kind
   // A problem made in this page, or a kind newer than this build.
   if (!isKind(kind) || !problem.type.startsWith("/problems/"))
@@ -59,7 +69,7 @@ export function problemText(t: Translate, locale: Locale, problem: Problem): Pro
         (problem.type === "about:blank" ? writeSentence(t, problem.summary) : undefined) ??
         problem.title,
       why: problem.detail,
-      whyInEnglish: locale !== "en",
+      whyInEnglish: !inServerLanguage(locale),
       fix: (problem.fixKey ? writeSentence(t, problem.fixKey) : undefined) ?? problem.fix,
       folded: [],
     }
@@ -72,30 +82,31 @@ export function problemText(t: Translate, locale: Locale, problem: Problem): Pro
   // An unkeyed fix is English only: shown in English, else folded.
   const ownFix = !problem.fixKey && problem.fix !== en[`problem.fix.${kind}`]
   const keyedFix = problem.fixKey ? writeSentence(t, problem.fixKey) : undefined
-  const fix = keyedFix ?? (ownFix && locale === "en" ? problem.fix : t(`problem.fix.${kind}`))
+  const fix =
+    keyedFix ?? (ownFix && inServerLanguage(locale) ? problem.fix : t(`problem.fix.${kind}`))
   const quote = kind === "policy-denied" ? problem.why?.params?.message : undefined
   return {
     headline: headline ?? t(`problem.title.${kind}`),
     why: keyedWhy ?? (detailShown ? problem.detail : undefined),
-    whyInEnglish: !keyedWhy && detailShown && locale !== "en",
+    whyInEnglish: !keyedWhy && detailShown && !inServerLanguage(locale),
     quote: quote || undefined,
     fix,
     folded: [
       ...(detailShown ? [] : [problem.detail]),
-      ...(ownFix && locale !== "en" ? [problem.fix] : []),
+      ...(ownFix && !inServerLanguage(locale) ? [problem.fix] : []),
     ].filter(Boolean),
   }
 }
 
 /** A cause about `path`, a field inside it, or the object it is in. */
 export function refusedField(
-  fields: readonly Schemas.FieldCause[],
+  fields: readonly Schemas.StatusCause[],
   path: string,
 ): string | undefined {
   const within = (inner: string, outer: string) =>
     inner === outer || inner.startsWith(`${outer}.`) || inner.startsWith(`${outer}[`)
-  const cause = fields.find((f) => within(f.field, path) || within(path, f.field))
-  return cause ? (cause.message ?? cause.reason ?? cause.field) : undefined
+  const cause = fields.find((f) => within(f.field ?? "", path) || within(path, f.field ?? ""))
+  return cause ? (cause.message ?? cause.reason ?? cause.field ?? "") : undefined
 }
 
 /**

@@ -1,5 +1,6 @@
 # The Files tab's project, applied by scripts/e2e-ui.sh: a service with a claim, a Secret, a
-# ConfigMap and scratch space, and a distroless one (pause has no tar) with a claim.
+# ConfigMap (also one key mounted as a file) and scratch space, and a distroless one (pause has no
+# tar) with a claim.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -22,6 +23,8 @@ metadata:
   namespace: zeabur-e2e-files
 data:
   mode: plain
+  nginx.conf: |
+    events {}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -68,6 +71,9 @@ spec:
               mountPath: /etc/keeper
             - name: config
               mountPath: /etc/keeper-config
+            - name: config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
             - name: scratch
               mountPath: /scratch
       volumes:
@@ -121,3 +127,53 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: distroless-data
+---
+# No shell and no volume: the debug terminal test attaches its debug container, which the files
+# tests' `distroless` may already have.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: noshell
+  namespace: zeabur-e2e-files
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: noshell
+  template:
+    metadata:
+      labels:
+        app: noshell
+    spec:
+      containers:
+        - name: noshell
+          image: registry.k8s.io/pause:3.10
+---
+# Exits at once, so it crash-loops; the Files tab still shows what it mounts (#1082).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crashing
+  namespace: zeabur-e2e-files
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: crashing
+  template:
+    metadata:
+      labels:
+        app: crashing
+    spec:
+      containers:
+        - name: crashing
+          image: busybox:1.37
+          command: ["sh", "-c", "exit 1"]
+          volumeMounts:
+            - name: secret
+              mountPath: /etc/app/token
+              subPath: token
+      volumes:
+        - name: secret
+          secret:
+            secretName: keeper-secret

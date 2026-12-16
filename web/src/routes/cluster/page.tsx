@@ -6,7 +6,8 @@ import CaretDownIcon from "~icons/ph/caret-down"
 import { isStatus, isUnreachable, type Schemas } from "@/api/client"
 import { clusterAlertsQuery, clusterGapsQuery, clusterWarningsQuery } from "@/api/queries"
 import { AlertList, RecentNote } from "@/components/alerts"
-import { folded } from "@/model/alerts"
+import { Unusable } from "@/components/refused"
+import { folded, hasNews } from "@/model/alerts"
 import { Ago } from "@/components/bits"
 import { GapList } from "@/components/gaps"
 import { LoadingRows } from "@/components/page"
@@ -17,9 +18,10 @@ import { Button } from "@zeabur-oss/design-system/components/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@zeabur-oss/design-system/components/card"
 import { useT } from "@/i18n"
 import { ClusterFrame } from "@/routes/cluster/frame"
-import { Forbidden, overviewRole } from "@/routes/cluster/forbidden"
+import { Forbidden } from "@/routes/cluster/forbidden"
 import { AttentionRow, useAttention } from "@/routes/cluster/attention"
 import { DomainsSection } from "@/routes/cluster/domains"
+import { PublicAddressesSection } from "@/routes/cluster/public-addresses"
 import { HealthSection } from "@/routes/cluster/health"
 import { IssuersSection } from "@/routes/cluster/issuers"
 import { NodesSection } from "@/routes/cluster/nodes"
@@ -36,6 +38,7 @@ export function ClusterPage() {
       <UsageSection />
       <WarningsSection />
       <DomainsSection />
+      <PublicAddressesSection />
       <IssuersSection />
       <NodeAlerts />
     </ClusterFrame>
@@ -48,12 +51,13 @@ const ALERTS_SHOWN = 20
 function NodeAlerts() {
   const t = useT()
   const data = useQuery(clusterAlertsQuery).data
-  if (data?.state !== "installed" || data.items.length === 0) return null
+  if (!data || data.error || !hasNews(data)) return null
   return (
     <Section id="cluster-alerts" title={t("alerts.nodes")} count={folded(data.items).length}>
       <div className="flex flex-col gap-2">
         <AlertList alerts={data.items} limit={ALERTS_SHOWN} />
-        <RecentNote />
+        <RecentNote nodes />
+        <Unusable errors={data.errors} />
       </div>
     </Section>
   )
@@ -143,7 +147,7 @@ function WarningsSection() {
             error={warnings.error}
             what={t("cluster.whatWarnings")}
             missing={[{ group: "events.k8s.io", resources: ["events"] }]}
-            role={overviewRole}
+            role="overview"
           />
         ) : (
           <Problem error={warnings.error} />
@@ -210,7 +214,7 @@ function WarningRow({ event }: { event: Schemas.EventView }) {
         </span>
         {event.note ? `${t("common.sep")}${event.note}` : null}
       </span>
-      <Ago iso={event.lastSeen} className="type-meta text-muted-foreground" />
+      <Ago iso={event.lastSeenAt} className="type-meta text-muted-foreground" />
     </li>
   )
 }

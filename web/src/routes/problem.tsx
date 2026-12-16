@@ -34,7 +34,7 @@ const references: Partial<Record<Schemas.Kind, { title: string; href: string }[]
   "log-unavailable": [
     { title: "Logging Architecture", href: `${docs}/concepts/cluster-administration/logging/` },
   ],
-  conflict: [
+  changed: [
     {
       title: "Resource versions",
       href: `${docs}/reference/using-api/api-concepts/#resource-versions`,
@@ -44,6 +44,12 @@ const references: Partial<Record<Schemas.Kind, { title: string; href: string }[]
     {
       title: "Initial namespaces",
       href: `${docs}/concepts/overview/working-with-objects/namespaces/#initial-namespaces`,
+    },
+  ],
+  "cluster-error": [
+    {
+      title: "Dynamic Admission Control",
+      href: `${docs}/reference/access-authn-authz/extensible-admission-controllers/`,
     },
   ],
   "too-many-requests": [

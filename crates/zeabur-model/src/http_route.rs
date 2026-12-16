@@ -1,372 +1,893 @@
-//! The fields of a Gateway API `HTTPRoute` that Zeabur reads.
+//! A Gateway API `HTTPRoute` as Zeabur reads it, and what Zeabur asks of it.
 //!
-//! k8s-openapi has no Gateway API types and the `gateway-api` crate builds on another kube and
-//! k8s-openapi release, so this view declares only what is read and ignores everything else.
-//! Routes are read as JSON values; deserialise one into this view to ask where it sends, which
-//! Gateways it asks to attach to and which of them accepted it. Field defaults follow the
-//! Gateway API reference [gateway-spec].
+//! The cluster owns the schema of a route, and its Gateway controller may serve a newer one than
+//! the standard channel Zeabur was built against, with filters and fields of the experimental
+//! channel. A route is therefore read through the fields Zeabur uses: an unknown field is ignored,
+//! and a filter type or a match type Zeabur does not know reads as `Unknown`, so it leaves the
+//! route readable. The spec and the status each read whole: a part that does not read is a gap, and
+//! the rest still reads. A plan that changes a route writes on [`HttpRoute::raw`], the object as
+//! listed, so a field Zeabur does not read survives. A test checks the fields against the CRD of
+//! the Gateway API release the catalogue installs (`fixtures/crds/traefik.yaml`).
+//!
+//! The questions Zeabur asks of a route are where it sends, which Gateways it asks to attach to
+//! and which of them accepted it. Defaults follow the Gateway API reference [gateway-spec].
 //!
 //! [gateway-spec]: https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/
 
-use serde::Deserialize;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+#[expect(clippy::disallowed_types, reason = "the route object as on the wire")]
+use serde_json::Value;
 
-/// An `HTTPRoute`, as far as Zeabur reads one.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct HttpRoute {
-    /// Its name and namespace.
-    pub metadata: HttpRouteMetadata,
-    /// Its parents, hostnames and rules.
-    pub spec: HttpRouteSpec,
-    /// What the controllers of its parents wrote about it.
-    pub status: RouteStatus,
-}
-
-/// The part of an `HTTPRoute`'s metadata that is read.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct HttpRouteMetadata {
-    /// The route's name.
-    pub name: Option<String>,
-    /// The route's namespace.
-    pub namespace: Option<String>,
-}
-
-/// The part of an `HTTPRoute`'s spec that is read.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct HttpRouteSpec {
-    /// The objects, usually Gateways, the route asks to attach to.
-    pub parent_refs: Vec<ParentReference>,
-    /// The default Gateways it asks to attach to (experimental): `All`, or `None` and unset for
-    /// none (<https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#commonroutespec>).
-    pub use_default_gateways: Option<String>,
-    /// The hostnames it answers; none is every host.
-    pub hostnames: Vec<String>,
-    /// Its rules, in order.
-    pub rules: Vec<HttpRouteRule>,
-}
-
-/// One rule of an `HTTPRoute`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct HttpRouteRule {
-    /// Where the rule sends requests.
-    pub backend_refs: Vec<BackendRef>,
-}
-
-/// A rule's backend (Gateway API `HTTPBackendRef`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct BackendRef {
-    /// The API group; absent or empty is the core group.
-    pub group: Option<String>,
-    /// The kind; absent is `Service`.
-    pub kind: Option<String>,
-    /// The object's name.
-    pub name: String,
-    /// The object's namespace; absent is the route's own.
-    pub namespace: Option<String>,
-    /// Its share of the rule's requests; absent is 1, and 0 forwards none
-    /// (<https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#httpbackendref>).
-    pub weight: Option<i32>,
-}
-
-impl BackendRef {
-    /// Whether requests are forwarded to it: "If weight is set to 0, no traffic should be
-    /// forwarded for this entry. If unspecified, weight defaults to 1."
-    #[must_use]
-    pub fn forwards(&self) -> bool {
-        self.weight != Some(0)
-    }
-}
-
-/// A parent the route asks to attach to (Gateway API `ParentReference`,
-/// <https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#parentreference>).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ParentReference {
-    /// The API group; absent is `gateway.networking.k8s.io`, empty is the core group.
-    pub group: Option<String>,
-    /// The kind; absent is `Gateway`.
-    pub kind: Option<String>,
-    /// The object's namespace; absent is the route's own.
-    pub namespace: Option<String>,
-    /// The object's name.
-    pub name: String,
-    /// A listener of the Gateway (a port name of a Service); absent is the whole object.
-    pub section_name: Option<String>,
-    /// The port the route targets.
-    pub port: Option<i32>,
-}
+use crate::status::Status;
 
 /// The Gateway API group.
 pub const GATEWAY_GROUP: &str = "gateway.networking.k8s.io";
 
-impl ParentReference {
-    /// The namespace and name of the Gateway this names, `route_namespace` standing in for an
-    /// absent namespace; `None` when the parent is another kind, such as a mesh's Service.
-    #[must_use]
-    pub fn gateway<'a>(&'a self, route_namespace: &'a str) -> Option<(&'a str, &'a str)> {
-        let group = self.group.as_deref().unwrap_or(GATEWAY_GROUP);
-        let kind = self.kind.as_deref().unwrap_or("Gateway");
-        (group == GATEWAY_GROUP && kind == "Gateway").then(|| {
-            (
-                self.namespace.as_deref().unwrap_or(route_namespace),
-                self.name.as_str(),
-            )
+/// The `apiVersion` the view reads.
+const GATEWAY_API_VERSION: &str = "gateway.networking.k8s.io/v1";
+
+/// An `HTTPRoute`, read through the fields Zeabur uses (`gateway.networking.k8s.io/v1`, Gateway API
+/// 1.4 [gateway-spec]).
+///
+/// The other fields are a read-only view of [`HttpRoute::raw`]: change the object on the raw
+/// `Value`.
+///
+/// [gateway-spec]: https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/
+#[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "`raw` is the route as the cluster serves it, with fields of newer channels"
+)]
+pub struct HttpRoute {
+    /// `metadata`.
+    pub metadata: ObjectMeta,
+    /// `spec`; empty when the object has none.
+    pub spec: HttpRouteSpec,
+    /// `status`.
+    pub status: Option<HttpRouteStatus>,
+    /// The fields that are set and do not read, each with why. The view leaves them out, so a
+    /// conclusion drawn from this route may miss them: a plan that could change what the route
+    /// does stops.
+    pub errors: Vec<Status>,
+    /// The object as listed, with every field it has. A plan writes on it.
+    ///
+    /// Edge: the route as the cluster serves it, which may hold fields of a newer or experimental
+    /// channel; a write keeps them unchanged.
+    pub raw: Value,
+}
+
+impl HttpRoute {
+    /// The route `object` is. A spec or a status that does not read (a `hostnames` that is a
+    /// string) is left out and named in [`HttpRoute::errors`]; the other part still reads.
+    ///
+    /// Edge: `object` is the route as listed, kept as [`HttpRoute::raw`]; its name is read before
+    /// its `metadata` reads, so an error can name it.
+    ///
+    /// # Errors
+    ///
+    /// When `object` is not a map, or its `metadata` does not read: the route cannot be named.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "`object` is the route as listed, kept as `HttpRoute::raw`"
+    )]
+    pub fn from_value(object: Value) -> Result<Self, ReadError> {
+        let name = object
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let Some(fields) = object.as_object() else {
+            return Err(ReadError {
+                name,
+                message: "the object is not a map".to_owned(),
+            });
+        };
+        let metadata = part::<ObjectMeta>(fields.get("metadata"))
+            .map_err(|message| ReadError {
+                name: name.clone(),
+                message,
+            })?
+            .unwrap_or_default();
+        let mut errors = Vec::new();
+        let spec: Option<HttpRouteSpec> = read(fields, &name, "spec", &mut errors);
+        let status: Option<HttpRouteStatus> = read(fields, &name, "status", &mut errors);
+        Ok(Self {
+            metadata,
+            spec: spec.unwrap_or_default(),
+            status,
+            errors,
+            raw: object,
         })
     }
 
-    /// Whether `other`, a status entry's `parentRef`, is this parent of the spec: the same
-    /// group, kind, namespace and name once the defaults are filled in, and exactly the same
-    /// `sectionName` and `port`, set or not. A status entry's `parentRef` "corresponds with a
-    /// `ParentRef` in the spec" [gateway-routeparentstatus], and an unset `sectionName` is not a
-    /// wildcard: "When unspecified (empty string), this will reference the entire resource"
-    /// [gateway-parentreference]. So an entry left from `sectionName: https` is not the entry
-    /// for the whole Gateway the spec now names.
+    /// A copy with `metadata` in place of its own and no status: the spec as listed, with the
+    /// fields Zeabur does not read.
+    ///
+    /// Edge: copies the listed `spec` of [`HttpRoute::raw`] unchanged.
+    #[must_use]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "copies the listed `spec` of `HttpRoute::raw` unchanged"
+    )]
+    pub fn with_metadata(&self, metadata: ObjectMeta) -> Self {
+        let raw = serde_json::json!({
+            "apiVersion": format!("{GATEWAY_GROUP}/v1"),
+            "kind": "HTTPRoute",
+            "metadata": serde_json::to_value(&metadata).unwrap_or_default(),
+            "spec": self.raw.get("spec").cloned().unwrap_or_default(),
+        });
+        Self {
+            metadata,
+            spec: self.spec.clone(),
+            status: None,
+            errors: self
+                .errors
+                .iter()
+                .filter(|e| e.causes().iter().all(|c| c.field.starts_with("spec")))
+                .cloned()
+                .collect(),
+            raw,
+        }
+    }
+
+    /// Whether every field Zeabur reads of the route read.
+    #[must_use]
+    pub const fn reads(&self) -> bool {
+        self.errors.is_empty()
+    }
+
+    /// Whether the spec read: where the route sends and which hostnames it answers to. A plan that
+    /// could change either needs it; the status only says what a controller made of the spec.
+    #[must_use]
+    pub fn spec_reads(&self) -> bool {
+        self.errors
+            .iter()
+            .all(|e| e.causes().iter().all(|c| c.field.starts_with("status")))
+    }
+}
+
+/// `value` as a `T`; `None` when it is absent or null.
+///
+/// Edge: one top-level field of the listed route, read alone so that the others still read.
+#[expect(
+    clippy::disallowed_types,
+    reason = "one top-level field of the listed route, read alone so that the others still read"
+)]
+fn part<T: serde::de::DeserializeOwned>(value: Option<&Value>) -> Result<Option<T>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => T::deserialize(value).map(Some).map_err(|e| e.to_string()),
+    }
+}
+
+/// The field `field` of `fields` as a `T`, and an error in `errors` when it does not read.
+///
+/// Edge: `fields` are the top-level fields of the listed route, each read alone.
+#[expect(
+    clippy::disallowed_types,
+    reason = "`fields` are the top-level fields of the listed route, each read alone"
+)]
+fn read<T: serde::de::DeserializeOwned>(
+    fields: &serde_json::Map<String, Value>,
+    name: &str,
+    field: &str,
+    errors: &mut Vec<Status>,
+) -> Option<T> {
+    part(fields.get(field)).unwrap_or_else(|message| {
+        errors.push(Status::invalid_field(
+            GATEWAY_API_VERSION,
+            "HTTPRoute",
+            name,
+            field,
+            &message,
+        ));
+        None
+    })
+}
+
+impl<'de> Deserialize<'de> for HttpRoute {
+    /// Edge: reads the route as listed, kept whole as [`HttpRoute::raw`].
+    #[expect(
+        clippy::disallowed_types,
+        reason = "reads the route as listed, kept whole as `HttpRoute::raw`"
+    )]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_value(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for HttpRoute {
+    /// The object as listed.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.raw.serialize(serializer)
+    }
+}
+
+/// Why an `HTTPRoute` cannot be read at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadError {
+    /// The route's name, when it has one.
+    pub name: String,
+    /// What is wrong with it.
+    pub message: String,
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTPRoute {} does not read: {}", self.name, self.message)
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+/// `spec` of an `HTTPRoute` (`HTTPRouteSpec`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteSpec {
+    /// `hostnames`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostnames: Option<Vec<String>>,
+    /// `parentRefs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_refs: Option<Vec<HttpRouteParentRefs>>,
+    /// `rules`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<HttpRouteRules>>,
+}
+
+/// A `ParentReference`, in `spec.parentRefs` and in the `parentRef` of a status entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteParentRefs {
+    /// `group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `namespace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// `port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<i32>,
+    /// `sectionName`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section_name: Option<String>,
+}
+
+/// A `ParentReference` of a status entry: the same as in the spec.
+pub type HttpRouteStatusParentsParentRef = HttpRouteParentRefs;
+
+/// An entry of `spec.rules` (`HTTPRouteRule`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteRules {
+    /// `backendRefs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_refs: Option<Vec<HttpRouteRulesBackendRefs>>,
+    /// `filters`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filters: Option<Vec<HttpRouteRulesFilters>>,
+    /// `matches`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<Vec<HttpRouteRulesMatches>>,
+}
+
+/// An entry of `backendRefs` (`HTTPBackendRef`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteRulesBackendRefs {
+    /// `group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// `kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `namespace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// `port`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<i32>,
+    /// `weight`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<i32>,
+}
+
+/// An entry of a rule's `filters` (`HTTPRouteFilter`), of the standard or the experimental
+/// channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteRulesFilters {
+    /// `type`, such as `RequestRedirect`.
+    pub r#type: FilterType,
+    /// `requestRedirect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_redirect: Option<HttpRouteRulesFiltersRequestRedirect>,
+}
+
+/// The type of a filter. A newer channel adds types, which read as `Unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[expect(missing_docs, reason = "the Gateway API names them")]
+pub enum FilterType {
+    RequestHeaderModifier,
+    ResponseHeaderModifier,
+    RequestMirror,
+    RequestRedirect,
+    #[serde(rename = "URLRewrite")]
+    UrlRewrite,
+    ExtensionRef,
+    #[serde(rename = "CORS")]
+    Cors,
+    /// A type of a newer channel, such as `ExternalAuth`.
+    #[default]
+    #[serde(other)]
+    #[schemars(skip)]
+    Unknown,
+}
+
+/// `requestRedirect` of a filter (`HTTPRequestRedirectFilter`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteRulesFiltersRequestRedirect {
+    /// `hostname`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// `statusCode`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<i64>,
+}
+
+/// An entry of a rule's `matches` (`HTTPRouteMatch`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteRulesMatches {
+    /// `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<HttpRouteRulesMatchesPath>,
+}
+
+/// `path` of a match (`HTTPPathMatch`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteRulesMatchesPath {
+    /// `type`; absent is `PathPrefix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<PathMatchType>,
+    /// `value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// How a path matches. A newer channel may add a type, which reads as `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[expect(missing_docs, reason = "the Gateway API names them")]
+pub enum PathMatchType {
+    Exact,
+    PathPrefix,
+    RegularExpression,
+    /// A type of a newer channel.
+    #[serde(other)]
+    #[schemars(skip)]
+    Unknown,
+}
+
+/// A condition's status; Kubernetes fixes the three values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[expect(missing_docs, reason = "the values say it")]
+pub enum ConditionStatus {
+    True,
+    False,
+    #[default]
+    Unknown,
+}
+
+impl HttpRouteCondition {
+    /// Whether the condition is `condition_type` and says `status`.
+    #[must_use]
+    pub fn is(&self, condition_type: &str, status: ConditionStatus) -> bool {
+        self.r#type == condition_type && self.status == status
+    }
+
+    /// Whether the condition is of one of `types` and says `False`.
+    #[must_use]
+    pub fn refuses(&self, types: &[&str]) -> bool {
+        self.status == ConditionStatus::False && types.contains(&self.r#type.as_str())
+    }
+}
+
+/// `status` of an `HTTPRoute`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteStatus {
+    /// `parents`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parents: Option<Vec<HttpRouteStatusParents>>,
+}
+
+/// An entry of `status.parents` (`RouteParentStatus`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteStatusParents {
+    /// `parentRef`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_ref: Option<HttpRouteParentRefs>,
+    /// `conditions`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<Vec<HttpRouteCondition>>,
+}
+
+/// A condition of a status entry (`metav1.Condition`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpRouteCondition {
+    /// `type`.
+    pub r#type: String,
+    /// `status`.
+    pub status: ConditionStatus,
+    /// `reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// `message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// `lastTransitionTime`, as RFC 3339 text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_transition_time: Option<String>,
+}
+
+/// A parent a route asks to attach to, in the spec or in a status entry (Gateway API
+/// `ParentReference`, <https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#parentreference>).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParentKey<'a> {
+    /// The API group; absent is `gateway.networking.k8s.io`, empty is the core group.
+    pub group: Option<&'a str>,
+    /// The kind; absent is `Gateway`.
+    pub kind: Option<&'a str>,
+    /// The object's namespace; absent is the route's own.
+    pub namespace: Option<&'a str>,
+    /// The object's name.
+    pub name: Option<&'a str>,
+    /// A listener of the Gateway; absent is the whole object.
+    pub section_name: Option<&'a str>,
+    /// The port the route targets.
+    pub port: Option<i32>,
+}
+
+impl<'a> From<&'a HttpRouteParentRefs> for ParentKey<'a> {
+    fn from(parent: &'a HttpRouteParentRefs) -> Self {
+        Self {
+            group: parent.group.as_deref(),
+            kind: parent.kind.as_deref(),
+            namespace: parent.namespace.as_deref(),
+            name: parent.name.as_deref(),
+            section_name: parent.section_name.as_deref(),
+            port: parent.port,
+        }
+    }
+}
+
+impl<'a> ParentKey<'a> {
+    /// The namespace and name of the Gateway this names, `route_namespace` standing in for an
+    /// absent namespace; `None` when the parent is another kind, such as a mesh's Service, or
+    /// names nothing.
+    #[must_use]
+    pub fn gateway(self, route_namespace: &'a str) -> Option<(&'a str, &'a str)> {
+        let group = self.group.unwrap_or(GATEWAY_GROUP);
+        let kind = self.kind.unwrap_or("Gateway");
+        if group == GATEWAY_GROUP && kind == "Gateway" {
+            Some((self.namespace.unwrap_or(route_namespace), self.name?))
+        } else {
+            None
+        }
+    }
+
+    /// Whether `other`, a status entry's `parentRef`, is this parent of the spec: the same group,
+    /// kind, namespace and name once the defaults are filled in, and exactly the same `sectionName`
+    /// and `port`, set or not. A status entry's `parentRef` "corresponds with a `ParentRef` in the
+    /// spec" [gateway-routeparentstatus], and an unset `sectionName` "will reference the entire
+    /// resource" [gateway-parentreference], not any section.
     ///
     /// [gateway-routeparentstatus]: https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#routeparentstatus
     /// [gateway-parentreference]: https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#parentreference
     #[must_use]
-    pub fn names(&self, other: &Self, route_namespace: &str) -> bool {
-        let same = |a: &Option<String>, b: &Option<String>, default: &str| {
-            a.as_deref().unwrap_or(default) == b.as_deref().unwrap_or(default)
+    pub fn names(self, other: Self, route_namespace: &str) -> bool {
+        let same = |a: Option<&str>, b: Option<&str>, default: &str| {
+            a.unwrap_or(default) == b.unwrap_or(default)
         };
-        same(&self.group, &other.group, GATEWAY_GROUP)
-            && same(&self.kind, &other.kind, "Gateway")
-            && same(&self.namespace, &other.namespace, route_namespace)
+        same(self.group, other.group, GATEWAY_GROUP)
+            && same(self.kind, other.kind, "Gateway")
+            && same(self.namespace, other.namespace, route_namespace)
             && self.name == other.name
-            && same(&self.section_name, &other.section_name, "")
+            && same(self.section_name, other.section_name, "")
             && self.port == other.port
     }
 }
 
-/// A route's status (Gateway API `RouteStatus`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct RouteStatus {
-    /// One entry per parent a controller manages and could resolve; empty means the route is
-    /// attached to none.
-    pub parents: Vec<RouteParentStatus>,
+/// Whether requests are forwarded to `backend`.
+///
+/// "If weight is set to 0, no traffic should be forwarded for this entry. If unspecified, weight
+/// defaults to 1" (<https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#httpbackendref>).
+#[must_use]
+pub fn forwards(backend: &HttpRouteRulesBackendRefs) -> bool {
+    backend.weight != Some(0)
 }
 
-/// The route's status with respect to one parent (Gateway API `RouteParentStatus`,
-/// <https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#routeparentstatus>).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RouteParentStatus {
-    /// The parent, as the spec names it.
-    pub parent_ref: ParentReference,
-    /// The controller that wrote the entry.
-    pub controller_name: String,
-    /// Its conditions, `Accepted` among them.
-    pub conditions: Vec<RouteCondition>,
+/// The parent's `Accepted` condition, when its controller set one.
+#[must_use]
+pub fn accepted(status: &HttpRouteStatusParents) -> Option<&HttpRouteCondition> {
+    status
+        .conditions
+        .iter()
+        .flatten()
+        .find(|c| c.r#type == "Accepted")
 }
 
-impl RouteParentStatus {
-    /// The parent's `Accepted` condition, when its controller set one.
-    #[must_use]
-    pub fn accepted(&self) -> Option<&RouteCondition> {
-        self.conditions.iter().find(|c| c.type_ == "Accepted")
-    }
-}
+/// What Zeabur asks of an `HTTPRoute`.
+pub trait HttpRouteExt {
+    /// The route's name; empty when it has none (kube-apiserver never returns such an object).
+    fn route_name(&self) -> &str;
 
-/// A condition of a route's parent status, as far as it is read.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct RouteCondition {
-    /// The condition, such as `Accepted` or `ResolvedRefs`.
-    #[serde(rename = "type")]
-    pub type_: String,
-    /// `True`, `False` or `Unknown`.
-    pub status: String,
-    /// Why, as one `CamelCase` word.
-    pub reason: String,
-    /// Why, in words.
-    pub message: String,
-}
-
-impl HttpRoute {
     /// The names of the Kubernetes Services the route sends to in its own namespace: backends of
     /// kind `Service` (the default) in the core group (the default), whose namespace is absent or
-    /// the route's own, and whose weight is not 0 ([`BackendRef::forwards`]). A backend in
-    /// another namespace is another Service, however it is named
+    /// the route's own, and whose weight is not 0 ([`forwards`]). A backend in another namespace
+    /// is another Service, however it is named
     /// (<https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#backendref>).
-    pub fn local_services(&self) -> impl Iterator<Item = &str> {
-        self.local_service_refs().map(|(_, name)| name)
-    }
+    fn local_services(&self) -> impl Iterator<Item = &str>;
 
     /// [`Self::local_services`], each with the field path naming its backend
     /// (`spec.rules[0].backendRefs[1]`).
-    pub fn local_service_refs(&self) -> impl Iterator<Item = (String, &str)> {
-        self.local_backends()
-            .filter(|(_, backend)| backend.forwards())
-            .map(|(path, backend)| (path, backend.name.as_str()))
-    }
+    fn local_service_refs(&self) -> impl Iterator<Item = (String, &str)>;
 
     /// The names of every Service of the route's namespace it names as a backend, weight 0
     /// included: one edit to the weight away from receiving its requests.
-    pub fn named_local_services(&self) -> impl Iterator<Item = &str> {
-        self.local_backends()
-            .map(|(_, backend)| backend.name.as_str())
+    fn named_local_services(&self) -> impl Iterator<Item = &str>;
+
+    /// The Gateways among `spec.parentRefs` ([`ParentKey::gateway`]); a mesh's Service parent is
+    /// left out.
+    fn gateway_parents(&self) -> impl Iterator<Item = &HttpRouteParentRefs>;
+
+    /// The entries of `status.parents` about a Gateway the spec names now (see
+    /// [`ParentKey::names`]). An entry for a parent removed from `spec.parentRefs` is left out:
+    /// its controller "should ensure that entries to status populated with their `ControllerName`
+    /// are cleaned up when they are no longer necessary", but until it does, the entry says
+    /// nothing about where the route attaches
+    /// (<https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#routeparentstatus>).
+    fn gateway_parent_statuses(&self) -> impl Iterator<Item = &HttpRouteStatusParents>;
+
+    /// Whether the route sends to a Service of its own namespace that `is_one` accepts by name.
+    fn routes_to(&self, is_one: impl FnMut(&str) -> bool) -> bool {
+        self.local_services().any(is_one)
+    }
+}
+
+/// The backends that are Services of `namespace`, with their field paths.
+fn local_backends(route: &HttpRoute) -> impl Iterator<Item = (String, &HttpRouteRulesBackendRefs)> {
+    let namespace = route.metadata.namespace.as_deref();
+    route
+        .spec
+        .rules
+        .iter()
+        .flatten()
+        .enumerate()
+        .flat_map(|(rule, value)| {
+            value
+                .backend_refs
+                .iter()
+                .flatten()
+                .enumerate()
+                .map(move |(index, backend)| (rule, index, backend))
+        })
+        .filter(move |(_, _, backend)| {
+            backend.kind.as_deref().is_none_or(|kind| kind == "Service")
+                && backend.group.as_deref().is_none_or(str::is_empty)
+                && backend
+                    .namespace
+                    .as_deref()
+                    .is_none_or(|n| Some(n) == namespace)
+        })
+        .map(|(rule, index, backend)| (format!("spec.rules[{rule}].backendRefs[{index}]"), backend))
+}
+
+impl HttpRouteExt for HttpRoute {
+    fn route_name(&self) -> &str {
+        self.metadata.name.as_deref().unwrap_or_default()
     }
 
-    /// The backends that are Services of the route's namespace, with their field paths.
-    fn local_backends(&self) -> impl Iterator<Item = (String, &BackendRef)> {
-        let namespace = self.metadata.namespace.as_deref();
-        self.spec
-            .rules
-            .iter()
-            .enumerate()
-            .flat_map(|(rule, value)| {
-                value
-                    .backend_refs
-                    .iter()
-                    .enumerate()
-                    .map(move |(index, backend)| (rule, index, backend))
-            })
-            .filter(move |(_, _, backend)| {
-                backend.kind.as_deref().is_none_or(|kind| kind == "Service")
-                    && backend.group.as_deref().is_none_or(str::is_empty)
-                    && backend
-                        .namespace
-                        .as_deref()
-                        .is_none_or(|n| Some(n) == namespace)
-            })
-            .map(|(rule, index, backend)| {
-                (format!("spec.rules[{rule}].backendRefs[{index}]"), backend)
-            })
+    fn local_services(&self) -> impl Iterator<Item = &str> {
+        self.local_service_refs().map(|(_, name)| name)
     }
 
-    /// The Gateways among `spec.parentRefs` ([`ParentReference::gateway`]); a mesh's Service
-    /// parent is left out.
-    pub fn gateway_parents(&self) -> impl Iterator<Item = &ParentReference> {
+    fn local_service_refs(&self) -> impl Iterator<Item = (String, &str)> {
+        local_backends(self)
+            .filter(|(_, backend)| forwards(backend))
+            .filter_map(|(path, backend)| Some((path, backend.name.as_deref()?)))
+    }
+
+    fn named_local_services(&self) -> impl Iterator<Item = &str> {
+        local_backends(self).filter_map(|(_, backend)| backend.name.as_deref())
+    }
+
+    fn gateway_parents(&self) -> impl Iterator<Item = &HttpRouteParentRefs> {
         let namespace = self.metadata.namespace.as_deref().unwrap_or_default();
         self.spec
             .parent_refs
             .iter()
-            .filter(move |parent| parent.gateway(namespace).is_some())
+            .flatten()
+            .filter(move |parent| ParentKey::from(*parent).gateway(namespace).is_some())
     }
 
-    /// Whether the route asks for every default Gateway (`useDefaultGateways: All`); "If unset
-    /// (the default) or set to None, the Route will not be attached to any default Gateway"
-    /// (<https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#commonroutespec>). An
-    /// unknown value is taken as none.
-    #[must_use]
-    pub fn uses_default_gateways(&self) -> bool {
-        self.spec.use_default_gateways.as_deref() == Some("All")
-    }
-
-    /// The entries of `status.parents` whose parent is a Gateway, whatever the spec names: for a
-    /// route attached through [`Self::uses_default_gateways`], the default Gateways that claimed
-    /// it. How a claimed default Gateway appears there is not stated in the reference; an entry
-    /// naming that Gateway, as for any parent, is assumed.
-    pub fn default_gateway_statuses(&self) -> impl Iterator<Item = &RouteParentStatus> {
+    fn gateway_parent_statuses(&self) -> impl Iterator<Item = &HttpRouteStatusParents> {
         let namespace = self.metadata.namespace.as_deref().unwrap_or_default();
         self.status
-            .parents
             .iter()
-            .filter(move |status| status.parent_ref.gateway(namespace).is_some())
-    }
-
-    /// The entries of `status.parents` about a Gateway the spec names now (see
-    /// [`ParentReference::names`]). An entry for a parent removed from `spec.parentRefs` is left
-    /// out: its controller "should ensure that entries to status populated with their
-    /// `ControllerName` are cleaned up when they are no longer necessary", but until it does, the
-    /// entry says nothing about where the route attaches
-    /// (<https://gateway-api.sigs.k8s.io/reference/api-spec/1.4/spec/#routeparentstatus>).
-    pub fn gateway_parent_statuses(&self) -> impl Iterator<Item = &RouteParentStatus> {
-        let namespace = self.metadata.namespace.as_deref().unwrap_or_default();
-        self.status.parents.iter().filter(move |status| {
-            self.gateway_parents()
-                .any(|parent| parent.names(&status.parent_ref, namespace))
-        })
-    }
-
-    /// The route's name; empty when it has none (kube-apiserver never returns such an object).
-    #[must_use]
-    pub fn name(&self) -> &str {
-        self.metadata.name.as_deref().unwrap_or_default()
-    }
-
-    /// Whether the route sends to a Service of its own namespace that `is_one` accepts by name.
-    pub fn routes_to(&self, is_one: impl FnMut(&str) -> bool) -> bool {
-        self.local_services().any(is_one)
+            .flat_map(|status| status.parents.iter().flatten())
+            .filter(move |status| {
+                status.parent_ref.as_ref().is_some_and(|status_ref| {
+                    self.gateway_parents().any(|parent| {
+                        ParentKey::from(parent).names(ParentKey::from(status_ref), namespace)
+                    })
+                })
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::status::FIELD_VALUE_INVALID;
 
-    /// A backend's name, then its namespace, group and kind when set.
-    type Backend<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>);
-
-    fn route(backends: &[Backend<'_>]) -> HttpRoute {
-        HttpRoute {
-            metadata: HttpRouteMetadata {
-                name: Some("web".to_owned()),
-                namespace: Some("shop".to_owned()),
+    /// The `HTTPRoute` of the Gateway API 1.4 guides on HTTP routing and redirects, with the status
+    /// a controller writes.
+    #[test]
+    fn a_route_of_the_gateway_api_guides_reads() {
+        let object = json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "http-app-1", "namespace": "default"},
+            "spec": {
+                "parentRefs": [{"name": "example-gateway", "sectionName": "http"}],
+                "hostnames": ["foo.example.com"],
+                "rules": [
+                    {
+                        "matches": [{
+                            "path": {"type": "PathPrefix", "value": "/bar"},
+                            "headers": [{"name": "env", "value": "canary"}],
+                        }],
+                        "backendRefs": [
+                            {"name": "foo-v1", "port": 8080, "weight": 90},
+                            {"name": "foo-v2", "port": 8080, "weight": 10},
+                        ],
+                    },
+                    {"filters": [{
+                        "type": "RequestRedirect",
+                        "requestRedirect": {"scheme": "https", "hostname": "bar.example.com", "statusCode": 301},
+                    }]},
+                ],
             },
-            spec: HttpRouteSpec {
-                parent_refs: Vec::new(),
-                use_default_gateways: None,
-                hostnames: Vec::new(),
-                rules: vec![HttpRouteRule {
-                    backend_refs: backends
-                        .iter()
-                        .map(|(name, namespace, group, kind)| BackendRef {
-                            group: group.map(str::to_owned),
-                            kind: kind.map(str::to_owned),
-                            name: (*name).to_owned(),
-                            namespace: namespace.map(str::to_owned),
-                            weight: None,
-                        })
-                        .collect(),
+            "status": {"parents": [{
+                "parentRef": {"name": "example-gateway", "sectionName": "http"},
+                "controllerName": "example.net/gateway-controller",
+                "conditions": [{
+                    "type": "Accepted", "status": "True", "reason": "Accepted",
+                    "message": "", "observedGeneration": 1,
+                    "lastTransitionTime": "2026-01-01T00:00:00Z",
+                }],
+            }]},
+        });
+        let route = HttpRoute::from_value(object.clone()).expect("a route");
+        let rules = route.spec.rules.as_deref().expect("rules");
+        assert_eq!(
+            route.spec.hostnames.as_deref(),
+            Some(&["foo.example.com".to_owned()][..])
+        );
+        assert_eq!(
+            route.local_services().collect::<Vec<_>>(),
+            ["foo-v1", "foo-v2"]
+        );
+        let path = rules[0]
+            .matches
+            .as_deref()
+            .and_then(<[_]>::first)
+            .and_then(|m| m.path.as_ref());
+        assert_eq!(path.and_then(|p| p.r#type), Some(PathMatchType::PathPrefix));
+        let redirect = rules[1].filters.as_deref().and_then(<[_]>::first);
+        assert_eq!(
+            redirect.map(|f| f.r#type),
+            Some(FilterType::RequestRedirect)
+        );
+        let status = route.gateway_parent_statuses().next().expect("a status");
+        assert!(accepted(status).is_some_and(|c| c.is("Accepted", ConditionStatus::True)));
+        assert!(route.reads());
+        assert_eq!(route.raw, object);
+    }
+
+    /// A filter, a match type and a field of a newer channel, which Zeabur's HTTPRoute types do not
+    /// name.
+    #[test]
+    fn extra_fields_and_a_new_enum_value_still_read() {
+        let object = json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "web", "namespace": "shop", "annotations": {"a": "b"}},
+            "spec": {
+                "hostnames": ["web.example.test"],
+                "useDefaultGateways": "All",
+                "rules": [{
+                    "name": "main",
+                    "sessionPersistence": {"type": "Cookie"},
+                    "matches": [{"path": {"type": "Wildcard", "value": "/*"}}],
+                    "filters": [{
+                        "type": "ExternalAuth",
+                        "externalAuth": {"protocol": "HTTP", "backendRef": {"name": "auth"}},
+                    }],
+                    "backendRefs": [{"name": "web", "port": 80, "futureField": true}],
                 }],
             },
-            status: RouteStatus::default(),
+            "status": {"parents": [{
+                "parentRef": {"name": "edge"},
+                "controllerName": "example.net/c",
+                "conditions": [{"type": "AConditionALaterReleaseAdds", "status": "Unknown"}],
+            }]},
+        });
+        let route = HttpRoute::from_value(object.clone()).expect("a route");
+        let rule = &route.spec.rules.as_deref().expect("rules")[0];
+        let filter = &rule.filters.as_deref().expect("filters")[0];
+        assert_eq!(filter.r#type, FilterType::Unknown);
+        let path = rule
+            .matches
+            .as_deref()
+            .and_then(<[_]>::first)
+            .and_then(|m| m.path.as_ref());
+        assert_eq!(path.and_then(|p| p.r#type), Some(PathMatchType::Unknown));
+        assert_eq!(route.local_services().collect::<Vec<_>>(), ["web"]);
+        assert!(route.reads());
+        // Every field survives for a write.
+        assert_eq!(route.raw, object);
+        assert_eq!(serde_json::to_value(&route).expect("json"), object);
+    }
+
+    #[test]
+    fn a_spec_that_does_not_read_is_named_and_the_status_still_reads() {
+        let route = HttpRoute::from_value(json!({
+            "metadata": {"name": "broken"},
+            "spec": {
+                "hostnames": "web.example.test",
+                "parentRefs": [{"name": "edge"}],
+            },
+            "status": {"parents": [{"parentRef": {"name": "edge"}, "conditions": []}]},
+        }))
+        .expect("a route");
+        assert!(!route.reads());
+        assert!(!route.spec_reads());
+        let causes: Vec<_> = route.errors.iter().flat_map(Status::causes).collect();
+        assert_eq!(causes.len(), 1, "{causes:?}");
+        assert_eq!(causes[0].field, "spec");
+        assert_eq!(causes[0].reason, FIELD_VALUE_INVALID);
+        assert_eq!(route.errors[0].reason, "Invalid");
+        assert_eq!(route.spec, HttpRouteSpec::default());
+        assert!(route.status.is_some());
+        assert_eq!(route.metadata.name.as_deref(), Some("broken"));
+    }
+
+    #[test]
+    fn a_status_that_does_not_read_leaves_the_spec() {
+        let route = HttpRoute::from_value(json!({
+            "metadata": {"name": "odd"},
+            "spec": {"hostnames": ["web.example.test"]},
+            "status": {"parents": {"edge": true}},
+        }))
+        .expect("a route");
+        assert!(!route.reads());
+        assert!(route.spec_reads());
+        assert_eq!(route.status, None);
+        assert_eq!(
+            route.spec.hostnames.as_deref(),
+            Some(&["web.example.test".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn a_route_without_a_status_reads() {
+        let route = HttpRoute::from_value(json!({
+            "metadata": {"name": "new"},
+            "spec": {"hostnames": ["web.example.test"]},
+        }))
+        .expect("a route");
+        assert!(route.reads());
+        assert_eq!(route.status, None);
+    }
+
+    #[test]
+    fn the_example_of_the_pinned_release_reads() {
+        let object: Value = serde_saphyr::from_str(include_str!(
+            "../fixtures/upstream/gateway-api-v1.6.3/bar-httproute.yaml"
+        ))
+        .expect("yaml");
+        let route = HttpRoute::from_value(object).expect("a route");
+        assert!(route.reads());
+        assert_eq!(
+            route.local_services().collect::<Vec<_>>(),
+            ["bar-svc-canary", "bar-svc"]
+        );
+        assert_eq!(
+            route
+                .gateway_parents()
+                .filter_map(|p| p.name.as_deref())
+                .collect::<Vec<_>>(),
+            ["example-gateway"]
+        );
+    }
+
+    #[test]
+    fn a_route_whose_metadata_does_not_read_cannot_be_named() {
+        let error =
+            HttpRoute::from_value(json!({"metadata": {"name": 3}})).expect_err("a name is text");
+        assert!(error.to_string().contains("does not read"), "{error}");
+    }
+
+    fn route(backends: &Value) -> HttpRoute {
+        serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "web", "namespace": "shop"},
+            "spec": {"rules": [{"backendRefs": backends}]},
+        }))
+        .expect("a route")
+    }
+
+    fn parent(name: &str, namespace: Option<&str>, section: Option<&str>) -> HttpRouteParentRefs {
+        HttpRouteParentRefs {
+            name: Some(name.to_owned()),
+            namespace: namespace.map(str::to_owned),
+            section_name: section.map(str::to_owned),
+            ..HttpRouteParentRefs::default()
         }
     }
 
     #[test]
     fn a_parent_is_a_gateway_of_the_routes_namespace_unless_it_says_otherwise() {
-        let parent =
-            |group: Option<&str>, kind: Option<&str>, namespace: Option<&str>| ParentReference {
-                group: group.map(str::to_owned),
-                kind: kind.map(str::to_owned),
-                namespace: namespace.map(str::to_owned),
-                name: "edge".to_owned(),
-                ..ParentReference::default()
-            };
+        let key = |group: Option<&'static str>,
+                   kind: Option<&'static str>,
+                   namespace: Option<&'static str>| ParentKey {
+            group,
+            kind,
+            namespace,
+            name: Some("edge"),
+            section_name: None,
+            port: None,
+        };
         assert_eq!(
-            parent(None, None, None).gateway("shop"),
+            key(None, None, None).gateway("shop"),
             Some(("shop", "edge"))
         );
         assert_eq!(
-            parent(Some(GATEWAY_GROUP), Some("Gateway"), Some("infra")).gateway("shop"),
+            key(Some(GATEWAY_GROUP), Some("Gateway"), Some("infra")).gateway("shop"),
             Some(("infra", "edge"))
         );
         // The core group's Service is a mesh parent, not a Gateway.
-        assert_eq!(
-            parent(Some(""), Some("Service"), None).gateway("shop"),
-            None
-        );
-        assert_eq!(
-            parent(None, Some("ListenerSet"), None).gateway("shop"),
-            None
-        );
+        assert_eq!(key(Some(""), Some("Service"), None).gateway("shop"), None);
+        assert_eq!(key(None, Some("ListenerSet"), None).gateway("shop"), None);
     }
 
     #[test]
     fn a_zero_weight_backend_is_named_but_sent_nothing() {
-        let mut route = route(&[("live", None, None, None), ("parked", None, None, None)]);
-        if let Some(rule) = route.spec.rules.first_mut() {
-            for (backend, weight) in rule.backend_refs.iter_mut().zip([None, Some(0)]) {
-                backend.weight = weight;
-            }
-        }
+        let route = route(&json!([
+            {"name": "live"},
+            {"name": "parked", "weight": 0},
+        ]));
         assert_eq!(route.local_services().collect::<Vec<_>>(), ["live"]);
         assert_eq!(
             route.named_local_services().collect::<Vec<_>>(),
@@ -377,51 +898,41 @@ mod tests {
 
     #[test]
     fn only_status_entries_for_a_current_gateway_parent_count() {
-        let parent = |name: &str, namespace: Option<&str>, section: Option<&str>| ParentReference {
-            name: name.to_owned(),
-            namespace: namespace.map(str::to_owned),
-            section_name: section.map(str::to_owned),
-            ..ParentReference::default()
-        };
-        let mesh = ParentReference {
-            group: Some(String::new()),
-            kind: Some("Service".to_owned()),
-            ..parent("web", None, None)
-        };
-        let mut route = route(&[]);
-        route.spec.parent_refs = vec![
-            parent("edge", None, Some("https")),
-            parent("whole", None, None),
-            mesh.clone(),
-        ];
-        route.status.parents = [
-            // The same parent with its defaults written out.
-            ParentReference {
-                group: Some(GATEWAY_GROUP.to_owned()),
-                kind: Some("Gateway".to_owned()),
-                ..parent("edge", Some("shop"), Some("https"))
-            },
-            parent("edge", None, Some("http")),
-            parent("old", None, None),
-            parent("whole", Some("other"), None),
-            // Left from when the spec named one listener: not the entry for the whole Gateway.
-            parent("whole", None, Some("https")),
-            parent("whole", None, None),
-            // A mesh's Service parent is no Gateway.
-            mesh,
-        ]
-        .into_iter()
-        .map(|parent_ref| RouteParentStatus {
-            parent_ref,
-            ..RouteParentStatus::default()
-        })
-        .collect();
+        let mesh = json!({"group": "", "kind": "Service", "name": "web"});
+        let entry = |parent_ref: Value| json!({"parentRef": parent_ref, "controllerName": "example.test/c", "conditions": []});
+        let route: HttpRoute = serde_json::from_value(json!({
+            "apiVersion": "gateway.networking.k8s.io/v1",
+            "kind": "HTTPRoute",
+            "metadata": {"name": "web", "namespace": "shop"},
+            "spec": {"parentRefs": [
+                {"name": "edge", "sectionName": "https"},
+                {"name": "whole"},
+                mesh,
+            ]},
+            "status": {"parents": [
+                // The same parent with its defaults written out.
+                entry(json!({
+                    "group": GATEWAY_GROUP, "kind": "Gateway", "name": "edge",
+                    "namespace": "shop", "sectionName": "https",
+                })),
+                entry(json!({"name": "edge", "sectionName": "http"})),
+                entry(json!({"name": "old"})),
+                entry(json!({"name": "whole", "namespace": "other"})),
+                // Left from when the spec named one listener: not the entry for the whole Gateway.
+                entry(json!({"name": "whole", "sectionName": "https"})),
+                entry(json!({"name": "whole"})),
+                // A mesh's Service parent is no Gateway.
+                entry(mesh),
+            ]},
+        }))
+        .expect("a route");
         let current: Vec<(&str, Option<&str>)> = route
             .gateway_parent_statuses()
             .map(|s| {
+                let parent = s.parent_ref.as_ref().expect("a parent");
                 (
-                    s.parent_ref.name.as_str(),
-                    s.parent_ref.section_name.as_deref(),
+                    parent.name.as_deref().expect("a name"),
+                    parent.section_name.as_deref(),
                 )
             })
             .collect();
@@ -429,28 +940,30 @@ mod tests {
         assert_eq!(
             route
                 .gateway_parents()
-                .map(|p| p.name.as_str())
+                .filter_map(|p| p.name.as_deref())
                 .collect::<Vec<_>>(),
             ["edge", "whole"]
+        );
+        assert!(
+            ParentKey::from(&parent("a", None, None))
+                .gateway("shop")
+                .is_some()
         );
     }
 
     #[test]
     fn backends_carry_their_field_path() {
-        let mut route = route(&[("web", None, None, None)]);
-        route.spec.rules.push(HttpRouteRule {
-            backend_refs: vec![
-                BackendRef {
-                    name: "other".to_owned(),
-                    kind: Some("ServiceImport".to_owned()),
-                    ..BackendRef::default()
-                },
-                BackendRef {
-                    name: "api".to_owned(),
-                    ..BackendRef::default()
-                },
-            ],
-        });
+        let route: HttpRoute = serde_json::from_value(json!({
+            "metadata": {"name": "web", "namespace": "shop"},
+            "spec": {"rules": [
+                {"backendRefs": [{"name": "web"}]},
+                {"backendRefs": [
+                    {"name": "other", "kind": "ServiceImport"},
+                    {"name": "api"},
+                ]},
+            ]},
+        }))
+        .expect("a route");
         assert_eq!(
             route.local_service_refs().collect::<Vec<_>>(),
             [
@@ -462,13 +975,13 @@ mod tests {
 
     #[test]
     fn only_core_services_of_the_routes_namespace_count() {
-        let route = route(&[
-            ("plain", None, None, None),
-            ("same-namespace", Some("shop"), Some(""), Some("Service")),
-            ("other-namespace", Some("billing"), None, None),
-            ("other-group", None, Some("example.com"), Some("Service")),
-            ("other-kind", None, None, Some("ServiceImport")),
-        ]);
+        let route = route(&json!([
+            {"name": "plain"},
+            {"name": "same-namespace", "namespace": "shop", "group": "", "kind": "Service"},
+            {"name": "other-namespace", "namespace": "billing"},
+            {"name": "other-group", "group": "example.com", "kind": "Service"},
+            {"name": "other-kind", "kind": "ServiceImport"},
+        ]));
         assert_eq!(
             route.local_services().collect::<Vec<_>>(),
             ["plain", "same-namespace"]

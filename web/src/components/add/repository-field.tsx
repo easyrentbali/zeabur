@@ -3,9 +3,11 @@
 import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 
+import type { Schemas } from "@/api/client"
 import { projectGitHubAppQuery } from "@/api/github-app"
 import { Segmented } from "@/components/bits"
 import { FormField } from "@/components/form-field"
+import { useGitRepository } from "@/components/add/git-repository"
 import { GitHubConnect } from "@/components/add/github-connect"
 import { useI18n, useT } from "@/i18n"
 import { formatDate } from "@/lib/format"
@@ -36,14 +38,18 @@ export interface GitHubSource {
   setPicked: (picked: GitHubRepository | null) => void
 }
 
-/** GitHub is the first choice when the project may build from an installation. */
-export function useGitHubSource(project: string): GitHubSource {
+/** GitHub is the first choice when the project may build from an installation; with `current`,
+ * the repository a Build reads, when an installation reads it, else its URL. */
+export function useGitHubSource(project: string, current = ""): GitHubSource {
   const grants = useQuery(projectGitHubAppQuery(project))
   const granted = grants.data
   const [chosen, setSource] = useState<Source>()
-  const [picked, setPicked] = useState<GitHubRepository | null>(null)
+  const [pickedOne, setPicked] = useState<GitHubRepository | null>()
   const repositories = repositoriesOf(granted)
-  const source: Source = repositories.length > 0 ? (chosen ?? "github") : "url"
+  const known = grantedRepository(repositories, useGitRepository(current).repo)
+  const picked = pickedOne === undefined ? (known ?? null) : pickedOne
+  const fallback: Source = current && !known ? "url" : "github"
+  const source: Source = repositories.length > 0 ? (chosen ?? fallback) : "url"
   return {
     project,
     checked: !grants.isPending,
@@ -60,7 +66,10 @@ export function useGitHubSource(project: string): GitHubSource {
 }
 
 /** The repository the App reads: the one picked, or a granted one whose URL was typed. */
-export function appRepository(github: GitHubSource, typed: string): GitHubRepository | undefined {
+export function appRepository(
+  github: GitHubSource,
+  typed: Schemas.GitRepository | undefined,
+): GitHubRepository | undefined {
   if (github.source === "github") return github.picked
   return grantedRepository(github.repositories, typed)
 }
@@ -109,6 +118,7 @@ export function RepositoryField({
           <Input
             size="sm"
             mono
+            type="url"
             value={url}
             placeholder="https://github.com/acme/web"
             autoComplete="off"

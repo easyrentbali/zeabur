@@ -5,24 +5,26 @@ import { useState } from "react"
 import { toast } from "sonner"
 import PencilSimpleIcon from "~icons/ph/pencil-simple"
 import PlusIcon from "~icons/ph/plus"
-import XIcon from "~icons/ph/x"
 
 import { type Schemas } from "@/api/client"
 import * as zeabur from "@/api/zeabur"
-import { clusterQuery, domainsQuery, queryClient } from "@/api/queries"
+import { clusterQuery, domainsQuery, refresh, setQueryData } from "@/api/queries"
 import { CheckAgain, Records } from "@/components/domain-setup"
-import { GateTip, useHintGate } from "@/components/gate"
+import { GateTip, gateOf } from "@/components/gate"
 import { Problem } from "@/components/problem"
 import { StatusPill } from "@/components/status"
 import { useT } from "@/i18n"
-import { recordsFor, sslipSuffix } from "@/model/domains"
-import { Section } from "@/routes/cluster/section"
+import { nextRowId } from "@/lib/row-id"
+import { recordsFor } from "@/model/domains"
+import { RemoveRowButton, Section } from "@/routes/cluster/section"
 import { Badge } from "@zeabur-oss/design-system/components/badge"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import { Input } from "@zeabur-oss/design-system/components/input"
 
 type Setting = Schemas.DomainsSetting
 type Suffix = Schemas.SuffixCheck
+
+const newRow = (name = "") => ({ id: nextRowId(), name })
 
 const health = {
   pointsHere: "ok",
@@ -31,23 +33,17 @@ const health = {
   unknown: "idle",
 } as const satisfies Record<Suffix["dns"], "ok" | "fail" | "warn" | "idle">
 
-/** The sslip.io suffix's address is no longer the cluster's: the suffix to move to. */
-const movedTo = (suffix: Suffix, target: string[]) =>
-  suffix.sslip && target.length > 0 && !target.includes(suffix.sslip)
-    ? sslipSuffix(target[0] ?? "")
-    : undefined
-
 export function DomainsSection() {
   const t = useT()
   const query = useQuery(domainsQuery)
   const data = query.data
-  const gate = useHintGate("changeDomainSuffixes", data?.canChange)
+  const gate = gateOf("changeDomainSuffixes", data?.canChange, "cluster")
   const [editing, setEditing] = useState(false)
   const save = useMutation({
     mutationFn: async (suffixes: string[] | null) => await zeabur.setDomains({ suffixes }),
     onSuccess: (next) => {
-      queryClient.setQueryData(domainsQuery.queryKey, next)
-      void queryClient.invalidateQueries({ queryKey: clusterQuery.queryKey, exact: true })
+      setQueryData(domainsQuery, next)
+      void refresh(clusterQuery, true)
       setEditing(false)
       toast.success(t("domains.saved"))
     },
@@ -137,8 +133,8 @@ function Row({
 }) {
   const t = useT()
   const wildcard = `*.${suffix.name}`
-  const records = recordsFor(wildcard, setting.target)
-  const moved = movedTo(suffix, setting.target)
+  const records = recordsFor(wildcard, setting.records)
+  const moved = suffix.movedTo
   const label =
     suffix.dns === "pointsHere" && suffix.sslip
       ? t("domains.state.sslip")
@@ -157,7 +153,7 @@ function Row({
       {moved ? (
         <div className="flex flex-col items-start gap-2 text-sm">
           <p className="text-secondary">
-            {t("domains.moved", suffix.sslip ?? "", setting.target[0] ?? "")}
+            {t("domains.moved", suffix.sslip ?? "", firstAddress(setting.records))}
           </p>
           {onMove ? (
             <Button size="xs" variant="outline" onClick={() => onMove(moved)}>
@@ -190,6 +186,10 @@ function Row({
   )
 }
 
+/** The address the new sslip.io suffix carries: the first A or AAAA value. */
+const firstAddress = (records: Schemas.DnsRecord[]) =>
+  records.find((r) => r.type === "A" || r.type === "AAAA")?.value ?? ""
+
 const hostName =
   /^(\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.?$/
 
@@ -209,13 +209,13 @@ function Editor({
   const t = useT()
   const [rows, setRows] = useState(() => {
     const names = setting.suffixes.map((s) => s.name)
-    return names.length > 0 ? names : [""]
+    return (names.length > 0 ? names : [""]).map((name) => newRow(name))
   })
   const [tried, setTried] = useState(false)
-  const cleaned = rows.map((r) => r.trim().toLowerCase()).filter(Boolean)
+  const cleaned = rows.map((r) => r.name.trim().toLowerCase()).filter(Boolean)
   const bad = cleaned.filter((r) => !hostName.test(r))
   const set = (index: number, value: string) =>
-    setRows((list) => list.map((r, i) => (i === index ? value : r)))
+    setRows((list) => list.map((r, i) => (i === index ? { ...r, name: value } : r)))
   return (
     <form
       className="flex flex-col gap-4 rounded-xl border border-main bg-card p-5"
@@ -227,8 +227,8 @@ function Editor({
     >
       <p className="type-meta text-muted-foreground">{t("domains.editLead")}</p>
       <ul className="flex flex-col gap-2">
-        {rows.map((row, index) => (
-          <li key={index} className="flex items-center gap-2">
+        {rows.map(({ id, name: row }, index) => (
+          <li key={id} className="flex items-center gap-2">
             <Input
               size="sm"
               mono
@@ -248,16 +248,11 @@ function Editor({
             >
               {t("domains.default")}
             </Badge>
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="muted"
-              aria-label={t("domains.remove", row || String(index + 1))}
-              title={t("domains.remove", row || String(index + 1))}
-              onClick={() => setRows((list) => list.filter((_, i) => i !== index))}
-            >
-              <XIcon aria-hidden="true" />
-            </Button>
+            <RemoveRowButton
+              label={t("domains.remove", row || String(index + 1))}
+              index={index}
+              setRows={setRows}
+            />
           </li>
         ))}
       </ul>
@@ -269,7 +264,7 @@ function Editor({
           type="button"
           size="xs"
           variant="outline"
-          onClick={() => setRows((list) => [...list, ""])}
+          onClick={() => setRows((list) => [...list, newRow()])}
         >
           <PlusIcon aria-hidden="true" data-icon="inline-start" />
           {t("domains.add")}

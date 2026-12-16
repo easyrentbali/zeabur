@@ -20,7 +20,6 @@ import {
   largest,
   lead,
   maximum,
-  nearMaximum,
   reserved,
   shownName,
   together,
@@ -30,7 +29,7 @@ import {
 } from "@/model/cluster-usage"
 import { serviceId } from "@/model/service"
 import { hasUsage, serviceUsage } from "@/model/usage"
-import { Forbidden, overviewRole } from "@/routes/cluster/forbidden"
+import { Forbidden } from "@/routes/cluster/forbidden"
 import { Section } from "@/routes/cluster/section"
 import { Button } from "@zeabur-oss/design-system/components/button"
 import {
@@ -39,6 +38,8 @@ import {
   CollapsibleTrigger,
 } from "@zeabur-oss/design-system/components/collapsible"
 import { Meter } from "@zeabur-oss/design-system/components/meter"
+import { memoryOf, millicoresOf, podsOf } from "@/lib/amount"
+import { resourceOf } from "@/lib/status"
 
 const ROWS_SHOWN = 8
 const SERVICES_SHOWN = 5
@@ -107,12 +108,12 @@ function NotShown({ error }: { error: Error }) {
       error={error}
       what={t("clusterUsage.whatPods")}
       missing={[{ group: "", resources: ["pods"] }]}
-      role={overviewRole}
+      role="overview"
     />
   )
 }
 
-type Allocatable = { cpuMillicores: number; memoryBytes: number } | undefined
+type Allocatable = Readonly<Record<string, string>> | undefined
 
 function scaleOf(data: ClusterUsage, resource: Resource, allocatable: Allocatable): Scale {
   const top = (r: Resource) =>
@@ -122,8 +123,8 @@ function scaleOf(data: ClusterUsage, resource: Resource, allocatable: Allocatabl
     measured: data.metrics === "available",
     top: { cpu: top("cpu"), memory: top("memory") },
     cluster: {
-      cpu: allocatable?.cpuMillicores || undefined,
-      memory: allocatable?.memoryBytes || undefined,
+      cpu: millicoresOf(allocatable) || undefined,
+      memory: memoryOf(allocatable) || undefined,
     },
   }
 }
@@ -201,7 +202,7 @@ function Notes({ data }: { data: ClusterUsage }) {
   if (data.metrics !== "available") lines.push(t(`clusterUsage.unknown.${data.metrics}`))
   if (data.podScan === "partial") lines.push(t("cluster.partialPods", data.podsScanned))
   const metricsRefused = data.metrics === "unreadable"
-  const namespacesRefused = data.unreadable.some((u) => u.resource === "namespaces")
+  const namespacesRefused = data.errors.some((e) => resourceOf(e) === "namespaces")
   return (
     <>
       {lines.length > 0 ? (
@@ -218,7 +219,7 @@ function Notes({ data }: { data: ClusterUsage }) {
             ...(metricsRefused ? [{ group: "metrics.k8s.io", resources: ["pods"] }] : []),
             ...(namespacesRefused ? [{ group: "", resources: ["namespaces"] }] : []),
           ]}
-          role={overviewRole}
+          role="overview"
         />
       ) : null}
     </>
@@ -281,7 +282,7 @@ function Rows({ items, scale, label }: { items: NamespaceUsage[]; scale: Scale; 
 function NamespaceRow({ item, scale }: { item: NamespaceUsage; scale: Scale }) {
   const t = useT()
   const project = item.adopted === true
-  const unmeasured = item.usage ? item.pods - (item.usage.pods ?? 0) : 0
+  const unmeasured = item.usage ? item.pods - (podsOf(item.usage) ?? 0) : 0
   const meta = [
     t("clusterUsage.pods", item.pods),
     unmeasured > 0 ? t("clusterUsage.notMeasured", unmeasured) : "",
@@ -303,12 +304,6 @@ function NamespaceRow({ item, scale }: { item: NamespaceUsage; scale: Scale }) {
             {item.namespace}
           </span>
         )}
-        {nearMaximum(item) ? (
-          <span className="flex items-center gap-1.5 type-meta text-warn-strong">
-            <StatusDot health="warn" />
-            {t("clusterUsage.nearMaximum")}
-          </span>
-        ) : null}
       </div>
       <span className="type-meta text-muted-foreground">{meta.join(t("common.sep"))}</span>
     </div>
@@ -396,7 +391,6 @@ function Gauge({
         size="sm"
         value={value / whole}
         mark={scale.measured && asked > 0 ? asked / whole : undefined}
-        tone={resource === "memory" && nearMaximum(item) ? "warn" : "ok"}
         label={label}
       />
       {details ? <span className="type-meta text-muted-foreground">{details}</span> : null}
@@ -450,10 +444,10 @@ function Services({ project, resource }: { project: string; resource: Resource }
             >
               {service.name}
             </Link>
-            {used?.nearLimit ? (
-              <span className="flex items-center gap-1.5 text-warn-strong">
-                <StatusDot health="warn" />
-                {t("clusterUsage.nearMaximum")}
+            {used?.outOfMemory ? (
+              <span className="flex items-center gap-1.5 text-fail-strong">
+                <StatusDot health="fail" />
+                {t("usage.note.oom")}
               </span>
             ) : null}
             {used ? (

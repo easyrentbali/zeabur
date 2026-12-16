@@ -2,6 +2,7 @@
 //!
 //! Discovery, metadata-only lists, whole lists and single objects, for kinds Zeabur has no typed
 //! binding for (custom resources, and the built-in kinds when a page shows an object as it is).
+//! The [`DynamicObject`]s and values here are the edge: the object as it is on the wire.
 //!
 //! # Not installed is not forbidden
 //!
@@ -16,11 +17,11 @@
 //! # Secret values stay here
 //!
 //! Only [`Cluster::reveal_secret`](crate::Cluster::reveal_secret) returns a Secret's values. A
-//! Secret read through this path has every `data` and `stringData` value replaced by an empty
-//! string (its keys stay), and its `kubectl.kubernetes.io/last-applied-configuration`
-//! annotation, which `kubectl apply` fills with the whole object including the values
-//! [kubectl-apply], replaced by a mark. Metadata-only lists of Secrets get the same treatment of
-//! the annotation.
+//! Secret read through this path is decoded from the response bytes by a decoder that skips
+//! every `data` and `stringData` value (the keys stay, each with an empty string), and its
+//! `kubectl.kubernetes.io/last-applied-configuration` annotation, which `kubectl apply` fills with
+//! the whole object including the values [kubectl-apply], replaced by a mark. Metadata-only lists
+//! of Secrets get the same treatment of the annotation.
 //!
 //! # Listing every kind of a namespace
 //!
@@ -31,10 +32,10 @@
 //! costs less but may be slightly behind the latest write [rv-semantics]. A listing of what
 //! exists is a fair use of that; a page about one object reads it fresh.
 //!
-//! [`Cluster::access_rules`](crate::Cluster::access_rules) asks one `SelfSubjectRulesReview`
-//! which kinds the person may list in a namespace [ssrr], so a page can mark the kinds it would
-//! only be refused. The answer is a hint: it may be incomplete when another authorizer (a
-//! webhook) decides too, and then a kind is listed to find out.
+//! [`Cluster::access_rules`](crate::Cluster::access_rules) asks one `SelfSubjectRulesReview` of a
+//! namespace [ssrr], which says only whether the person may write there at all. It may be
+//! incomplete when another authorizer (a webhook) decides too. A right that must be known before
+//! a click is one `SelfSubjectAccessReview`; the rest is decided by the dry run.
 //!
 //! [authz]: https://kubernetes.io/docs/reference/access-authn-authz/authorization/
 //! [rv-semantics]: https://kubernetes.io/docs/reference/using-api/api-concepts/#semantics-for-get-and-list
@@ -43,11 +44,14 @@
 //! [kubectl-apply]: https://kubernetes.io/docs/tasks/manage-kubernetes-objects/declarative-config/#how-apply-calculates-differences-and-merges-changes
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kube::api::{Api, DynamicObject, ListParams};
-use kube::core::{ApiResource, GroupVersionKind};
+use kube::api::{Api, DynamicObject, GetParams, ListParams};
+use kube::core::discovery::v2::APIGroupDiscovery;
+use kube::core::{ApiResource, GroupVersionKind, Request, Resource as _, Version};
 use kube::discovery::{Discovery, Scope};
+use zeabur_model::table::{Table, TableColumnDefinition, TableRow};
 
-use crate::port::ClusterError;
+use crate::port::{ClusterError, ObjectTarget, RawList};
+use crate::secrets;
 use crate::wide::serves;
 
 /// The annotation `kubectl apply` writes the last applied object into.
@@ -56,7 +60,8 @@ pub const LAST_APPLIED: &str = "kubectl.kubernetes.io/last-applied-configuration
 /// What replaces a hidden value.
 pub const HIDDEN: &str = "(hidden)";
 
-/// A resource kube-apiserver serves, as discovery describes it (its preferred version).
+/// A resource kube-apiserver serves, as discovery describes it, at the version kubectl
+/// picks for it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ServedResource {
     /// The API group; empty for the core group.
@@ -71,6 +76,8 @@ pub struct ServedResource {
     pub namespaced: bool,
     /// The verbs it supports (`get`, `list`, …).
     pub verbs: Vec<String>,
+    /// The other versions its group serves it at, highest priority first.
+    pub other_versions: Vec<String>,
 }
 
 impl ServedResource {
@@ -90,7 +97,16 @@ impl ServedResource {
             kind: kind.to_owned(),
             namespaced,
             verbs: ["get", "list", "watch"].map(str::to_owned).to_vec(),
+            other_versions: Vec::new(),
         }
+    }
+
+    /// Whether it is served at `api_version` (`apps/v1`, `v1` for the core group).
+    #[must_use]
+    pub fn served_at(&self, api_version: &str) -> bool {
+        let (group, version) = api_version.rsplit_once('/').unwrap_or(("", api_version));
+        group == self.group
+            && (version == self.version || self.other_versions.iter().any(|v| v == version))
     }
 
     /// The resource to read.
@@ -137,6 +153,18 @@ impl ResourceRef {
         Self::new(K::GROUP, K::VERSION, K::URL_PATH_SEGMENT, K::KIND)
     }
 
+    /// The object `name` of this resource in `namespace`; empty for a cluster-scoped one.
+    #[must_use]
+    pub fn target(&self, namespace: &str, name: &str) -> ObjectTarget {
+        ObjectTarget {
+            api_version: self.api_version(),
+            kind: self.kind.clone(),
+            plural: self.resource.clone(),
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+        }
+    }
+
     /// `group/version`, or `version` for the core group (the `apiVersion` of its objects).
     #[must_use]
     pub fn api_version(&self) -> String {
@@ -171,26 +199,6 @@ impl ResourceRef {
     }
 }
 
-/// Hides a Secret's values in an object read through the generic path (see the module
-/// documentation). Other kinds are left as they are.
-pub(crate) fn hide_secret_values(resource: &ResourceRef, object: &mut DynamicObject) {
-    if !resource.is_secret() {
-        return;
-    }
-    hide_last_applied(&mut object.metadata);
-    for field in ["data", "stringData"] {
-        if let Some(map) = object
-            .data
-            .get_mut(field)
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            for value in map.values_mut() {
-                *value = serde_json::Value::String(String::new());
-            }
-        }
-    }
-}
-
 /// Replaces the last-applied annotation's value, which may hold a Secret's values.
 pub(crate) fn hide_last_applied(metadata: &mut ObjectMeta) {
     if let Some(value) = metadata
@@ -211,31 +219,137 @@ pub(crate) fn hide_metadata(resource: &ResourceRef, metadata: &mut ObjectMeta) {
 
 /// Every resource the cluster serves, from discovery: the aggregated form (two requests, served
 /// since Kubernetes 1.30 [aggregated-discovery]) and, when that fails, one request per group.
+/// The two aggregated requests, `/apis` and `/api`, are sent together: kube-rs's
+/// `Discovery::run_aggregated` sends them one after the other.
+///
+/// A resource is served when any version of its group serves it, not only the group's preferred
+/// version: an operator can move some kinds of a group to a new version and keep the others at
+/// the old one. Each resource is listed once, at the version [`one_version`] picks.
 ///
 /// [aggregated-discovery]: https://kubernetes.io/docs/concepts/overview/kubernetes-api/#aggregated-discovery
 pub(crate) async fn served_resources(
     client: &kube::Client,
 ) -> Result<Vec<ServedResource>, ClusterError> {
-    let discovery = match Discovery::new(client.clone()).run_aggregated().await {
-        Ok(discovery) => discovery,
-        Err(_) => Discovery::new(client.clone()).run().await?,
+    let groups = match futures_util::try_join!(
+        client.list_api_groups_aggregated(),
+        client.list_core_api_versions_aggregated(),
+    ) {
+        Ok((groups, core)) => groups
+            .items
+            .into_iter()
+            .chain(core.items)
+            .filter_map(aggregated_group)
+            .collect(),
+        Err(_) => per_group(client).await?,
     };
-    let mut served: Vec<ServedResource> = discovery
-        .groups()
-        .flat_map(kube::discovery::ApiGroup::recommended_resources)
-        .map(|(resource, capabilities)| ServedResource {
-            group: resource.group,
-            version: resource.version,
-            resource: resource.plural,
-            kind: resource.kind,
-            namespaced: capabilities.scope == Scope::Namespaced,
-            verbs: capabilities.operations,
-        })
+    let mut served: Vec<ServedResource> = groups
+        .into_iter()
+        .flat_map(|(preferred, every)| one_version(&preferred, &every))
         .collect();
     served.sort();
     Ok(served)
 }
 
+/// A group's preferred version and its resources at each version, highest priority first.
+type Group = (String, Vec<ServedResource>);
+
+/// A group of aggregated discovery, which lists its versions by preference [aggregated-discovery].
+fn aggregated_group(group: APIGroupDiscovery) -> Option<Group> {
+    let name = group.metadata.and_then(|m| m.name).unwrap_or_default();
+    let preferred = group.versions.first()?.version.clone()?;
+    let mut versions = group.versions;
+    versions.sort_by_cached_key(|v| {
+        std::cmp::Reverse(Version::parse(v.version.as_deref().unwrap_or_default()).priority())
+    });
+    let every = versions
+        .into_iter()
+        .flat_map(|version| {
+            let name = name.clone();
+            let v = version.version.unwrap_or_default();
+            version
+                .resources
+                .into_iter()
+                .map(move |resource| ServedResource {
+                    group: name.clone(),
+                    version: v.clone(),
+                    resource: resource.resource.unwrap_or_default(),
+                    kind: resource
+                        .response_kind
+                        .and_then(|kind| kind.kind)
+                        .unwrap_or_default(),
+                    namespaced: resource.scope.as_deref() == Some("Namespaced"),
+                    verbs: resource.verbs,
+                    other_versions: Vec::new(),
+                })
+        })
+        .collect();
+    Some((preferred, every))
+}
+
+/// The groups from one discovery request per group, for a cluster without aggregated discovery.
+async fn per_group(client: &kube::Client) -> Result<Vec<Group>, ClusterError> {
+    let discovery = Discovery::new(client.clone()).run().await?;
+    Ok(discovery
+        .groups()
+        .map(|group| {
+            let every = group
+                .versions()
+                .flat_map(|version| group.versioned_resources(version))
+                .map(|(resource, capabilities)| ServedResource {
+                    group: resource.group,
+                    version: resource.version,
+                    resource: resource.plural,
+                    kind: resource.kind,
+                    namespaced: capabilities.scope == Scope::Namespaced,
+                    verbs: capabilities.operations,
+                    other_versions: Vec::new(),
+                })
+                .collect();
+            (group.preferred_version_or_latest().to_owned(), every)
+        })
+        .collect())
+}
+
+/// One entry per resource of a group, as kubectl picks it [server-preferred]: the group's
+/// `preferred` version when it serves the resource, else the first version in `every` that does.
+/// `every` holds the group's resources at each of its versions, in kube-rs's order of Kubernetes
+/// version priority (`v1` before `v1beta1`) [version-priority]. Each entry keeps the other
+/// versions that serve it ([`ServedResource::other_versions`]).
+///
+/// [server-preferred]: https://github.com/kubernetes/client-go/blob/master/discovery/discovery_client.go
+/// [version-priority]: https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definition-versioning/#version-priority
+fn one_version(preferred: &str, every: &[ServedResource]) -> Vec<ServedResource> {
+    let versions = |resource: &str, chosen: &str| -> Vec<String> {
+        every
+            .iter()
+            .filter(|r| r.resource == resource && r.version != chosen)
+            .map(|r| r.version.clone())
+            .collect()
+    };
+    let (preferred_ones, others): (Vec<_>, Vec<_>) =
+        every.iter().partition(|r| r.version == preferred);
+    let mut chosen: Vec<&ServedResource> = preferred_ones;
+    for other in others {
+        if !chosen.iter().any(|r| r.resource == other.resource) {
+            chosen.push(other);
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|r| ServedResource {
+            other_versions: versions(&r.resource, &r.version),
+            ..r.clone()
+        })
+        .collect()
+}
+
+/// The client for `resource` in `namespace`.
+///
+/// Edge: `resource` is any kind the cluster serves.
+#[expect(
+    clippy::disallowed_types,
+    reason = "`resource` is any kind the cluster serves"
+)]
 fn api(
     client: &kube::Client,
     resource: &ResourceRef,
@@ -282,41 +396,154 @@ async fn not_installed<T>(
     }
 }
 
+/// The LIST of `resource` as kube-apiserver sent it.
+///
+/// Edge: `resource` is any kind the cluster serves.
+#[expect(
+    clippy::disallowed_types,
+    reason = "`resource` is any kind the cluster serves"
+)]
+async fn request_list(
+    client: &kube::Client,
+    resource: &ResourceRef,
+    namespace: Option<&str>,
+) -> Result<RawList, kube::Error> {
+    let path = DynamicObject::url_path(&resource.api_resource(), namespace);
+    let request = Request::new(path)
+        .list(&ListParams::default())
+        .map_err(kube::Error::BuildRequest)?;
+    let body = client.request_text(request).await?.into_bytes();
+    Ok(RawList::new(resource, body))
+}
+
+/// The objects of `resource` in `namespace` as kube-apiserver's Table rendering
+/// ([`zeabur_model::table`]), each row with only its object's metadata.
+///
+/// Edge: `resource` is any kind the cluster serves.
+#[expect(
+    clippy::disallowed_types,
+    reason = "`resource` is any kind the cluster serves"
+)]
+pub(crate) async fn list_table(
+    client: &kube::Client,
+    resource: &ResourceRef,
+    namespace: &str,
+) -> Result<Option<Table>, ClusterError> {
+    let path = DynamicObject::url_path(&resource.api_resource(), Some(namespace));
+    let mut request = Request::new(path)
+        .list(&ListParams::default())
+        .map_err(|e| ClusterError::Transport(e.to_string()))?;
+    let with_metadata = format!("{}&includeObject=Metadata", request.uri());
+    *request.uri_mut() = with_metadata
+        .parse()
+        .map_err(|e: http::uri::InvalidUri| ClusterError::Transport(e.to_string()))?;
+    request.headers_mut().insert(
+        http::header::ACCEPT,
+        http::HeaderValue::from_static("application/json;as=Table;v=v1;g=meta.k8s.io"),
+    );
+    match client.request_text(request).await {
+        Ok(body) => parse_table(body.as_bytes()).map(Some),
+        Err(error) => absent_or_not_installed(client, resource, error).await,
+    }
+}
+
+/// A `meta.k8s.io/v1` Table as kube-apiserver sends it.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireTable {
+    #[serde(default)]
+    column_definitions: Vec<TableColumnDefinition>,
+    #[serde(default)]
+    rows: Vec<WireRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireRow {
+    #[serde(default)]
+    cells: Vec<Option<WireCell>>,
+    #[serde(default)]
+    object: Option<WireObject>,
+}
+
+#[derive(serde::Deserialize)]
+struct WireObject {
+    #[serde(default)]
+    metadata: ObjectMeta,
+}
+
+/// A cell: a printer column holds a scalar of its column's type.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum WireCell {
+    Bool(bool),
+    Integer(i64),
+    Number(f64),
+    Text(String),
+}
+
+impl WireCell {
+    /// As `kubectl get` prints it.
+    fn printed(self) -> String {
+        match self {
+            Self::Bool(b) => b.to_string(),
+            Self::Integer(n) => n.to_string(),
+            Self::Number(n) => n.to_string(),
+            Self::Text(text) => text,
+        }
+    }
+}
+
+/// Reads a `meta.k8s.io/v1` Table.
+fn parse_table(body: &[u8]) -> Result<Table, ClusterError> {
+    let table: WireTable =
+        serde_json::from_slice(body).map_err(|e| ClusterError::Decode(e.to_string()))?;
+    Ok(Table {
+        column_definitions: table.column_definitions,
+        rows: table
+            .rows
+            .into_iter()
+            .map(|row| {
+                let metadata = row.object.map_or_else(ObjectMeta::default, |o| o.metadata);
+                TableRow {
+                    name: metadata.name.unwrap_or_default(),
+                    uid: metadata.uid.unwrap_or_default(),
+                    cells: row
+                        .cells
+                        .into_iter()
+                        .map(|cell| cell.map(WireCell::printed))
+                        .collect(),
+                }
+            })
+            .collect(),
+    })
+}
+
+/// The objects of `resource` in `namespace`; `None` when its API is not installed.
+///
+/// Edge: `resource` is any kind the cluster serves.
+#[expect(
+    clippy::disallowed_types,
+    reason = "`resource` is any kind the cluster serves"
+)]
 pub(crate) async fn list_objects(
     client: &kube::Client,
     resource: &ResourceRef,
     namespace: Option<&str>,
 ) -> Result<Option<Vec<DynamicObject>>, ClusterError> {
-    match api(client, resource, namespace)
-        .list(&ListParams::default())
-        .await
-    {
-        Ok(list) => {
-            let mut items = list.items;
-            for object in &mut items {
-                hide_secret_values(resource, object);
-            }
-            Ok(Some(items))
-        }
+    match request_list(client, resource, namespace).await {
+        Ok(list) => Ok(Some(list.objects()?)),
         Err(error) => absent_or_not_installed(client, resource, error).await,
     }
 }
 
 /// Every object of a built-in kind, without asking discovery first (see
-/// [`Cluster::list_kind`](crate::Cluster::list_kind)).
-pub(crate) async fn list_kind(
+/// [`Cluster::list_raw`](crate::Cluster::list_raw)).
+pub(crate) async fn list_raw(
     client: &kube::Client,
     resource: &ResourceRef,
     namespace: Option<&str>,
-) -> Result<Vec<DynamicObject>, ClusterError> {
-    let mut items = api(client, resource, namespace)
-        .list(&ListParams::default())
-        .await?
-        .items;
-    for object in &mut items {
-        hide_secret_values(resource, object);
-    }
-    Ok(items)
+) -> Result<RawList, ClusterError> {
+    Ok(request_list(client, resource, namespace).await?)
 }
 
 /// The metadata of the objects of a built-in kind that carry `key=value` (see
@@ -389,29 +616,13 @@ pub(crate) async fn list_served_metadata(
     }
 }
 
-/// Whether the person may list a kind, as a `SelfSubjectRulesReview` hints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    /// A rule allows listing it.
-    Allowed,
-    /// No rule allows it, and the review is complete.
-    Denied,
-    /// No rule allows it, but the review is incomplete (or could not be made): only a list
-    /// tells.
-    Unknown,
-}
-
-/// One rule of a `SelfSubjectRulesReview`, as far as listing needs it.
+/// One rule of a `SelfSubjectRulesReview`, as far as [`AccessRules::read_only`] needs it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AccessRule {
     /// Verbs (`list`, `*`).
     pub verbs: Vec<String>,
     /// API groups (`""` for the core group, `*`).
     pub groups: Vec<String>,
-    /// Resources (`deployments`, `*`).
-    pub resources: Vec<String>,
-    /// Names the rule is limited to; a limited rule does not allow listing.
-    pub names: Vec<String>,
 }
 
 /// What a person may do in a namespace, from one `SelfSubjectRulesReview`.
@@ -431,50 +642,55 @@ impl AccessRules {
             rules: vec![AccessRule {
                 verbs: vec!["*".to_owned()],
                 groups: vec!["*".to_owned()],
-                resources: vec!["*".to_owned()],
-                names: Vec::new(),
             }],
             incomplete: false,
         }
     }
 
-    /// Whether these rules let the person list `resource`.
+    /// Whether the person may only read in the namespace: no rule has a write verb.
+    /// `None` when the review is incomplete and no rule writes, since another authorizer may
+    /// allow a write. Creating the self reviews every signed-in person may make
+    /// (`system:basic-user`) is not a write.
     #[must_use]
-    pub fn list(&self, resource: &ResourceRef) -> Access {
-        let has = |values: &[String], wanted: &str| values.iter().any(|v| v == "*" || v == wanted);
-        let allowed = self.rules.iter().any(|rule| {
-            rule.names.is_empty()
-                && has(&rule.verbs, "list")
-                && has(&rule.groups, &resource.group)
-                && has(&rule.resources, &resource.resource)
-        });
-        self.answer(allowed)
+    pub fn read_only(&self) -> Option<bool> {
+        self.grants(&WRITE_VERBS).map(|writes| !writes)
     }
 
-    /// Whether these rules let the person `verb` the object `name` of `resource`: a rule limited
-    /// to names (`resourceNames`) allows it when it names `name`.
+    /// Whether the person may list some resource in the namespace. `None` when the review is
+    /// incomplete and no rule lists.
     #[must_use]
-    pub fn allows(&self, verb: &str, resource: &ResourceRef, name: &str) -> Access {
-        let has = |values: &[String], wanted: &str| values.iter().any(|v| v == "*" || v == wanted);
-        let allowed = self.rules.iter().any(|rule| {
-            (rule.names.is_empty() || rule.names.iter().any(|n| n == name))
-                && has(&rule.verbs, verb)
-                && has(&rule.groups, &resource.group)
-                && has(&rule.resources, &resource.resource)
-        });
-        self.answer(allowed)
+    pub fn lists_any(&self) -> Option<bool> {
+        self.grants(&["*", "list"])
     }
 
-    const fn answer(&self, allowed: bool) -> Access {
-        if allowed {
-            Access::Allowed
-        } else if self.incomplete {
-            Access::Unknown
-        } else {
-            Access::Denied
-        }
+    /// Whether a rule outside the self-review groups has one of `verbs`; `None` when none does
+    /// but the review is incomplete.
+    fn grants(&self, verbs: &[&str]) -> Option<bool> {
+        let granted = self.rules.iter().any(|rule| {
+            rule.verbs.iter().any(|v| verbs.contains(&v.as_str()))
+                && rule
+                    .groups
+                    .iter()
+                    .any(|g| !SELF_REVIEW_GROUPS.contains(&g.as_str()))
+        });
+        (granted || !self.incomplete).then_some(granted)
     }
 }
+
+/// Verbs that change objects ([verbs]).
+///
+/// [verbs]: https://kubernetes.io/docs/reference/access-authn-authz/authorization/#determine-the-request-verb
+const WRITE_VERBS: [&str; 6] = [
+    "*",
+    "create",
+    "update",
+    "patch",
+    "delete",
+    "deletecollection",
+];
+
+/// Groups of the reviews a person makes about themselves.
+const SELF_REVIEW_GROUPS: [&str; 2] = ["authorization.k8s.io", "authentication.k8s.io"];
 
 pub(crate) async fn review_access(
     client: &kube::Client,
@@ -545,24 +761,30 @@ pub(crate) async fn access_rules(
             .map(|rule| AccessRule {
                 verbs: rule.verbs,
                 groups: rule.api_groups.unwrap_or_default(),
-                resources: rule.resources.unwrap_or_default(),
-                names: rule.resource_names.unwrap_or_default(),
             })
             .collect(),
     })
 }
 
+/// One object of `resource`; `None` when its API is not installed.
+///
+/// Edge: `resource` is any kind the cluster serves.
+#[expect(
+    clippy::disallowed_types,
+    reason = "`resource` is any kind the cluster serves"
+)]
 pub(crate) async fn get_object(
     client: &kube::Client,
     resource: &ResourceRef,
     namespace: Option<&str>,
     name: &str,
 ) -> Result<Option<DynamicObject>, ClusterError> {
-    match api(client, resource, namespace).get(name).await {
-        Ok(mut object) => {
-            hide_secret_values(resource, &mut object);
-            Ok(Some(object))
-        }
+    match request_object(client, resource, namespace, name).await {
+        Ok(body) => Ok(Some(if resource.is_secret() {
+            secrets::one(&body)?
+        } else {
+            serde_json::from_slice(&body).map_err(|e| ClusterError::Decode(e.to_string()))?
+        })),
         Err(error) => match ClusterError::from(error) {
             error if error.is_refused() || error.is_not_found() => {
                 not_installed(client, resource, error).await
@@ -572,81 +794,190 @@ pub(crate) async fn get_object(
     }
 }
 
+/// The bytes kube-apiserver sent for one object.
+///
+/// Edge: `resource` is any kind the cluster serves.
+#[expect(
+    clippy::disallowed_types,
+    reason = "`resource` is any kind the cluster serves"
+)]
+async fn request_object(
+    client: &kube::Client,
+    resource: &ResourceRef,
+    namespace: Option<&str>,
+    name: &str,
+) -> Result<Vec<u8>, kube::Error> {
+    let path = DynamicObject::url_path(&resource.api_resource(), namespace);
+    let request = Request::new(path)
+        .get(name, &GetParams::default())
+        .map_err(kube::Error::BuildRequest)?;
+    Ok(client.request_text(request).await?.into_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_secret_read_generically_keeps_its_keys_and_loses_its_values() {
-        let secret = ResourceRef::new("", "v1", "secrets", "Secret");
-        let mut object: DynamicObject = serde_json::from_value(serde_json::json!({
-            "apiVersion": "v1", "kind": "Secret",
-            "metadata": {"name": "db", "namespace": "shop", "annotations": {
-                LAST_APPLIED: "{\"data\":{\"password\":\"aHVudGVyMg==\"}}",
-                "team": "data"
-            }},
-            "data": {"password": "aHVudGVyMg=="},
-            "stringData": {"token": "s3cr3t"}
-        }))
-        .unwrap();
-        hide_secret_values(&secret, &mut object);
-        let text = serde_json::to_string(&object).unwrap();
-        assert!(!text.contains("aHVudGVyMg==") && !text.contains("s3cr3t"));
-        assert_eq!(object.data["data"]["password"], "");
-        assert_eq!(object.data["stringData"]["token"], "");
-        let annotations = object.metadata.annotations.unwrap();
-        assert_eq!(annotations[LAST_APPLIED], HIDDEN);
-        assert_eq!(annotations["team"], "data");
+    fn a_table_keeps_each_row_s_name_uid_and_cells_as_kubectl_prints_them() {
+        let body = serde_json::json!({
+            "kind": "Table", "apiVersion": "meta.k8s.io/v1",
+            "columnDefinitions": [
+                {"name": "Name", "type": "string", "format": "name", "description": "", "priority": 0},
+                {"name": "Ready", "type": "boolean", "format": "", "description": "", "priority": 0},
+                {"name": "Replicas", "type": "integer", "format": "", "description": "", "priority": 1},
+                {"name": "Age", "type": "date", "format": "", "description": "", "priority": 0}
+            ],
+            "rows": [{
+                "cells": ["db", true, 3, "5m"],
+                "object": {"kind": "PartialObjectMetadata", "apiVersion": "meta.k8s.io/v1",
+                           "metadata": {"name": "db", "uid": "u-db"}}
+            }, {
+                "cells": ["cache", null, 1.5, "2d"],
+                "object": {"metadata": {"name": "cache", "uid": "u-cache"}}
+            }]
+        });
+
+        let table = parse_table(body.to_string().as_bytes()).unwrap();
+
+        assert_eq!(
+            table.rows,
+            [
+                TableRow {
+                    name: "db".to_owned(),
+                    uid: "u-db".to_owned(),
+                    cells: ["db", "true", "3", "5m"]
+                        .map(|c| Some(c.to_owned()))
+                        .to_vec(),
+                },
+                TableRow {
+                    name: "cache".to_owned(),
+                    uid: "u-cache".to_owned(),
+                    cells: vec![
+                        Some("cache".to_owned()),
+                        None,
+                        Some("1.5".to_owned()),
+                        Some("2d".to_owned()),
+                    ],
+                },
+            ]
+        );
+        assert_eq!(table.column_definitions[2].priority, 1);
     }
 
     #[test]
-    fn access_rules_hint_which_kinds_may_be_listed() {
-        let deployments = ResourceRef::new("apps", "v1", "deployments", "Deployment");
-        let secrets = ResourceRef::new("", "v1", "secrets", "Secret");
-        let rules = AccessRules {
+    fn a_target_takes_its_resource_from_the_type() {
+        let target =
+            ResourceRef::of::<k8s_openapi::api::networking::v1::Ingress>().target("shop", "web");
+        assert_eq!(
+            (
+                target.api_version.as_str(),
+                target.kind.as_str(),
+                target.plural.as_str()
+            ),
+            ("networking.k8s.io/v1", "Ingress", "ingresses")
+        );
+        assert_eq!(
+            (target.namespace.as_str(), target.name.as_str()),
+            ("shop", "web")
+        );
+    }
+
+    fn served(version: &str, resource: &str, kind: &str) -> ServedResource {
+        ServedResource {
+            group: "operator.victoriametrics.com".to_owned(),
+            version: version.to_owned(),
+            resource: resource.to_owned(),
+            kind: kind.to_owned(),
+            namespaced: true,
+            verbs: vec!["get".to_owned(), "list".to_owned()],
+            other_versions: Vec::new(),
+        }
+    }
+
+    fn also_at(resource: ServedResource, versions: &[&str]) -> ServedResource {
+        ServedResource {
+            other_versions: versions.iter().map(|v| (*v).to_owned()).collect(),
+            ..resource
+        }
+    }
+
+    #[test]
+    fn a_kind_outside_the_preferred_version_is_served_at_its_own_version() {
+        let every = vec![
+            served("v1", "vlogs", "VLogs"),
+            served("v1beta1", "vmrules", "VMRule"),
+            served("v1beta1", "vlogs", "VLogs"),
+            served("v1alpha1", "vmrules", "VMRule"),
+        ];
+        assert_eq!(
+            one_version("v1", &every),
+            [
+                also_at(served("v1", "vlogs", "VLogs"), &["v1beta1"]),
+                also_at(served("v1beta1", "vmrules", "VMRule"), &["v1alpha1"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_resource_is_served_at_each_of_its_versions_only() {
+        let vlogs = also_at(served("v1", "vlogs", "VLogs"), &["v1beta1"]);
+        assert!(vlogs.served_at("operator.victoriametrics.com/v1"));
+        assert!(vlogs.served_at("operator.victoriametrics.com/v1beta1"));
+        assert!(!vlogs.served_at("operator.victoriametrics.com/v1alpha1"));
+        assert!(!vlogs.served_at("other.example.com/v1"));
+    }
+
+    #[test]
+    fn the_preferred_version_wins_over_a_more_stable_one() {
+        let every = vec![
+            served("v1", "widgets", "Widget"),
+            served("v1beta1", "widgets", "Widget"),
+        ];
+        assert_eq!(
+            one_version("v1beta1", &every),
+            [also_at(served("v1beta1", "widgets", "Widget"), &["v1"])]
+        );
+    }
+
+    fn rule(verbs: &[&str], groups: &[&str]) -> AccessRule {
+        AccessRule {
+            verbs: verbs.iter().map(|v| (*v).to_owned()).collect(),
+            groups: groups.iter().map(|g| (*g).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_namespace_without_a_write_verb_is_read_only() {
+        let viewer = AccessRules {
             rules: vec![
-                AccessRule {
-                    verbs: vec!["get".into(), "list".into()],
-                    groups: vec!["apps".into()],
-                    resources: vec!["*".into()],
-                    names: Vec::new(),
-                },
-                // A rule limited to names never allows a list.
-                AccessRule {
-                    verbs: vec!["*".into()],
-                    groups: vec![String::new()],
-                    resources: vec!["secrets".into()],
-                    names: vec!["one".into()],
-                },
+                rule(&["get", "list", "watch"], &["*"]),
+                rule(&["create"], &["authorization.k8s.io"]),
             ],
             incomplete: false,
         };
-        assert_eq!(rules.list(&deployments), Access::Allowed);
-        assert_eq!(rules.list(&secrets), Access::Denied);
-        // A rule limited to names allows a verb on the objects it names.
-        assert_eq!(rules.allows("patch", &secrets, "one"), Access::Allowed);
-        assert_eq!(rules.allows("patch", &secrets, "two"), Access::Denied);
-        assert_eq!(rules.allows("patch", &deployments, "web"), Access::Denied);
-        assert_eq!(rules.allows("get", &deployments, "web"), Access::Allowed);
-        let partial = AccessRules {
+        assert_eq!(viewer.read_only(), Some(true));
+        let incomplete = AccessRules {
             incomplete: true,
-            ..rules
+            ..viewer
         };
-        assert_eq!(partial.list(&secrets), Access::Unknown);
-        assert_eq!(AccessRules::everything().list(&secrets), Access::Allowed);
+        assert_eq!(incomplete.read_only(), None);
+        let mut editor = incomplete;
+        editor.rules.push(rule(&["patch"], &["apps"]));
+        assert_eq!(editor.read_only(), Some(false));
+        assert_eq!(AccessRules::everything().read_only(), Some(false));
+        assert_eq!(AccessRules::default().read_only(), Some(true));
     }
 
     #[test]
-    fn other_kinds_are_left_alone() {
-        let config = ResourceRef::new("", "v1", "configmaps", "ConfigMap");
-        let mut object: DynamicObject = serde_json::from_value(serde_json::json!({
-            "apiVersion": "v1", "kind": "ConfigMap",
-            "metadata": {"name": "app", "annotations": {LAST_APPLIED: "{}"}},
-            "data": {"mode": "fast"}
-        }))
-        .unwrap();
-        hide_secret_values(&config, &mut object);
-        assert_eq!(object.data["data"]["mode"], "fast");
-        assert_eq!(object.metadata.annotations.unwrap()[LAST_APPLIED], "{}");
+    fn listing_one_custom_kind_is_listing_something() {
+        let reviewer = AccessRules {
+            rules: vec![rule(&["create"], &["authorization.k8s.io"])],
+            incomplete: false,
+        };
+        assert_eq!(reviewer.lists_any(), Some(false));
+        let mut widgets = reviewer;
+        widgets.rules.push(rule(&["list"], &["example.com"]));
+        assert_eq!(widgets.lists_any(), Some(true));
     }
 }

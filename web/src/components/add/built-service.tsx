@@ -5,18 +5,17 @@ import { useQuery } from "@tanstack/react-query"
 import { useId, useState, type ReactNode } from "react"
 import CaretRightIcon from "~icons/ph/caret-right"
 
-import { clusterQuery, creatableQuery } from "@/api/queries"
-import { ImageSizeField } from "@/components/add/image-size"
+import { buildsQuery, clusterQuery, creatableQuery } from "@/api/queries"
 import { SecurityProfileField } from "@/components/security-profile"
 import { useTakenNames } from "@/components/add/taken"
-import { FormField } from "@/components/form-field"
+import { FormField, TrimmedInput } from "@/components/form-field"
 import { useT } from "@/i18n"
 import {
-  buildMethods,
   buildProfile,
   defaultPort,
   derivedMethod,
   dockerfileAt,
+  offeredMethods,
   type BuildMethod,
   type BuiltService,
   type GitService,
@@ -49,22 +48,26 @@ export const Note = ({ children }: { children: ReactNode }) => (
 
 export type Shown = (problem: unknown, text: () => string) => string[]
 
-interface Choices {
+export interface Choices {
   named: boolean
   methoded: boolean
   ported: boolean
   hosted: boolean
+  published: boolean
   securitySet: boolean
 }
 
 /** The form as the objects take it, with what the person has not typed filled in. */
-function resolveBuilt<F extends BuiltForm>(
+export function resolveBuilt<F extends BuiltForm>(
   form: F,
   choices: Choices,
   context: {
     project: string
     suggested: string
     dockerfileFound: boolean
+    /** Whether the folder has a `Dockerfile` at its root, which the agent builds as it is;
+     * `undefined` when the form cannot tell. */
+    folderDockerfile: boolean | undefined
     options: ReturnType<typeof imageOptions>
     suffix: string | undefined
     env: ReturnType<typeof parseEnv>
@@ -75,9 +78,13 @@ function resolveBuilt<F extends BuiltForm>(
   const method = derivedMethod(choices.methoded, form.method, context.dockerfileFound)
   const portText = choices.ported ? form.port : defaultPort(method)
   const port = context.options.port ? portText.trim() : ""
-  const publicUrl = context.options.publicUrl && port !== "" && form.publicUrl
+  // On by default only when the cluster has a domain suffix to fill the host from.
+  const publish = choices.published ? form.publicUrl : Boolean(context.suffix)
+  const publicUrl = context.options.publicUrl && port !== "" && publish
   const host = choices.hosted ? form.host : suggestedHost(name, context.project, context.suffix)
-  const security = choices.securitySet ? form.security : buildProfile(method)
+  const security = choices.securitySet
+    ? form.security
+    : buildProfile(method, context.folderDockerfile)
   const resolved: F = {
     ...form,
     method,
@@ -87,12 +94,10 @@ function resolveBuilt<F extends BuiltForm>(
     host,
     variables: context.env.variables,
     dockerfile: method === "dockerfile" ? form.dockerfile : "",
-    buildVariables: context.buildEnv.variables.flatMap((v) =>
-      "value" in v ? [{ name: v.name, value: v.value }] : [],
-    ),
+    buildVariables: context.buildEnv.variables,
     security,
   }
-  return { name, method, port, portText, publicUrl, host, security, resolved }
+  return { name, method, port, portText, publish, publicUrl, host, security, resolved }
 }
 
 /** `suggested` gives the name until the person types one, from the form and the names taken. */
@@ -100,8 +105,8 @@ export function useBuiltForm<F extends BuiltForm>(
   project: string,
   initial: () => F,
   suggested: (form: F, taken: string[]) => string,
-  /** Whether the repository or folder has a file at a path, when the form can tell. */
-  hasFile: (path: string) => boolean = () => false,
+  /** Whether the repository or folder has a file at a path; left out when the form cannot tell. */
+  hasFile?: (path: string) => boolean,
 ) {
   const cluster = useQuery(clusterQuery).data
   const domains = cluster?.domains ?? {}
@@ -115,6 +120,7 @@ export function useBuiltForm<F extends BuiltForm>(
     methoded: false,
     ported: false,
     hosted: false,
+    published: false,
     securitySet: false,
   })
   const [tried, setTried] = useState(false)
@@ -123,13 +129,15 @@ export function useBuiltForm<F extends BuiltForm>(
     setChoices((c) => ({ ...c, [choice]: true }))
     set(patch)
   }
-  const dockerfileFound = hasFile(dockerfileAt(form.directory, form.dockerfile))
+  const dockerfileFound = hasFile?.(dockerfileAt(form.directory, form.dockerfile)) ?? false
+  const folderDockerfile = hasFile?.(dockerfileAt(form.directory, ""))
   const parsedEnv = parseEnv(env)
   const parsedBuildEnv = parseEnv(buildEnv)
   const derived = resolveBuilt(form, choices, {
     project,
     suggested: suggested(form, taken),
     dockerfileFound,
+    folderDockerfile,
     options,
     suffix: domains.suffixes?.[0],
     env: parsedEnv,
@@ -158,6 +166,7 @@ export function useBuiltForm<F extends BuiltForm>(
     found: dockerfileFound && !choices.methoded,
     typePort: (port: string) => typed("ported", { port } as Partial<F>),
     typeHost: (host: string) => typed("hosted", { host } as Partial<F>),
+    togglePublic: (publicUrl: boolean) => typed("published", { publicUrl } as Partial<F>),
     chooseSecurity: (security: F["security"]) => typed("securitySet", { security } as Partial<F>),
     tried,
     try: () => setTried(true),
@@ -190,16 +199,23 @@ export function ServiceNameField({
       label={t("db.field.name")}
       errors={built.shown(problems.name, () => t(`add.problem.name.${problems.name ?? "empty"}`))}
     >
-      <Input
+      <TrimmedInput
         size="sm"
         mono
         value={built.name}
         autoComplete="off"
         spellCheck={false}
-        onChange={(event) => built.typeName(event.target.value.trim())}
+        onValue={built.typeName}
       />
     </FormField>
   )
+}
+
+/** The methods the project's builds may use: the agent's while the cluster's agent builder is
+ * ready. */
+export function useOfferedMethods(project: string, current?: BuildMethod) {
+  const builds = useQuery({ ...buildsQuery(project), enabled: !!project, refetchInterval: false })
+  return offeredMethods(builds.data?.agent?.health === "ok", current)
 }
 
 export function MethodField({
@@ -211,6 +227,7 @@ export function MethodField({
 }) {
   const t = useT()
   const method = built.method
+  const methods = useOfferedMethods(built.project, method)
   return (
     <FormField
       label={t("add.field.method")}
@@ -226,7 +243,7 @@ export function MethodField({
         size="sm"
         value={built.method}
         onValueChange={(method) => built.chooseMethod(method as BuildMethod)}
-        items={buildMethods.map((m) => ({ value: m, label: t(`add.method.${m}`) }))}
+        items={methods.map((m) => ({ value: m, label: t(`add.method.${m}`) }))}
       />
     </FormField>
   )
@@ -320,14 +337,15 @@ export function PublicUrlFields({
           }
           errors={error}
         >
-          <Input
+          <TrimmedInput
             size="sm"
             mono
+            inputMode="url"
             value={host}
             placeholder={hostPlaceholder(project, domains.suffixes?.[0])}
             autoComplete="off"
             spellCheck={false}
-            onChange={(event) => onHost(event.target.value.trim())}
+            onValue={onHost}
           />
         </FormField>
       )}
@@ -335,7 +353,7 @@ export function PublicUrlFields({
   )
 }
 
-/** "More settings": the directory, Dockerfile, variables, size and security. */
+/** "More settings": the directory, Dockerfile, variables and security. */
 export function MoreSection({
   built,
   problems,
@@ -383,9 +401,9 @@ export function MoreSection({
   )
 }
 
-type BuildFields = Pick<GitService, "directory" | "dockerfile" | "method" | "size">
+type BuildFields = Pick<GitService, "directory" | "dockerfile" | "method">
 
-/** The fields behind "More settings": where and how to build, variables, size and security. */
+/** The fields behind "More settings": where and how to build, variables and security. */
 function MoreFields({
   project,
   source = "git",
@@ -421,44 +439,14 @@ function MoreFields({
   const t = useT()
   return (
     <div className="flex flex-col gap-4 pt-4">
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <FormField
-          label={t("add.field.directory")}
-          hint={t(source === "upload" ? "upload.directoryHint" : "add.directoryHint")}
-          errors={shown(problems.directory, () =>
-            t(source === "upload" ? "upload.problem.directory" : "add.problem.directory"),
-          )}
-        >
-          <Input
-            size="sm"
-            mono
-            value={form.directory}
-            placeholder="apps/web"
-            autoComplete="off"
-            spellCheck={false}
-            onChange={(event) => set({ directory: event.target.value })}
-          />
-        </FormField>
-        {form.method === "dockerfile" ? (
-          <FormField
-            label={t("add.field.dockerfile")}
-            hint={t("add.dockerfileHint")}
-            errors={shown(problems.dockerfile, () =>
-              t(source === "upload" ? "upload.problem.dockerfile" : "add.problem.dockerfile"),
-            )}
-          >
-            <Input
-              size="sm"
-              mono
-              value={form.dockerfile}
-              placeholder="Dockerfile"
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => onDockerfile(event.target.value)}
-            />
-          </FormField>
-        ) : null}
-      </div>
+      <PathFields
+        source={source}
+        form={form}
+        onDirectory={(directory) => set({ directory })}
+        onDockerfile={onDockerfile}
+        problems={problems}
+        shown={shown}
+      />
       <FormField
         label={t("add.variables")}
         hint={t("add.variablesHint")}
@@ -494,7 +482,6 @@ function MoreFields({
           onChange={(event) => onBuildEnv(event.target.value)}
         />
       </FormField>
-      <ImageSizeField size={form.size} onSize={(size) => set({ size })} />
       <SecurityProfileField project={project} built value={security} onChange={onSecurity} />
     </div>
   )
@@ -508,7 +495,7 @@ export function BuiltPort({ built, problems }: { built: BuiltFormState; problems
     <PortField
       value={built.portText}
       onChange={built.typePort}
-      hint={t(built.method === "railpack" ? "add.railpackPortHint" : "add.dockerfilePortHint")}
+      hint={t(`add.${built.method}PortHint`)}
       error={built.shown(problems.port, () => t("add.problem.port.invalid"))}
     />
   )
@@ -522,12 +509,72 @@ export function BuiltPublicUrl({ built, problems }: { built: BuiltFormState; pro
       project={built.project}
       port={built.port}
       canPublish={built.options.publicUrl}
-      on={built.form.publicUrl}
-      onToggle={(publicUrl) => built.set({ publicUrl })}
+      on={built.publish}
+      onToggle={built.togglePublic}
       host={built.host}
       onHost={built.typeHost}
       domains={built.domains}
       error={built.shown(problems.host, () => t(`add.problem.host.${problems.host ?? "empty"}`))}
     />
+  )
+}
+
+/** The folder to build and, for a Dockerfile build, where its Dockerfile is. */
+export function PathFields({
+  source = "git",
+  form,
+  onDirectory,
+  onDockerfile,
+  problems,
+  shown,
+}: {
+  /** What the directory is inside: the repository or the uploaded folder. */
+  source?: "git" | "upload"
+  form: Pick<BuildFields, "directory" | "dockerfile" | "method">
+  onDirectory: (directory: string) => void
+  onDockerfile: (dockerfile: string) => void
+  problems: Pick<Problems, "directory" | "dockerfile">
+  shown: (problem: unknown, text: () => string) => string[]
+}) {
+  const t = useT()
+  return (
+    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+      <FormField
+        label={t("add.field.directory")}
+        hint={t(source === "upload" ? "upload.directoryHint" : "add.directoryHint")}
+        errors={shown(problems.directory, () =>
+          t(source === "upload" ? "upload.problem.directory" : "add.problem.directory"),
+        )}
+      >
+        <Input
+          size="sm"
+          mono
+          value={form.directory}
+          placeholder="apps/web"
+          autoComplete="off"
+          spellCheck={false}
+          onChange={(event) => onDirectory(event.target.value)}
+        />
+      </FormField>
+      {form.method === "dockerfile" ? (
+        <FormField
+          label={t("add.field.dockerfile")}
+          hint={t("add.dockerfileHint")}
+          errors={shown(problems.dockerfile, () =>
+            t(source === "upload" ? "upload.problem.dockerfile" : "add.problem.dockerfile"),
+          )}
+        >
+          <Input
+            size="sm"
+            mono
+            value={form.dockerfile}
+            placeholder="Dockerfile"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(event) => onDockerfile(event.target.value)}
+          />
+        </FormField>
+      ) : null}
+    </div>
   )
 }

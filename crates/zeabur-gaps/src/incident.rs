@@ -14,7 +14,7 @@
 //! | `ingress-controller` (Traefik) | `app.kubernetes.io/name: traefik` |
 //! | `ingress-controller` (ingress-nginx) | `app.kubernetes.io/name: ingress-nginx`, `app.kubernetes.io/component: controller` |
 //! | `cert-manager` | `app.kubernetes.io/name: cert-manager` or `webhook`, with `app.kubernetes.io/component: controller` or `webhook` and `app.kubernetes.io/instance` naming cert-manager |
-//! | `cluster-dns` | `k8s-app: kube-dns` (`CoreDNS` as kubeadm and k3s deploy it; not verified against their manifests here) |
+//! | `cluster-dns` | `k8s-app: kube-dns` (`CoreDNS`, as kubeadm and k3s deploy it) |
 //! | `metrics-server` | `app.kubernetes.io/name: metrics-server` or `k8s-app: metrics-server` |
 //!
 //! A component is **down** when it wants replicas and none is ready (`readyReplicas`, or a
@@ -39,7 +39,7 @@
 //!
 //! **Symptoms.** A service's diagnosis is linked to an incident ([`link`]) only where the cause
 //! explains it: a diagnosis about pods on a node that is not ready, a pod the scheduler cannot
-//! place because the nodes carry the `not-ready` or `unreachable` taint, or a route that is not
+//! place because the node carries the `not-ready` or `unreachable` taint, or a route that is not
 //! accepted while its controller is down. Its fault becomes the incident's, so the service's
 //! problem reads as the cluster's.
 //!
@@ -54,10 +54,11 @@ use k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
 use k8s_openapi::api::core::v1::Node;
 use k8s_openapi::api::networking::v1::Ingress;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::jiff::Timestamp;
 use zeabur_graph::Snapshot;
 use zeabur_model::{
-    AffectedService, DiagnosisKind, Fault, FaultOrigin, Fixer, Incident, IncidentKind, Message,
-    Origin, Project, Service, WorkloadKind,
+    AffectedService, DiagnosisKind, Fault, FaultLayer, Fixer, Incident, IncidentKind, Message,
+    ObjectReference, Project, Service, WorkloadKind,
 };
 
 use crate::IngressClassFact;
@@ -76,11 +77,11 @@ pub enum ComponentKind {
 }
 
 impl ComponentKind {
-    /// The name a [`Fault`] gives it.
+    /// The name a [`Fault`] gives it, as Zeabur Catalog names it.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::IngressController => "ingress-controller",
+            Self::IngressController => "ingress",
             Self::CertManager => "cert-manager",
             Self::ClusterDns => "cluster-dns",
             Self::MetricsServer => "metrics-server",
@@ -103,15 +104,15 @@ pub struct Component {
     /// What it does.
     pub kind: ComponentKind,
     /// Its workload, as a complete reference.
-    pub workload: Origin,
+    pub workload: ObjectReference,
     /// Replicas it wants.
     pub desired: i32,
     /// Replicas ready.
     pub ready: i32,
     /// The `spec.controller` values of the `IngressClasses` it serves (an ingress controller).
     pub ingress_controllers: Vec<String>,
-    /// When it stopped being available, RFC 3339, when the workload says.
-    pub since: Option<String>,
+    /// When it stopped being available, when the workload says.
+    pub since: Option<Timestamp>,
 }
 
 impl Component {
@@ -133,9 +134,20 @@ pub struct NodeState {
     pub status: String,
     /// The condition's reason, such as `KubeletNotReady` or `NodeStatusUnknown`.
     pub reason: Option<String>,
-    /// When the condition last changed, RFC 3339.
-    pub since: Option<String>,
+    /// When the condition last changed.
+    pub since: Option<Timestamp>,
+    /// It carries the `node.kubernetes.io/not-ready` or `node.kubernetes.io/unreachable` taint.
+    pub tainted: bool,
 }
+
+/// The taints the node lifecycle controller puts on a node that is not ready or unreachable
+/// [k8s-taint-based-evictions].
+///
+/// [k8s-taint-based-evictions]: https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/#taint-based-evictions
+const NODE_DOWN_TAINTS: [&str; 2] = [
+    "node.kubernetes.io/not-ready",
+    "node.kubernetes.io/unreachable",
+];
 
 fn label<'a>(meta: &'a ObjectMeta, key: &str) -> Option<&'a str> {
     meta.labels.as_ref()?.get(key).map(String::as_str)
@@ -183,7 +195,7 @@ pub fn components(deployments: &[Deployment], daemon_sets: &[DaemonSet]) -> Vec<
             .flat_map(|s| s.conditions.iter().flatten())
             .find(|c| c.type_ == "Available" && c.status != "True")
             .and_then(|c| c.last_transition_time.as_ref())
-            .map(|t| t.0.to_string());
+            .map(|t| t.0);
         out.push(Component {
             kind,
             workload: complete("apps/v1", "Deployment", &deployment.metadata),
@@ -214,8 +226,8 @@ pub fn components(deployments: &[Deployment], daemon_sets: &[DaemonSet]) -> Vec<
     out
 }
 
-fn complete(api_version: &str, kind: &str, meta: &ObjectMeta) -> Origin {
-    Origin::complete(
+fn complete(api_version: &str, kind: &str, meta: &ObjectMeta) -> ObjectReference {
+    ObjectReference::complete(
         api_version,
         kind,
         meta.namespace.as_deref(),
@@ -241,7 +253,16 @@ pub fn node_states(nodes: &[Node]) -> Vec<NodeState> {
                 reason: ready.and_then(|c| c.reason.clone()),
                 since: ready
                     .and_then(|c| c.last_transition_time.as_ref())
-                    .map(|t| t.0.to_string()),
+                    .map(|t| t.0),
+                tainted: node
+                    .spec
+                    .as_ref()
+                    .and_then(|s| s.taints.as_ref())
+                    .is_some_and(|taints| {
+                        taints
+                            .iter()
+                            .any(|t| NODE_DOWN_TAINTS.contains(&t.key.as_str()))
+                    }),
             }
         })
         .collect()
@@ -278,13 +299,17 @@ pub fn incidents(
     projects: &[Reach<'_>],
     wide: &Wide<'_>,
 ) -> Vec<Incident> {
-    let mut out = Vec::new();
-    for component in components.iter().filter(|c| c.down()) {
-        out.push(component_incident(component, classes, projects, wide));
-    }
-    for node in nodes.iter().filter(|n| !n.ready) {
-        out.push(node_incident(node, projects, wide));
-    }
+    let mut out: Vec<Incident> = components
+        .iter()
+        .filter(|c| c.down())
+        .map(|component| component_incident(component, classes, projects, wide))
+        .collect();
+    out.extend(
+        nodes
+            .iter()
+            .filter(|n| !n.ready)
+            .map(|node| node_incident(node, projects, wide)),
+    );
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out.dedup_by(|a, b| {
         if a.id == b.id {
@@ -452,7 +477,7 @@ fn component_incident(
         cause: sentence("cause"),
         why: sentence("why"),
         fix: sentence("fix"),
-        fault: Fault::new(FaultOrigin::Component, Fixer::ComponentOwner).of(component.kind.name()),
+        fault: Fault::new(FaultLayer::Component, Fixer::ComponentOwner).of(component.kind.name()),
         services: services.into_iter().collect(),
         domains: domains.into_iter().collect(),
         projects: namespaces.into_iter().collect(),
@@ -462,7 +487,7 @@ fn component_incident(
                 .with_field("status.readyReplicas".to_owned())
                 .with_value(component.ready.to_string()),
         ],
-        since: component.since.clone(),
+        started_at: component.since,
     }
 }
 
@@ -473,25 +498,28 @@ fn explains_component(kind: ComponentKind, diagnosis: &zeabur_model::Diagnosis) 
         && diagnosis.cause.key.ends_with(".routeNotAccepted")
 }
 
-/// Whether a node that is not ready explains `diagnosis` of a service with pods `on_node` there.
-fn explains_node(diagnosis: &zeabur_model::Diagnosis, on_node: &BTreeSet<&str>) -> bool {
+/// Whether `node`, not ready, explains `diagnosis` of a service with pods `on_node` there. A pod
+/// the scheduler cannot place is explained only while the node carries the `not-ready` or
+/// `unreachable` taint and the scheduler's message names that taint, so a missing claim or a
+/// placement rule is not read as the outage.
+fn explains_node(
+    diagnosis: &zeabur_model::Diagnosis,
+    node: &NodeState,
+    on_node: &BTreeSet<&str>,
+) -> bool {
     if diagnosis.kind == DiagnosisKind::Unschedulable {
         let message = diagnosis
             .why
             .params
             .get("message")
             .map_or("", String::as_str);
-        return message.contains("node.kubernetes.io/not-ready")
-            || message.contains("node.kubernetes.io/unreachable");
+        return node.tainted && NODE_DOWN_TAINTS.iter().any(|t| message.contains(t));
     }
     let pods_there = diagnosis
         .pods
         .iter()
         .any(|pod| on_node.contains(pod.as_str()));
-    pods_there
-        || (diagnosis.kind == DiagnosisKind::Unreachable
-            && diagnosis.cause.key.ends_with(".noReadyEndpoints")
-            && !on_node.is_empty())
+    pods_there || (diagnosis.consequence && !on_node.is_empty())
 }
 
 fn node_of(pod: &k8s_openapi::api::core::v1::Pod) -> Option<&str> {
@@ -519,7 +547,7 @@ fn node_incident(node: &NodeState, projects: &[Reach<'_>], wide: &Wide<'_>) -> I
             let symptoms: Vec<DiagnosisKind> = service
                 .diagnoses
                 .iter()
-                .filter(|d| explains_node(d, &mine))
+                .filter(|d| explains_node(d, node, &mine))
                 .map(|d| d.kind)
                 .collect::<BTreeSet<_>>()
                 .into_iter()
@@ -555,17 +583,17 @@ fn node_incident(node: &NodeState, projects: &[Reach<'_>], wide: &Wide<'_>) -> I
         cause: sentence("cause"),
         why: sentence("why"),
         fix: sentence("fix"),
-        fault: Fault::new(FaultOrigin::Cluster, Fixer::ClusterAdmin)
+        fault: Fault::new(FaultLayer::Cluster, Fixer::ClusterAdmin)
             .of(format!("node/{}", node.name)),
         services: services.into_iter().collect(),
         domains: Vec::new(),
         projects: namespaces.into_iter().collect(),
         evidence: vec![
-            Origin::complete("v1", "Node", None, &node.name)
+            ObjectReference::complete("v1", "Node", None, &node.name)
                 .with_field("status.conditions[type=Ready]".to_owned())
                 .with_value(node.status.clone()),
         ],
-        since: node.since.clone(),
+        started_at: node.since,
     }
 }
 
@@ -667,7 +695,7 @@ mod tests {
     fn down(kind: ComponentKind) -> Component {
         Component {
             kind,
-            workload: Origin::complete("apps/v1", "Deployment", Some("system"), "x"),
+            workload: ObjectReference::complete("apps/v1", "Deployment", Some("system"), "x"),
             desired: 1,
             ready: 0,
             ingress_controllers: vec!["k8s.io/ingress-nginx".to_owned()],
@@ -687,9 +715,16 @@ mod tests {
             why: Message::new("diagnosis.crashLoop.why"),
             fix: Message::new("diagnosis.crashLoop.fix"),
             evidence: Vec::new(),
-            last_seen: None,
-            fault: Fault::new(FaultOrigin::Code, Fixer::You),
+            last_seen_at: None,
+            fault: Fault::new(FaultLayer::Code, Fixer::You),
+            remedy: zeabur_model::Remedy::ReadLogs,
+            consequence: false,
             incident: None,
+            group: zeabur_model::DiagnosisGroup::of(
+                DiagnosisKind::CrashLoop,
+                &Message::new("diagnosis.crashLoop.cause.exitCode"),
+            ),
+            refused_port: None,
         };
         project.services[0].diagnoses = vec![crash(vec!["web-1".to_owned()])];
         let nodes = [NodeState {
@@ -698,7 +733,29 @@ mod tests {
             status: "False".to_owned(),
             reason: Some("KubeletNotReady".to_owned()),
             since: None,
+            tainted: false,
         }];
+        let unschedulable = zeabur_model::Diagnosis {
+            kind: DiagnosisKind::Unschedulable,
+            pods: Vec::new(),
+            ..crash(Vec::new())
+        };
+        let waiting = |message: &str| zeabur_model::Diagnosis {
+            why: Message::new("diagnosis.unschedulable.why").with("message", message),
+            ..unschedulable.clone()
+        };
+        let taint = waiting(
+            "0/2 nodes are available: 1 node(s) had untolerated taint \
+             {node.kubernetes.io/unreachable: }, 1 Insufficient cpu.",
+        );
+        let claim = waiting("persistentvolumeclaim \"data\" not found");
+        assert!(!explains_node(&taint, &nodes[0], &BTreeSet::new()));
+        let tainted = NodeState {
+            tainted: true,
+            ..nodes[0].clone()
+        };
+        assert!(explains_node(&taint, &tainted, &BTreeSet::new()));
+        assert!(!explains_node(&claim, &tainted, &BTreeSet::new()));
         let found = incidents(
             &[
                 down(ComponentKind::IngressController),
@@ -718,7 +775,7 @@ mod tests {
             ids,
             [
                 "incidents/component/cert-manager",
-                "incidents/component/ingress-controller",
+                "incidents/component/ingress",
                 "incidents/component/metrics-server",
                 "incidents/node/node-b",
             ]

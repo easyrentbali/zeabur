@@ -6,15 +6,17 @@
 
 use std::future::Future;
 
-use axum::Json;
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
 use serde::Serialize;
 use utoipa::ToSchema;
-use zeabur_core::problem::{MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_identity_api::NAME_EXTRA_KEY;
+use zeabur_kube::Identity;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, Problems};
+use crate::extract::Json;
 use crate::handlers::{AppState, Person};
+use crate::members::{ADMINS_GROUP, USER_PREFIX};
 use crate::views::WhoAmI;
 
 /// How the person is signed in to Zeabur.
@@ -51,7 +53,7 @@ where
 /// How you are signed in to Zeabur: whether you can sign out.
 #[utoipa::path(get, path = "/api/v1/session", tag = "identity", operation_id = "getSession",
     responses((status = 200, body = SessionView),
-              (status = 401, body = Problem, content_type = PROBLEM)))]
+              Problems<401>))]
 pub(crate) async fn get(Current(view): Current) -> Json<SessionView> {
     Json(view)
 }
@@ -59,14 +61,29 @@ pub(crate) async fn get(Current(view): Current) -> Json<SessionView> {
 /// Who the cluster says you are.
 #[utoipa::path(get, path = "/api/v1/whoami", tag = "identity",
     operation_id = "getWhoAmI",
-    responses((status = 200, body = WhoAmI), (status = 401, body = Problem, content_type = PROBLEM)))]
+    responses((status = 200, body = WhoAmI), Problems<401>))]
 pub(crate) async fn whoami(Person(cluster): Person) -> Result<Json<WhoAmI>, ApiError> {
     let identity = cluster
         .whoami()
         .await
         .map_err(|e| ApiError::from(e.into_problem("your identity")))?;
     Ok(Json(WhoAmI {
+        member: identity.username.starts_with(USER_PREFIX),
+        admin: identity.groups.iter().any(|g| g == ADMINS_GROUP),
+        display_name: display_name(&identity).to_owned(),
         username: identity.username,
         groups: identity.groups,
     }))
+}
+
+/// The display name Zeabur Identity maps into `extra`, else the user name without its prefix.
+fn display_name(identity: &Identity) -> &str {
+    identity
+        .extra
+        .get(NAME_EXTRA_KEY)
+        .and_then(|names| names.first())
+        .filter(|name| !name.is_empty())
+        .map(String::as_str)
+        .or_else(|| identity.username.strip_prefix(USER_PREFIX))
+        .unwrap_or(&identity.username)
 }

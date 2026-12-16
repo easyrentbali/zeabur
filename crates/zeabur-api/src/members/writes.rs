@@ -1,19 +1,25 @@
 //! Changing Zeabur Identity's people: setup links and removals.
 
+use std::collections::BTreeMap;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use kube::Resource;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::ToSchema;
-use zeabur_core::crypto::{random, sha256};
+use zeabur_core::crypto::random;
 use zeabur_core::message::Message;
 use zeabur_core::problem::{Kind, Problem};
-use zeabur_kube::k8s_openapi::jiff::Timestamp;
+use zeabur_identity_api::invitation::{Invitation, InvitationSpec};
+use zeabur_identity_api::user::{AccountType, User, UserSpec};
+use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+use zeabur_kube::k8s_openapi::jiff::{SignedDuration, Timestamp};
 use zeabur_kube::{Cluster, ObjectTarget, Preconditions, WriteBody, WriteRequest};
 
-use super::directory::{AccountType, Directory, IdentityKind, Object, UserSpec, request};
+use super::directory::{Directory, IdentityKind, Named, Read, read, read_error, request};
 use super::{API_VERSION, EXPIRES_AT_ANNOTATION, EXPIRY_BUCKET_LABEL, USER_LABEL};
-use crate::error::{ApiError, read_problem};
+use crate::error::{ApiError, read_problem, to_json};
 
 /// How long a link made for a new member lasts, as `zeabur-identityctl invite`'s default.
 pub(crate) const INVITE_SECONDS: i64 = 7 * 24 * 3600;
@@ -39,8 +45,8 @@ pub struct SetupLinkView {
     pub url: String,
     /// Whose account it adds a passkey to.
     pub username: String,
-    /// When it stops working, RFC 3339.
-    pub expires_at: String,
+    /// When it stops working.
+    pub expires_at: Timestamp,
     /// The `Invitation` object's name, to revoke it.
     pub name: String,
     /// Whether the member was created now.
@@ -53,16 +59,7 @@ pub struct SetupLinkView {
 /// characters, as its `User` schema requires.
 #[must_use]
 pub(crate) fn is_username(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 63
-        && name.split('.').all(|label| {
-            !label.is_empty()
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-        })
+    name.len() <= zeabur_model::kernel::dns::LABEL_MAX && zeabur_core::dns::is_dns_subdomain(name)
 }
 
 pub(crate) fn bad(detail: impl Into<String>) -> ApiError {
@@ -79,13 +76,7 @@ pub(crate) fn refuse(detail: &str, fix: &str, key: &str) -> ApiError {
 }
 
 pub(crate) fn target(kind: IdentityKind, namespace: &str, name: &str) -> ObjectTarget {
-    ObjectTarget {
-        api_version: API_VERSION.to_owned(),
-        kind: kind.kind().to_owned(),
-        plural: kind.plural().to_owned(),
-        namespace: namespace.to_owned(),
-        name: name.to_owned(),
-    }
+    kind.resource().target(namespace, name)
 }
 
 async fn send(
@@ -96,9 +87,13 @@ async fn send(
     body: WriteBody,
 ) -> Result<(), ApiError> {
     let verb = match &body {
-        WriteBody::Create(_) => "create",
+        WriteBody::Create(_) | WriteBody::CreateAs { .. } => "create",
         WriteBody::Delete(_) => "delete",
-        WriteBody::JsonPatch(_) | WriteBody::EphemeralContainers(_) => "patch",
+        WriteBody::JsonPatch(_)
+        | WriteBody::MergePatch(_)
+        | WriteBody::Apply(_)
+        | WriteBody::ApplyAs { .. }
+        | WriteBody::EphemeralContainers(_) => "patch",
     };
     let write = WriteRequest {
         target: target(kind, namespace, name),
@@ -113,16 +108,17 @@ async fn send(
 }
 
 /// Deletes one object that is still the one read (its `uid`); one already gone is fine.
-pub(crate) async fn delete<S: Sync, T: Sync>(
+pub(crate) async fn delete<K: Resource + Sync>(
     cluster: &dyn Cluster,
     kind: IdentityKind,
     namespace: &str,
-    object: &Object<S, T>,
+    object: &K,
 ) -> Result<(), ApiError> {
     let body = WriteBody::Delete(Preconditions {
-        uid: object.metadata.uid.clone(),
+        uid: object.meta().uid.clone(),
         resource_version: None,
         grace_period_seconds: None,
+        foreground: false,
     });
     match send(cluster, kind, namespace, object.name(), body).await {
         Err(error) if error.0.kind == Kind::NotFound => Ok(()),
@@ -158,42 +154,52 @@ pub(crate) async fn clear(
     Ok(())
 }
 
+fn managed() -> BTreeMap<String, String> {
+    BTreeMap::from([(
+        "app.kubernetes.io/managed-by".to_owned(),
+        "zeabur".to_owned(),
+    )])
+}
+
 /// The `User` for a new member.
 pub(crate) fn new_user(
     namespace: &str,
     username: &str,
     display_name: Option<&str>,
     admin: bool,
-) -> Value {
-    let mut spec = json!({
-        "username": username,
-        "groups": [],
-        "accountType": account_type(admin),
-    });
-    if let Some(name) = display_name.map(str::trim).filter(|n| !n.is_empty())
-        && let Some(spec) = spec.as_object_mut()
-    {
-        spec.insert(
-            "displayName".to_owned(),
-            json!(name.chars().take(128).collect::<String>()),
-        );
-    }
-    json!({
-        "apiVersion": API_VERSION,
-        "kind": "User",
-        "metadata": {"name": username, "namespace": namespace,
-                     "labels": {"app.kubernetes.io/managed-by": "zeabur"}},
-        "spec": spec,
-    })
+) -> User {
+    let mut user = User::new(
+        username,
+        UserSpec {
+            username: username.to_owned(),
+            account_type: account_type(admin),
+            display_name: display_name
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(|n| n.chars().take(128).collect()),
+            ..UserSpec::default()
+        },
+    );
+    user.metadata.namespace = Some(namespace.to_owned());
+    user.metadata.labels = Some(managed());
+    user
 }
 
-const fn account_type(admin: bool) -> &'static str {
-    if admin { "Admin" } else { "Regular" }
+const fn account_type(admin: bool) -> AccountType {
+    if admin {
+        AccountType::Admin
+    } else {
+        AccountType::Regular
+    }
 }
 
 /// The JSON Patch that makes `user` an admin account or a regular one, against the object as
 /// read; `None` when it already is what is asked.
-pub(crate) fn admin_patch(user: &Object<UserSpec>, admin: bool) -> Option<Value> {
+#[expect(
+    clippy::disallowed_types,
+    reason = "write bodies and JSON Patch operations are raw JSON"
+)]
+pub(crate) fn admin_patch(user: &User, admin: bool) -> Option<Value> {
     if (user.spec.account_type == AccountType::Admin) == admin {
         return None;
     }
@@ -215,21 +221,6 @@ fn token(name: &str) -> Result<String, ApiError> {
     Ok(format!("{name}.{}", URL_SAFE_NO_PAD.encode(secret)))
 }
 
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|b| [b >> 4, b & 0xF])
-        .map(|d| char::from(DIGITS.get(usize::from(d)).copied().unwrap_or(b'0')))
-        .collect()
-}
-
-/// `sha256:<hex>` of a token, as Zeabur Identity compares it.
-#[must_use]
-pub(crate) fn token_hash(token: &str) -> String {
-    format!("sha256:{}", hex(&sha256(token.as_bytes())))
-}
-
 /// The link that redeems `token`: the token in the fragment, which browsers send to no server.
 #[must_use]
 pub(crate) fn link(issuer: &str, token: &str) -> String {
@@ -240,83 +231,135 @@ pub(crate) fn link(issuer: &str, token: &str) -> String {
 pub(crate) fn invitation(
     namespace: &str,
     name: &str,
-    user: &Value,
+    user: &ObjectMeta,
     token: &str,
     expires_at: i64,
-) -> Value {
-    let username = user
-        .pointer("/metadata/name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let mut metadata = json!({
-        "name": name,
-        "namespace": namespace,
-        "labels": {
-            "app.kubernetes.io/managed-by": "zeabur",
-            USER_LABEL: username,
-            EXPIRY_BUCKET_LABEL: (expires_at / 3600).to_string(),
+) -> Invitation {
+    let username = user.name.clone().unwrap_or_default();
+    let mut labels = managed();
+    labels.insert(USER_LABEL.to_owned(), username.clone());
+    labels.insert(
+        EXPIRY_BUCKET_LABEL.to_owned(),
+        (expires_at / 3600).to_string(),
+    );
+    let mut invitation = Invitation::new(
+        name,
+        InvitationSpec {
+            user: username.clone(),
+            token_hash: zeabur_identity_api::token_hash(token.as_bytes()),
+            expires_at,
         },
-        "annotations": {EXPIRES_AT_ANNOTATION: expires_at.to_string()},
-    });
-    if let Some(uid) = user.pointer("/metadata/uid").and_then(Value::as_str)
-        && let Some(metadata) = metadata.as_object_mut()
-    {
-        metadata.insert(
-            "ownerReferences".to_owned(),
-            json!([{"apiVersion": API_VERSION, "kind": "User", "name": username, "uid": uid}]),
-        );
-    }
-    json!({
-        "apiVersion": API_VERSION,
-        "kind": "Invitation",
-        "metadata": metadata,
-        "spec": {"user": username, "tokenHash": token_hash(token), "expiresAt": expires_at},
-    })
+    );
+    invitation.metadata = ObjectMeta {
+        name: Some(name.to_owned()),
+        namespace: Some(namespace.to_owned()),
+        labels: Some(labels),
+        annotations: Some(BTreeMap::from([(
+            EXPIRES_AT_ANNOTATION.to_owned(),
+            expires_at.to_string(),
+        )])),
+        owner_references: user.uid.clone().map(|uid| {
+            vec![OwnerReference {
+                api_version: API_VERSION.to_owned(),
+                kind: "User".to_owned(),
+                name: username,
+                uid,
+                ..OwnerReference::default()
+            }]
+        }),
+        ..ObjectMeta::default()
+    };
+    invitation
 }
 
-/// Makes an invitation for the `User` `user` (as read, with its `uid`) lasting `seconds` from
-/// `now`, and returns its link.
-pub(crate) async fn issue(
-    cluster: &dyn Cluster,
+/// An `Invitation` and the token whose hash it holds.
+pub(crate) struct MadeInvitation {
+    pub(crate) invitation: Invitation,
+    pub(crate) token: String,
+    pub(crate) expires_at: Timestamp,
+}
+
+/// A new invitation, with a random name and token, for the `User` `user` (its `uid` is the
+/// owner's), lasting `seconds` from `now`.
+pub(crate) fn made_invitation(
     namespace: &str,
-    issuer: &str,
-    user: &Value,
+    user: &ObjectMeta,
     now: Timestamp,
     seconds: i64,
-) -> Result<(String, String, i64), ApiError> {
+) -> Result<MadeInvitation, ApiError> {
     let suffix = random::<8>().map_err(|_random| {
         ApiError::from(Problem::new(
             Kind::Internal,
             "Zeabur could not make a random name.",
         ))
     })?;
-    let name = format!("inv-{}", hex(&suffix));
+    let name = format!("inv-{}", hex::encode(suffix));
     let token = token(&name)?;
-    let expires_at = now.as_second().saturating_add(seconds);
-    let object = invitation(namespace, &name, user, &token, expires_at);
+    let expires_at = now
+        .checked_add(SignedDuration::from_secs(seconds))
+        .map_err(|_overflow| {
+            ApiError::from(Problem::new(
+                Kind::Internal,
+                "The link would expire past the last time Zeabur can represent.",
+            ))
+        })?;
+    Ok(MadeInvitation {
+        invitation: invitation(namespace, &name, user, &token, expires_at.as_second()),
+        token,
+        expires_at,
+    })
+}
+
+/// Makes an invitation for the `User` `user` (as read, with its `uid`) lasting `seconds` from
+/// `now`, and returns its link. Then it deletes the member's other invitations, so an older link
+/// stops working. Every request deletes the others only after its own invitation exists, so of
+/// two made at once the later sweep removes the other: never two links stay valid.
+pub(crate) async fn issue(
+    cluster: &dyn Cluster,
+    namespace: &str,
+    issuer: &str,
+    user: &User,
+    now: Timestamp,
+    seconds: i64,
+) -> Result<(String, String, Timestamp), ApiError> {
+    let made = made_invitation(namespace, &user.metadata, now, seconds)?;
+    let name = made.invitation.name().to_owned();
     send(
         cluster,
         IdentityKind::Invitation,
         namespace,
         &name,
-        WriteBody::Create(object),
+        WriteBody::Create(to_json(&made.invitation)?),
     )
     .await?;
-    Ok((link(issuer, &token), name, expires_at))
+    let username = user.name();
+    let all = read::<Invitation>(cluster, namespace, IdentityKind::Invitation)
+        .await
+        .map_err(|e| read_error(e, namespace, IdentityKind::Invitation))?;
+    if let Read::Objects(all) = all {
+        for earlier in all
+            .objects
+            .iter()
+            .filter(|i| i.spec.user == username && i.name() != name)
+        {
+            delete(cluster, IdentityKind::Invitation, namespace, earlier).await?;
+        }
+    }
+    Ok((link(issuer, &made.token), name, made.expires_at))
 }
 
-/// Reads `username`'s `User` as JSON, for its `uid`; `None` when there is none.
+/// Reads `username`'s `User`; `None` when there is none.
 pub(crate) async fn user_object(
     cluster: &dyn Cluster,
     namespace: &str,
     username: &str,
-) -> Result<Option<Value>, ApiError> {
+) -> Result<Option<User>, ApiError> {
     let resource = IdentityKind::User.resource();
     match cluster
         .get_object(&resource, Some(namespace), username)
         .await
     {
-        Ok(found) => Ok(found.and_then(|o| serde_json::to_value(o).ok())),
+        Ok(found) => Ok(found.and_then(|o| o.try_parse().ok())),
         Err(error) if error.code() == Some(404) => Ok(None),
         Err(error) => Err(read_problem(
             error,
@@ -352,19 +395,25 @@ mod tests {
 
     #[test]
     fn a_link_carries_its_token_in_the_fragment_and_only_the_hash_is_stored() {
-        let user = json!({"metadata": {"name": "ada", "uid": "u-1"}});
+        let user = ObjectMeta {
+            name: Some("ada".to_owned()),
+            uid: Some("u-1".to_owned()),
+            ..ObjectMeta::default()
+        };
         let token = token("inv-1").unwrap();
         let (name, secret) = token.split_once('.').unwrap();
         assert_eq!(name, "inv-1");
         assert_eq!(secret.len(), 43);
-        let object = invitation("zeabur-identity", "inv-1", &user, &token, 7200);
+        let object =
+            serde_json::to_value(invitation("zeabur-identity", "inv-1", &user, &token, 7200))
+                .unwrap();
         assert_eq!(object["spec"]["user"], "ada");
         assert_eq!(object["spec"]["expiresAt"], 7200);
         assert_eq!(object["metadata"]["labels"][USER_LABEL], "ada");
         assert_eq!(object["metadata"]["labels"][EXPIRY_BUCKET_LABEL], "2");
         assert_eq!(object["metadata"]["ownerReferences"][0]["uid"], "u-1");
         let hash = object["spec"]["tokenHash"].as_str().unwrap();
-        assert_eq!(hash, token_hash(&token));
+        assert_eq!(hash, zeabur_identity_api::token_hash(token.as_bytes()));
         assert!(!object.to_string().contains(secret));
         assert_eq!(
             link("https://id.example.com/", &token),
@@ -373,28 +422,19 @@ mod tests {
     }
 
     #[test]
-    fn the_token_hash_is_identitys_sha256() {
-        // printf 'abc' | sha256sum
-        assert_eq!(
-            token_hash("abc"),
-            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-    }
-
-    #[test]
     fn a_new_admin_is_an_admin_account_and_a_member_a_regular_one() {
-        let admin = new_user("ns", "cy", Some(" Cy "), true);
-        assert_eq!(admin["spec"]["groups"], json!([]));
+        let admin = serde_json::to_value(new_user("ns", "cy", Some(" Cy "), true)).unwrap();
+        assert_eq!(admin["spec"].get("groups"), None);
         assert_eq!(admin["spec"]["accountType"], "Admin");
         assert_eq!(admin["spec"]["displayName"], "Cy");
-        let member = new_user("ns", "cy", None, false);
-        assert_eq!(member["spec"]["groups"], json!([]));
+        let member = serde_json::to_value(new_user("ns", "cy", None, false)).unwrap();
+        assert_eq!(member["spec"].get("groups"), None);
         assert_eq!(member["spec"]["accountType"], "Regular");
     }
 
     #[test]
     fn the_admin_role_changes_only_the_account_type() {
-        let user: Object<UserSpec> = serde_json::from_value(json!({
+        let user: User = serde_json::from_value(json!({
             "metadata": {"name": "bob", "uid": "u", "resourceVersion": "7"},
             "spec": {"username": "bob", "groups": ["dev"]}
         }))
@@ -404,5 +444,42 @@ mod tests {
         assert_eq!(patch[2]["path"], "/spec/accountType");
         assert_eq!(patch[2]["value"], "Admin");
         assert_eq!(admin_patch(&user, false), None);
+    }
+
+    /// Zeabur reads and writes Zeabur Identity's objects with `zeabur-identity-api` at the
+    /// release its chart installs.
+    #[test]
+    fn identity_api_matches_the_chart() {
+        #[derive(serde::Deserialize)]
+        struct Chart {
+            dependencies: Vec<Dependency>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Dependency {
+            name: String,
+            version: String,
+        }
+        let lock = include_str!("../../../../Cargo.lock");
+        let chart: Chart =
+            serde_saphyr::from_str(include_str!("../../../../deploy/chart/zeabur/Chart.yaml"))
+                .unwrap();
+        let chart = chart
+            .dependencies
+            .into_iter()
+            .find(|d| d.name == "identity")
+            .map(|d| format!("v{}", d.version));
+        let tag = lock
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("source = \"git+https://github.com/zeabur-oss/identity?tag=")
+            })
+            .and_then(|rest| rest.split_once('#'))
+            .map(|(tag, _)| tag);
+        assert_eq!(
+            tag,
+            chart.as_deref(),
+            "move zeabur-identity-api in Cargo.toml and the identity dependency in \
+             deploy/chart/zeabur/Chart.yaml together"
+        );
     }
 }

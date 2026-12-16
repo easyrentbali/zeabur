@@ -1,6 +1,8 @@
 //! A project's databases of MOCO, mariadb-operator and the Dragonfly Operator: their backup Jobs,
 //! Dragonfly's master, and exporting a dump: refused without `pods/exec`, a failed dump as a
-//! problem, and MOCO's password kept out of the command.
+//! problem, and MOCO's password kept out of the command. A `MongoDBCommunity` of MongoDB
+//! Controllers for Kubernetes is unmanaged, and a refused read of it is named. A database is in
+//! the group its labels name, and the projects list counts it as a service.
 
 #[cfg(test)]
 mod tests {
@@ -11,29 +13,81 @@ mod tests {
     use http_body_util::BodyExt as _;
     use serde_json::{Value, json};
     use tower::ServiceExt as _;
+    use zeabur_api::views::ProjectList;
+    use zeabur_kube::k8s_openapi::api::apps::v1::{Deployment, ReplicaSet};
     use zeabur_kube::k8s_openapi::api::core::v1::Pod;
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{DynamicObject, NamespaceObjects, ServedResource};
+    use zeabur_telemetry::Feature;
 
     use crate::common::{app, send};
+    use crate::support::{TestApi, recorder, taken};
 
     const PASSWORD: &str = "writable-password-3f9a";
+
+    const MYSQL: (&str, &str, &str) = ("moco.cybozu.com/v1beta2", "MySQLCluster", "mysql");
+    const MARIA: (&str, &str, &str) = ("k8s.mariadb.com/v1alpha1", "MariaDB", "maria");
+    const CACHE: (&str, &str, &str) = ("dragonflydb.io/v1alpha1", "Dragonfly", "cache");
+    const EVENTS: (&str, &str, &str) = (
+        "mongodbcommunity.mongodb.com/v1",
+        "MongoDBCommunity",
+        "events",
+    );
+
+    const PROXY: (&str, &str, &str) = ("apps/v1", "Deployment", "maria-proxy");
+    const PROXY_SET: (&str, &str, &str) = ("apps/v1", "ReplicaSet", "maria-proxy-6d");
+
+    /// A `Deployment` or `ReplicaSet` called `name` that `owner` controls, with the uid `pod`
+    /// gives its owner.
+    fn owned<K: serde::de::DeserializeOwned>(
+        (api_version, kind, owner): (&str, &str, &str),
+        name: &str,
+    ) -> K {
+        serde_json::from_value(json!({
+            "metadata": {"name": name, "namespace": "shop", "uid": format!("uid-{name}"),
+                         "ownerReferences": [{"apiVersion": api_version, "kind": kind,
+                                              "name": owner, "uid": format!("uid-{owner}"),
+                                              "controller": true}]}
+        }))
+        .unwrap()
+    }
 
     fn object(value: Value) -> DynamicObject {
         serde_json::from_value(value).unwrap()
     }
 
-    fn pod(name: &str, labels: &Value) -> Pod {
+    /// A running pod that `owner`, a database object (`apiVersion`, `kind`, `name`), controls.
+    fn pod(name: &str, labels: &Value, (api_version, kind, owner): (&str, &str, &str)) -> Pod {
         serde_json::from_value(json!({
-            "metadata": {"name": name, "namespace": "shop", "labels": labels},
+            "metadata": {"name": name, "namespace": "shop", "labels": labels,
+                         "ownerReferences": [{"apiVersion": api_version, "kind": kind,
+                                              "name": owner, "uid": format!("uid-{owner}"),
+                                              "controller": true}]},
             "spec": {"containers": [{"name": "server", "image": "x"}]},
             "status": {"phase": "Running"}
         }))
         .unwrap()
     }
 
-    fn cluster() -> MemoryCluster {
-        let served = [
+    /// A `MongoDBCommunity` made outside Zeabur, running, with one user.
+    fn mongodb_community() -> DynamicObject {
+        object(json!({
+            "apiVersion": "mongodbcommunity.mongodb.com/v1", "kind": "MongoDBCommunity",
+            "metadata": {"name": "events", "namespace": "shop", "uid": "uid-events"},
+            "spec": {"members": 1, "type": "ReplicaSet", "version": "8.0.4",
+                     "security": {"authentication": {"modes": ["SCRAM"]}},
+                     "users": [{"name": "app", "db": "admin",
+                                "passwordSecretRef": {"name": "app-password"},
+                                "roles": [{"name": "readWrite", "db": "events"}],
+                                "scramCredentialsSecretName": "app"}]},
+            "status": {"phase": "Running", "version": "8.0.4", "mongoUri": "mongodb://x",
+                       "currentMongoDBMembers": 1, "currentStatefulSetReplicas": 1}
+        }))
+    }
+
+    /// The operators' resources this cluster serves.
+    fn served() -> Vec<ServedResource> {
+        [
             (
                 "moco.cybozu.com",
                 "v1beta2",
@@ -50,28 +104,38 @@ mod tests {
             ("k8s.mariadb.com", "v1alpha1", "backups", "Backup"),
             ("dragonflydb.io", "v1alpha1", "dragonflies", "Dragonfly"),
             ("batch", "v1", "jobs", "Job"),
+            (
+                "mongodbcommunity.mongodb.com",
+                "v1",
+                "mongodbcommunity",
+                "MongoDBCommunity",
+            ),
         ]
         .into_iter()
         .map(|(group, version, resource, kind)| {
             ServedResource::readable(group, version, resource, kind, true)
         })
-        .collect();
+        .collect()
+    }
+
+    fn cluster() -> MemoryCluster {
+        let served = served();
         let dynamic = vec![
             object(json!({
                 "apiVersion": "moco.cybozu.com/v1beta2", "kind": "MySQLCluster",
-                "metadata": {"name": "mysql", "namespace": "shop"},
+                "metadata": {"name": "mysql", "namespace": "shop", "uid": "uid-mysql"},
                 "spec": {"replicas": 1, "backupPolicyName": "mysql-backups",
                          "podTemplate": {"spec": {"containers": [{"name": "mysqld", "image": "m:8.4.10"}]}},
                          "volumeClaimTemplates": [{"metadata": {"name": "mysql-data"}, "spec": {}}]},
-                "status": {"conditions": [{"type": "Initialized", "status": "True"},
-                                          {"type": "Available", "status": "True"},
-                                          {"type": "Healthy", "status": "True"}],
+                "status": {"conditions": [{"type": "Initialized", "status": "True", "reason": "R", "message": "", "lastTransitionTime": "2026-10-20T00:00:00Z"},
+                                          {"type": "Available", "status": "True", "reason": "R", "message": "", "lastTransitionTime": "2026-10-20T00:00:00Z"},
+                                          {"type": "Healthy", "status": "True", "reason": "R", "message": "", "lastTransitionTime": "2026-10-20T00:00:00Z"}],
                            "currentPrimaryIndex": 0, "syncedReplicas": 1}
             })),
             object(json!({
                 "apiVersion": "moco.cybozu.com/v1beta2", "kind": "BackupPolicy",
                 "metadata": {"name": "mysql-backups", "namespace": "shop"},
-                "spec": {"schedule": "0 3 * * *", "jobConfig": {"bucketConfig": {"bucketName": "b"}}}
+                "spec": {"schedule": "0 3 * * *", "jobConfig": {"serviceAccountName": "b", "workVolume": {"emptyDir": {}}, "bucketConfig": {"bucketName": "b"}}}
             })),
             object(json!({
                 "apiVersion": "batch/v1", "kind": "Job",
@@ -82,37 +146,44 @@ mod tests {
             })),
             object(json!({
                 "apiVersion": "k8s.mariadb.com/v1alpha1", "kind": "MariaDB",
-                "metadata": {"name": "maria", "namespace": "shop"},
+                "metadata": {"name": "maria", "namespace": "shop", "uid": "uid-maria"},
                 "spec": {"image": "mariadb:11.8.3"},
-                "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+                "status": {"conditions": [{"type": "Ready", "status": "True", "reason": "R", "message": "", "lastTransitionTime": "2026-10-20T00:00:00Z"}]}
             })),
             object(json!({
                 "apiVersion": "dragonflydb.io/v1alpha1", "kind": "Dragonfly",
-                "metadata": {"name": "cache", "namespace": "shop"},
+                "metadata": {"name": "cache", "namespace": "shop", "uid": "uid-cache"},
                 "spec": {"replicas": 2},
                 "status": {"phase": "Ready"}
             })),
+            mongodb_community(),
         ];
         let pods = vec![
             pod(
                 "moco-mysql-0",
                 &json!({"app.kubernetes.io/name": "mysql",
                 "app.kubernetes.io/instance": "mysql", "app.kubernetes.io/created-by": "moco"}),
+                MYSQL,
             ),
             pod(
                 "maria-0",
                 &json!({"app.kubernetes.io/name": "mariadb",
                 "app.kubernetes.io/instance": "maria"}),
+                MARIA,
             ),
             pod(
                 "cache-0",
                 &json!({"app.kubernetes.io/name": "dragonfly",
                 "app": "cache", "app.kubernetes.io/part-of": "cache", "role": "replica"}),
+                CACHE,
             ),
+            pod("events-0", &json!({"app": "events-svc"}), EVENTS),
+            pod("maria-proxy-6d-x", &json!({}), PROXY_SET),
             pod(
                 "cache-1",
                 &json!({"app.kubernetes.io/name": "dragonfly",
                 "app": "cache", "app.kubernetes.io/part-of": "cache", "role": "master"}),
+                CACHE,
             ),
         ];
         MemoryCluster::new(State {
@@ -122,9 +193,14 @@ mod tests {
                 "shop".to_owned(),
                 NamespaceObjects {
                     namespace: "shop".to_owned(),
+                    deployments: vec![owned::<Deployment>(MARIA, "maria-proxy")],
                     pods,
                     ..NamespaceObjects::default()
                 },
+            )]),
+            replica_sets: BTreeMap::from([(
+                "shop".to_owned(),
+                vec![owned::<ReplicaSet>(PROXY, "maria-proxy-6d")],
             )]),
             secret_values: BTreeMap::from([(
                 "shop/moco-mysql".to_owned(),
@@ -143,33 +219,347 @@ mod tests {
             .unwrap()
     }
 
+    /// A project with one ready Dragonfly in the `shop` application.
+    fn database_only() -> MemoryCluster {
+        MemoryCluster::new(State {
+            namespaces: vec![
+                serde_json::from_value(json!({"metadata": {"name": "shop",
+                    "labels": {"zeabur.com/project": "true"}}}))
+                .unwrap(),
+            ],
+            served: served(),
+            dynamic: vec![object(json!({
+                "apiVersion": "dragonflydb.io/v1alpha1", "kind": "Dragonfly",
+                "metadata": {"name": "cache", "namespace": "shop", "uid": "uid-cache",
+                             "labels": {"app.kubernetes.io/part-of": "shop"}},
+                "spec": {"replicas": 1},
+                "status": {"phase": "Ready"}
+            }))],
+            objects: BTreeMap::from([(
+                "shop".to_owned(),
+                NamespaceObjects {
+                    stateful_sets: vec![
+                        serde_json::from_value(json!({
+                            "metadata": {"name": "cache", "namespace": "shop", "uid": "sts-cache",
+                                "ownerReferences": [{"apiVersion": "dragonflydb.io/v1alpha1",
+                                    "kind": "Dragonfly", "name": "cache", "uid": "uid-cache",
+                                    "controller": true}]},
+                            "spec": {"serviceName": "cache",
+                                "selector": {"matchLabels": {"app": "cache"}},
+                                "template": {"metadata": {"labels": {"app": "cache"}},
+                                    "spec": {"containers": [{"name": "dragonfly",
+                                        "image": "docker.dragonflydb.io/dragonflydb/dragonfly"}]}}}
+                        }))
+                        .unwrap(),
+                    ],
+                    pods: vec![
+                        serde_json::from_value(json!({
+                            "metadata": {"name": "cache-0", "namespace": "shop",
+                                "labels": {"app": "cache"},
+                                "ownerReferences": [{"apiVersion": "apps/v1",
+                                    "kind": "StatefulSet", "name": "cache", "uid": "sts-cache",
+                                    "controller": true}]},
+                            "spec": {"containers": [{"name": "dragonfly", "image": "dragonfly"}]},
+                            "status": {"phase": "Running", "containerStatuses": [{
+                                "name": "dragonfly", "image": "dragonfly", "imageID": "",
+                                "ready": true, "restartCount": 3, "state": {"running": {}}
+                            }]}
+                        }))
+                        .unwrap(),
+                    ],
+                    ..NamespaceObjects::default()
+                },
+            )]),
+            ..State::default()
+        })
+    }
+
+    /// The Dragonfly's own StatefulSet counts as the database, not as a second service.
+    #[tokio::test]
+    async fn the_projects_list_counts_a_database_as_a_service() {
+        let app = app(&database_only());
+        let (status, list) = send(&app, "GET", "/api/v1/projects", None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(
+            list["items"][0]["health"],
+            json!({"services": 1, "healthy": 1, "progressing": 0, "warning": 0, "failing": 0, "worst": "ok"})
+        );
+    }
+
+    #[tokio::test]
+    async fn the_projects_list_preserves_database_pod_restarts() {
+        let app = app(&database_only());
+        let (status, list) = send(&app, "GET", "/api/v1/projects", None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let list: ProjectList = serde_json::from_value(list).unwrap();
+        let shop = list.items.iter().find(|item| item.name == "shop").unwrap();
+        let restarts: i32 = shop
+            .services
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|s| s.restarts)
+            .sum();
+        assert_eq!(restarts, 3);
+    }
+
+    #[tokio::test]
+    async fn a_database_is_in_the_group_its_labels_name() {
+        let grouped = app(&database_only());
+        let (_, answer) = send(&grouped, "GET", "/api/v1/projects/shop/databases", None).await;
+        assert_eq!(named(&answer, "cache")["group"], "shop");
+        let (_, answer) = send(
+            &app(&cluster()),
+            "GET",
+            "/api/v1/projects/shop/databases",
+            None,
+        )
+        .await;
+        assert!(
+            named(&answer, "cache").get("group").is_none(),
+            "no group label"
+        );
+    }
+
     #[tokio::test]
     async fn the_new_engines_with_their_backup_jobs_and_members() {
         let app = app(&cluster());
         let (status, answer) = send(&app, "GET", "/api/v1/projects/shop/databases", None).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
-        let engines: Vec<(&str, &str)> = answer["operators"]
+        let engines: Vec<(&str, &str, Option<&str>)> = answer["operators"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|o| (o["engine"].as_str().unwrap(), o["state"].as_str().unwrap()))
+            .map(|o| {
+                (
+                    o["module"].as_str().unwrap(),
+                    crate::read_error(o),
+                    o["component"]["id"].as_str(),
+                )
+            })
             .collect();
         assert_eq!(
             engines,
             [
-                ("postgresql", "not-installed"),
-                ("mongodb", "not-installed"),
-                ("mysql", "installed"),
-                ("mariadb", "installed"),
-                ("dragonfly", "installed")
+                ("cloudnative-pg", "NotFound", Some("cloudnative-pg")),
+                (
+                    "percona-server-mongodb",
+                    "NotFound",
+                    Some("percona-mongodb")
+                ),
+                ("mongodb-kubernetes", "", None),
+                ("moco", "", Some("moco")),
+                ("mariadb-operator", "", Some("mariadb-operator")),
+                ("dragonfly-operator", "", Some("dragonfly-operator"))
             ]
         );
         let mysql = named(&answer, "mysql");
         assert_eq!(mysql["backups"]["runs"][0]["name"], "moco-backup-mysql-1");
         assert_eq!(mysql["pods"][0]["name"], "moco-mysql-0");
-        assert_eq!(named(&answer, "maria")["pods"][0]["name"], "maria-0");
+        let maria: Vec<&str> = named(&answer, "maria")["pods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|pod| pod["name"].as_str())
+            .collect();
+        assert_eq!(maria, ["maria-0", "maria-proxy-6d-x"]);
         assert_eq!(named(&answer, "cache")["primary"], "cache-1");
+        for database in answer["items"].as_array().unwrap() {
+            assert_eq!(
+                format!(
+                    "{}/{}",
+                    database["apiGroup"].as_str().unwrap(),
+                    database["apiGroupVersion"].as_str().unwrap()
+                ),
+                database["apiVersion"],
+                "{database}"
+            );
+        }
+        assert_eq!(mysql["apiGroup"], "moco.cybozu.com");
+        assert_eq!(mysql["apiGroupVersion"], "v1beta2");
         assert!(!answer.to_string().contains(PASSWORD));
+    }
+
+    #[tokio::test]
+    async fn a_mongodb_community_is_unmanaged_with_its_members_and_first_user() {
+        let app = app(&cluster());
+        let (_, answer) = send(&app, "GET", "/api/v1/projects/shop/databases", None).await;
+        let operator = answer["operators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["module"] == "mongodb-kubernetes")
+            .unwrap();
+        assert_eq!(operator["unmanaged"], true);
+        let events = named(&answer, "events");
+        assert_eq!(events["engine"], "mongodb");
+        assert_eq!(events["unmanaged"], true);
+        assert_eq!(events["status"], json!({"health": "ok", "word": "ready"}));
+        assert_eq!(events["readiness"], Value::Null);
+        assert_eq!(events["pods"][0]["name"], "events-0");
+        assert_eq!(events["connection"]["host"], "events-svc.shop.svc");
+        assert_eq!(events["connection"]["secretName"], "events-admin-app");
+        assert!(named(&answer, "mysql").get("unmanaged").is_none());
+    }
+
+    /// A refused read of the backup Jobs leaves the databases listed, and says their backups
+    /// could not be read.
+    #[tokio::test]
+    async fn refused_backup_jobs_leave_the_databases_and_mark_their_backups() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.forbidden_in_namespaces.insert("jobs.batch".to_owned());
+        });
+        let (status, answer) = send(
+            &app(&cluster),
+            "GET",
+            "/api/v1/projects/shop/databases",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let moco = answer["operators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["module"] == "moco")
+            .unwrap();
+        assert_eq!(crate::read_error(moco), "");
+        assert_eq!(moco["backupsError"]["reason"], "Forbidden");
+        let mysql = named(&answer, "mysql");
+        assert_eq!(mysql["backups"]["runs"], json!([]));
+        assert_eq!(
+            mysql["backups"]["schedules"][0]["name"],
+            "shop/mysql-backups"
+        );
+        assert!(
+            answer["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["details"]["kind"] == "jobs"),
+            "{answer}"
+        );
+    }
+
+    /// Every database a backup tool covers has a row in the project's backups with its own
+    /// state and backups, whichever engine runs it. A database Zeabur does not back up has none.
+    #[tokio::test]
+    async fn the_projects_backups_give_each_engines_database_its_own_state_and_points() {
+        let app = app(&cluster());
+        let (status, backups) = send(&app, "GET", "/api/v1/projects/shop/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{backups}");
+        let row = |name: &str| {
+            backups["coverage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["target"]["kind"] == "database" && c["target"]["name"] == name)
+        };
+        let mysql = row("mysql").expect("MOCO's database has a row");
+        assert_eq!(mysql["target"]["engine"], "mysql");
+        assert_eq!(mysql["state"], "ok");
+        assert_eq!(mysql["scheduledBy"], json!(["moco:shop/mysql-backups"]));
+        assert_eq!(mysql["points"][0]["name"], "moco-backup-mysql-1");
+        let maria = row("maria").expect("mariadb-operator's database has a row");
+        assert_eq!(maria["target"]["engine"], "mariadb");
+        assert_eq!(maria["state"], "unscheduled");
+        assert_eq!(maria["points"], json!([]));
+        assert!(row("cache").is_none(), "Dragonfly has no backups");
+        assert!(row("events").is_none(), "an unmanaged database has none");
+        assert_eq!(
+            backups["unscheduled"],
+            json!([]),
+            "the rule for a database without a backup is CloudNativePG's"
+        );
+    }
+
+    /// Databases of two engines may share a name: each keeps its own state and backups.
+    #[tokio::test]
+    async fn same_named_databases_of_two_engines_have_their_own_rows() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.dynamic.push(object(json!({
+                "apiVersion": "k8s.mariadb.com/v1alpha1", "kind": "MariaDB",
+                "metadata": {"name": "mysql", "namespace": "shop", "uid": "uid-maria-mysql"},
+                "spec": {"image": "mariadb:11.8.3"},
+                "status": {"conditions": [{"type": "Ready", "status": "True", "reason": "R", "message": "", "lastTransitionTime": "2026-10-20T00:00:00Z"}]}
+            })));
+        });
+        let (status, backups) =
+            send(&app(&cluster), "GET", "/api/v1/projects/shop/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{backups}");
+        let rows: Vec<&Value> = backups["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["target"]["kind"] == "database" && c["target"]["name"] == "mysql")
+            .collect();
+        let by = |engine: &str| rows.iter().find(|c| c["target"]["engine"] == engine);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let moco = by("mysql").expect("MOCO's row");
+        assert_eq!(moco["state"], "ok");
+        assert_eq!(moco["points"][0]["name"], "moco-backup-mysql-1");
+        let maria = by("mariadb").expect("MariaDB's row");
+        assert_eq!(maria["state"], "unscheduled");
+        assert_eq!(maria["points"], json!([]));
+    }
+
+    /// With the backup Jobs refused, a database's backups are not known: its state is unknown,
+    /// and not "waiting" for a first backup it may already have.
+    #[tokio::test]
+    async fn refused_backup_jobs_make_the_databases_state_unknown() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.forbidden_in_namespaces.insert("jobs.batch".to_owned());
+        });
+        let (_, backups) = send(&app(&cluster), "GET", "/api/v1/projects/shop/backups", None).await;
+        let mysql = backups["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["target"]["name"] == "mysql")
+            .unwrap();
+        assert_eq!(mysql["state"], "unknown", "{mysql}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_read_of_mongodb_community_is_named_not_left_out() {
+        let cluster = cluster();
+        cluster.update(|s| {
+            s.forbidden_in_namespaces
+                .insert("mongodbcommunity.mongodbcommunity.mongodb.com".to_owned());
+        });
+        let (status, answer) = send(
+            &app(&cluster),
+            "GET",
+            "/api/v1/projects/shop/databases",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let operator = answer["operators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["module"] == "mongodb-kubernetes")
+            .unwrap();
+        assert_eq!(crate::read_error(operator), "Forbidden");
+        assert!(
+            answer["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["details"]["kind"] == "mongodbcommunity"),
+            "{answer}"
+        );
+        assert!(
+            answer["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["name"] != "events")
+        );
     }
 
     async fn export(
@@ -216,8 +606,26 @@ mod tests {
         let app = app(&cluster());
         assert_eq!(
             export(&app, "dragonfly/cache").await.0,
-            StatusCode::NOT_FOUND
+            StatusCode::CONFLICT
         );
+        assert_eq!(export(&app, "redis/cache").await.0, StatusCode::BAD_REQUEST);
         assert_eq!(export(&app, "mysql/missing").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_dump_that_finishes_is_sent_and_one_that_fails_is_not() {
+        let cluster = cluster();
+        let (used, seen) = recorder();
+        let app = TestApi::new(&cluster).with_used(used).router();
+        assert_eq!(export(&app, "mysql/mysql").await.0, StatusCode::CONFLICT);
+        assert_eq!(taken(&seen), Vec::<Feature>::new());
+        cluster.update(|s| {
+            s.stream_output
+                .insert("shop/maria-0".to_owned(), b"-- dump".to_vec());
+        });
+        let (status, body, _) = export(&app, "mariadb/maria").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, b"-- dump");
+        assert_eq!(taken(&seen), [Feature::DatabaseExported]);
     }
 }

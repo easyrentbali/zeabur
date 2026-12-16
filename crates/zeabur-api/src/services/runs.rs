@@ -3,18 +3,18 @@
 //! The Jobs come from the project read the document already makes, so the list costs no other
 //! request. The CronJob's history limits keep it short; the newest 50 are sent.
 
-use axum::Json;
-use axum::extract::Path;
+use axum::extract::State;
 use serde::Serialize;
 use utoipa::ToSchema;
-use zeabur_core::problem::{MEDIA_TYPE as PROBLEM, Problem};
 use zeabur_kube::k8s_openapi::api::batch::v1::Job;
 use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use zeabur_model::WorkloadKind;
+use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_model::adapters::controller_of;
+use zeabur_model::{Health, WorkloadKind};
 
-use crate::error::ApiError;
-use crate::handlers::Person;
+use crate::error::{ApiError, Problems};
+use crate::extract::{Json, Path};
+use crate::handlers::{AppState, Person};
 use crate::projects::not_found;
 
 const LIMIT: usize = 50;
@@ -31,6 +31,16 @@ pub enum RunStatus {
     Failed,
 }
 
+impl RunStatus {
+    const fn health(self) -> Health {
+        match self {
+            Self::Failed => Health::Fail,
+            Self::Running => Health::Ok,
+            Self::Succeeded => Health::Idle,
+        }
+    }
+}
+
 /// One run of a CronJob.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -39,14 +49,16 @@ pub struct TaskRun {
     pub name: String,
     /// How it stands.
     pub status: RunStatus,
+    /// Its status dot: a failed run fails, a running one is fine, a finished one is idle.
+    pub health: Health,
     /// Someone started it by hand (`cronjob.kubernetes.io/instantiate: manual`).
     pub manual: bool,
-    /// When it started, in RFC 3339.
+    /// When it started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started: Option<String>,
-    /// When it ended, in RFC 3339.
+    pub started_at: Option<Timestamp>,
+    /// When it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished: Option<String>,
+    pub finished_at: Option<Timestamp>,
     /// Its pods, newest last, for their logs.
     pub pods: Vec<String>,
 }
@@ -64,18 +76,19 @@ pub struct TaskRuns {
 /// A CronJob's runs, newest first.
 #[utoipa::path(get, path = "/api/v1/projects/{project}/services/{kind}/{name}/runs", tag = "services",
     operation_id = "listTaskRuns",
-    params(("project" = String, Path),
+    params(("project" = crate::rules::ProjectName, Path),
            ("kind" = String, Path, description = "cronjob; any case"),
            ("name" = String, Path)),
-    responses((status = 200, body = TaskRuns), (status = 404, body = Problem, content_type = PROBLEM)))]
+    responses((status = 200, body = TaskRuns), Problems<404>))]
 pub(crate) async fn runs(
+    State(state): State<AppState>,
     Person(cluster): Person,
     Path((project, kind, name)): Path<(String, String, String)>,
 ) -> Result<Json<TaskRuns>, ApiError> {
     if WorkloadKind::parse(&kind) != Some(WorkloadKind::CronJob) {
         return Err(not_found(&project, &kind, &name));
     }
-    let read = crate::projects::read(cluster.as_ref(), &project).await?;
+    let read = crate::projects::read(cluster.as_ref(), &project, (state.clock)()).await?;
     if !read
         .snapshot
         .cron_jobs
@@ -135,18 +148,15 @@ fn run(job: &Job, pods: &[zeabur_kube::k8s_openapi::api::core::v1::Pod]) -> Task
     TaskRun {
         name,
         status: state,
+        health: state.health(),
         manual: job
             .metadata
             .annotations
             .as_ref()
             .and_then(|a| a.get("cronjob.kubernetes.io/instantiate"))
             .is_some_and(|v| v == "manual"),
-        started: status
-            .and_then(|s| s.start_time.as_ref())
-            .map(|t| t.0.to_string()),
-        finished: status
-            .and_then(|s| s.completion_time.as_ref())
-            .map(|t| t.0.to_string()),
+        started_at: status.and_then(|s| s.start_time.as_ref()).map(|t| t.0),
+        finished_at: status.and_then(|s| s.completion_time.as_ref()).map(|t| t.0),
         pods: owned
             .into_iter()
             .filter_map(|p| p.metadata.name.clone())
@@ -185,6 +195,7 @@ mod tests {
             &[pod("nightly-1-a", "nightly-1"), pod("other", "nightly-2")],
         );
         assert_eq!(run.status, RunStatus::Failed);
+        assert_eq!(run.health, Health::Fail);
         assert!(run.manual);
         assert_eq!(run.pods, vec!["nightly-1-a"]);
     }

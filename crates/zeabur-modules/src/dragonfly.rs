@@ -1,5 +1,4 @@
-//! The Dragonfly Operator: Redis-compatible stores from `Dragonfly` objects, and their snapshots
-//! [df-api].
+//! The Dragonfly Operator: Redis-compatible stores from `Dragonfly` objects [df-api].
 //!
 //! # As a database
 //!
@@ -10,28 +9,30 @@
 //! `RollingUpdate` or `ResourcesCreated` [df-api]. `spec.authentication.passwordFromSecret` names
 //! the password.
 //!
-//! # Backups
+//! # No backups
 //!
-//! Dragonfly writes snapshots to `spec.snapshot.dir` on the `spec.snapshot.cron` schedule, and on
-//! shutdown. At start it loads the newest snapshot there. A directory `s3://bucket/path` puts
-//! snapshots in a bucket. A snapshot is a file, not an object, so there are no runs to show
-//! [df-backups].
-//!
-//! The Dragonfly server is under the Business Source License 1.1; the operator is Apache-2.0.
+//! Dragonfly writes snapshots to `spec.snapshot.dir` and loads the newest one at start. That
+//! folder is where the store persists, not a separate copy, so Zeabur shows no backups for it.
 //!
 //! [df-api]: https://github.com/dragonflydb/dragonfly-operator/blob/v1.7.1/api/v1alpha1/dragonfly_types.go
-//! [df-backups]: https://www.dragonflydb.io/docs/managing-dragonfly/backups
 
-use serde_json::Value;
+pub mod crd;
+pub mod writes;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "a module reads any kind through the generic list path"
+)]
 use zeabur_kube::DynamicObject;
 
-use crate::backups::{Schedule, Target, TargetKind};
-use crate::databases::{self, AppUser, Backups, Connection, Database, Engine, State, Store};
-use crate::{Module, Read, text};
+use self::crd::{Dragonfly, Phase};
+use crate::databases::{self, AppUser, Backups, Connection, Database, Engine, State};
+use crate::{Module, NotReadable, Read, filled, try_parsed, wire_name};
 
 /// The module.
 pub static MODULE: Module = Module {
     id: "dragonfly-operator",
+    component: Some("dragonfly-operator"),
     capability: "redis",
     reads: &[STORES],
     http: &[],
@@ -45,92 +46,63 @@ pub const STORES: Read = Read {
     kind: "Dragonfly",
 };
 
-fn state(phase: Option<&str>, members: i64) -> State {
+/// A store with no status yet has not been seen by the operator: it is starting.
+const fn state(phase: Option<&Phase>, members: i64) -> State {
     match phase {
-        Some("Ready") => databases::by_members(members, members),
-        Some("Configuring" | "RollingUpdate" | "ResourcesCreated") => State::Progressing,
-        Some("NotReady") => State::Degraded,
-        Some(_) | None => State::Unknown,
+        Some(Phase::Ready) => databases::by_members(members, members),
+        None | Some(Phase::Configuring | Phase::RollingUpdate | Phase::ResourcesCreated) => {
+            State::Progressing
+        }
+        Some(Phase::NotReady) => State::Degraded,
+        Some(Phase::Other(_)) => State::Unknown,
     }
 }
 
-/// The value of `--<flag>=` in `spec.args`.
-fn arg(store: &DynamicObject, flag: &str) -> Option<String> {
-    let prefix = format!("--{flag}=");
-    store
-        .data
-        .pointer("/spec/args")?
-        .as_array()?
-        .iter()
-        .filter_map(Value::as_str)
-        .find_map(|a| a.strip_prefix(&prefix))
-        .map(str::to_owned)
-}
-
-fn backups_of(namespace: &str, store: &DynamicObject, name: &str) -> Backups {
-    let Some(dir) = text(store, "/spec/snapshot/dir").filter(|d| d.starts_with("s3://")) else {
-        return Backups::default();
-    };
-    let secret = store
-        .data
-        .pointer("/spec/env")
-        .and_then(Value::as_array)
-        .and_then(|all| all.iter().find(|e| e["name"] == "AWS_SECRET_ACCESS_KEY"))
-        .and_then(|e| e.pointer("/valueFrom/secretKeyRef/name"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let https = arg(store, "s3_use_https").is_none_or(|v| v != "false");
-    let schedules = text(store, "/spec/snapshot/cron")
-        .map(|cron| Schedule {
-            name: format!("{namespace}/{name}"),
-            provider: MODULE.id.to_owned(),
-            cron,
-            paused: false,
-            targets: vec![Target {
-                kind: TargetKind::Database,
-                name: name.to_owned(),
-            }],
-            note: None,
-            ..Schedule::default()
-        })
-        .into_iter()
-        .collect();
-    Backups {
-        store: Some(Store {
-            name: name.to_owned(),
-            destination: Some(dir),
-            endpoint: arg(store, "s3_endpoint")
-                .map(|host| format!("{}://{host}", if https { "https" } else { "http" })),
-            secret,
-            region: None,
-            retention: None,
-            in_use: true,
-        }),
-        schedules,
-        runs: Vec::new(),
-        ready: false,
-        recovery_window: None,
-    }
-}
-
-/// One `Dragonfly` as a database, with where its snapshots go.
-#[must_use]
-pub fn database(namespace: &str, store: &DynamicObject) -> Database {
+/// One `Dragonfly` as a database.
+///
+/// A store with no status yet is starting.
+///
+/// Edge: takes an object of the generic list ([`crate::Reading::Objects`]) and reads it as its
+/// kind, so one that does not read is named.
+///
+/// # Errors
+///
+/// When the object does not read as its kind: a missing `spec`, a field of
+/// another shape than the CRD gives.
+#[expect(
+    clippy::disallowed_types,
+    reason = "takes an object of the generic list (`crate::Reading::Objects`) and reads it as its kind"
+)]
+pub fn database(namespace: &str, store: &DynamicObject) -> Result<Database, NotReadable> {
     let name = store.metadata.name.clone().unwrap_or_default();
-    let members = databases::int(store, "/spec/replicas").unwrap_or(1);
-    let phase = text(store, "/status/phase");
-    let state = state(phase.as_deref(), members);
-    let image = text(store, "/spec/image");
-    let claim = store
-        .data
-        .pointer("/spec/snapshot/persistentVolumeClaimSpec");
+    let parsed = try_parsed::<Dragonfly>(store)?;
+    let spec = &parsed.spec;
+    let members = spec.replicas;
+    let phase = parsed.status.as_ref().and_then(|s| s.phase.as_ref());
+    let state = state(phase, members);
+    let image = filled(spec.image.as_ref());
+    let claim = spec
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.persistent_volume_claim_spec.as_ref());
+    let secret = spec
+        .authentication
+        .as_ref()
+        .and_then(|a| a.password_from_secret.as_ref())
+        .filter(|s| !s.name.is_empty());
     let password = (
-        text(store, "/spec/authentication/passwordFromSecret/name"),
-        text(store, "/spec/authentication/passwordFromSecret/key")
-            .unwrap_or_else(|| "password".to_owned()),
+        secret.map(|s| s.name.clone()),
+        secret.map_or_else(|| "password".to_owned(), |s| s.key.clone()),
     );
-    Database {
-        origin: zeabur_model::Origin::complete(
+    let storage = claim
+        .and_then(|c| c.resources.as_ref())
+        .and_then(|r| r.requests.as_ref())
+        .and_then(|r| r.get("storage"))
+        .and_then(databases::quantity);
+    let storage_class = claim.and_then(|c| filled(c.storage_class_name.as_ref()));
+    Ok(Database {
+        group: None,
+        origin: zeabur_model::ObjectReference::complete(
             "dragonflydb.io/v1alpha1",
             "Dragonfly",
             Some(namespace),
@@ -138,11 +110,15 @@ pub fn database(namespace: &str, store: &DynamicObject) -> Database {
         ),
         engine: Engine::Dragonfly,
         provider: MODULE.id.to_owned(),
-        api_version: "dragonflydb.io/v1alpha1".to_owned(),
-        kind: "Dragonfly".to_owned(),
-        resource: "dragonflies".to_owned(),
+        api_version: format!("{}/{}", STORES.group, STORES.version),
+        api_group: STORES.group.to_owned(),
+        api_group_version: STORES.version.to_owned(),
+        kind: STORES.kind.to_owned(),
+        resource: STORES.resource.to_owned(),
         state,
-        phase,
+        readiness: None,
+        conditions: crate::conditions(store),
+        phase: phase.and_then(wire_name),
         message: None,
         members,
         ready: if state == State::Ready { members } else { 0 },
@@ -152,28 +128,16 @@ pub fn database(namespace: &str, store: &DynamicObject) -> Database {
             .and_then(databases::tag)
             .map(|t| t.trim_start_matches('v').to_owned()),
         image,
-        storage: claim
-            .and_then(|c| c.pointer("/resources/requests/storage"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        storage_class: claim
-            .and_then(|c| c.get("storageClassName"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        claims: if claim.is_some() {
-            (0..members.max(0))
-                .map(|i| format!("df-{name}-{i}"))
-                .collect()
-        } else {
-            Vec::new()
-        },
-        resources: store.data.pointer("/spec/resources").cloned(),
+        storage,
+        storage_class,
+        claims: Vec::new(),
+        resources: spec.resources.clone(),
         connection: Connection {
             host: format!("{name}.{namespace}.svc"),
             port: 6379,
             database: None,
             username: None,
-            secret: password.0.clone().unwrap_or_default(),
+            secret_name: password.0.clone().unwrap_or_default(),
             username_key: None,
             password_key: password.1.clone(),
             options: None,
@@ -181,63 +145,52 @@ pub fn database(namespace: &str, store: &DynamicObject) -> Database {
         app: password.0.map(|secret| AppUser {
             username: "default".to_owned(),
             database: None,
-            secret,
+            secret_name: secret,
             password_key: password.1,
         }),
-        backups: backups_of(namespace, store, &name),
-        created: store
-            .metadata
-            .creation_timestamp
-            .as_ref()
-            .map(|t| t.0.to_string()),
+        backups: Backups::default(),
+        created_at: store.metadata.creation_timestamp.as_ref().map(|t| t.0),
         object: databases::written(store),
         pods: Vec::new(),
-        restored: databases::restored(store),
+        restored: databases::restored(&store.metadata),
+        unmanaged: false,
+        errors: Vec::new(),
         name,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     fn object(value: Value) -> DynamicObject {
         serde_json::from_value(value).unwrap()
     }
 
-    #[test]
-    fn its_pods_carry_the_operators_labels() {
-        let db = database(
-            "shop",
-            &object(serde_json::json!({
-                "apiVersion": "dragonflydb.io/v1alpha1", "kind": "Dragonfly",
-                "metadata": {"name": "cache", "namespace": "shop"}, "spec": {}
-            })),
-        );
-        let labels = |app: &str, name: &str| {
-            [
-                ("app", app),
-                ("app.kubernetes.io/name", name),
-                ("app.kubernetes.io/part-of", app),
-                ("role", "master"),
-            ]
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect()
-        };
-        assert!(db.is_member(&labels("cache", "dragonfly")));
-        assert!(!db.is_member(&labels("other", "dragonfly")));
-        assert!(!db.is_member(&labels("cache", "mariadb")));
+    fn store(spec: Value, status: Option<Value>) -> DynamicObject {
+        let mut store = json!({
+            "apiVersion": "dragonflydb.io/v1alpha1", "kind": "Dragonfly",
+            "metadata": {"name": "cache", "namespace": "shop"},
+        });
+        store["spec"] = spec;
+        if let Some(status) = status {
+            store["status"] = status;
+        }
+        object(store)
+    }
+
+    fn database(namespace: &str, store: &DynamicObject) -> Database {
+        super::database(namespace, store).unwrap()
     }
 
     #[test]
-    fn a_ready_store_with_snapshots_in_a_bucket() {
+    fn snapshots_in_a_bucket_are_not_backups() {
         let db = database(
             "shop",
-            &object(serde_json::json!({
-                "apiVersion": "dragonflydb.io/v1alpha1", "kind": "Dragonfly",
-                "metadata": {"name": "cache", "namespace": "shop"},
-                "spec": {
+            &store(
+                json!({
                     "replicas": 2,
                     "image": "docker.dragonflydb.io/dragonflydb/dragonfly:v1.34.1",
                     "args": ["--s3_endpoint=s3.example.com"],
@@ -245,38 +198,101 @@ mod tests {
                         "name": "cache-backups-s3", "key": "AWS_SECRET_ACCESS_KEY"}}}],
                     "authentication": {"passwordFromSecret": {"name": "cache-auth", "key": "password"}},
                     "snapshot": {"dir": "s3://b/cache", "cron": "0 3 * * *"}
-                },
-                "status": {"phase": "Ready"}
-            })),
+                }),
+                Some(json!({"phase": "Ready"})),
+            ),
         );
         assert_eq!((db.state, db.ready), (State::Ready, 2));
         assert_eq!(db.version.as_deref(), Some("1.34.1"));
-        assert_eq!(db.claims, Vec::<String>::new());
-        assert_eq!(db.connection.secret, "cache-auth");
-        let store = db.backups.store.unwrap();
-        assert_eq!(store.destination.as_deref(), Some("s3://b/cache"));
-        assert_eq!(store.endpoint.as_deref(), Some("https://s3.example.com"));
-        assert_eq!(store.secret.as_deref(), Some("cache-backups-s3"));
-        assert_eq!(db.backups.schedules[0].cron, "0 3 * * *");
+        assert_eq!(db.connection.secret_name, "cache-auth");
+        assert!(db.backups.store.is_none());
     }
 
     #[test]
     fn snapshots_on_a_volume_are_not_backups() {
         let db = database(
             "shop",
-            &object(serde_json::json!({
-                "apiVersion": "dragonflydb.io/v1alpha1", "kind": "Dragonfly",
-                "metadata": {"name": "cache", "namespace": "shop"},
-                "spec": {"snapshot": {"cron": "*/5 * * * *", "persistentVolumeClaimSpec": {
-                    "storageClassName": "local-path",
-                    "resources": {"requests": {"storage": "2Gi"}}}}},
-                "status": {"phase": "Configuring"}
-            })),
+            &store(
+                json!({"replicas": 1, "snapshot": {"cron": "*/5 * * * *",
+                    "persistentVolumeClaimSpec": {"storageClassName": "local-path",
+                        "resources": {"requests": {"storage": "2Gi"}}}}}),
+                Some(json!({"phase": "Configuring"})),
+            ),
         );
         assert_eq!(db.state, State::Progressing);
-        assert_eq!(db.claims, ["df-cache-0"]);
         assert_eq!(db.storage.as_deref(), Some("2Gi"));
         assert!(db.backups.store.is_none());
         assert_eq!(db.app, None);
+    }
+
+    #[test]
+    fn a_store_without_status_is_progressing_and_a_status_that_does_not_read_is_a_gap() {
+        let spec = json!({"replicas": 1});
+        let db = database("shop", &store(spec.clone(), None));
+        assert_eq!((db.state, db.phase), (State::Progressing, None));
+        for status in [json!("Ready"), json!({"phase": 3})] {
+            let error = super::database("shop", &store(spec.clone(), Some(status))).unwrap_err();
+            assert_eq!(error.name, "cache");
+        }
+    }
+
+    #[test]
+    fn a_store_that_does_not_read_is_an_error_for_that_object_alone() {
+        for spec in [
+            json!({"replicas": "two", "image": "docker.dragonflydb.io/dragonflydb/dragonfly:v1.34.1"}),
+            Value::Null,
+        ] {
+            let error =
+                super::database("shop", &store(spec, Some(json!({"phase": "Ready"})))).unwrap_err();
+            assert_eq!(
+                (error.kind.as_str(), error.name.as_str()),
+                ("Dragonfly", "cache")
+            );
+        }
+        let absent = object(json!({
+            "apiVersion": "dragonflydb.io/v1alpha1", "kind": "Dragonfly",
+            "metadata": {"name": "cache", "namespace": "shop"}
+        }));
+        assert!(super::database("shop", &absent).is_err());
+    }
+
+    #[test]
+    fn a_store_without_replicas_has_none() {
+        let db = database("shop", &store(json!({}), None));
+        assert_eq!(db.members, 0);
+    }
+
+    #[test]
+    fn a_newer_operator_with_extra_fields_and_a_new_phase_still_reads() {
+        let db = database(
+            "shop",
+            &store(
+                json!({"replicas": 1, "futureSpec": {"a": 1}, "snapshot": {"futureSnapshot": true}}),
+                Some(json!({"phase": "Hibernating", "futureStatus": 1})),
+            ),
+        );
+        assert_eq!(db.state, State::Unknown);
+        assert_eq!(db.phase.as_deref(), Some("Hibernating"));
+    }
+
+    #[test]
+    fn the_example_of_the_pinned_release_reads() {
+        let store: DynamicObject = serde_saphyr::from_str(include_str!(
+            "../fixtures/upstream/dragonfly-operator-v1.7.1/dragonfly.yaml"
+        ))
+        .unwrap();
+        let db = database("shop", &store);
+        assert_eq!((db.state, db.members), (State::Progressing, 2));
+        assert!(db.resources.is_some());
+    }
+
+    #[test]
+    fn a_phase_gives_no_readiness_and_the_conditions_are_sent_as_written() {
+        for (conditions, readiness) in crate::cases::conditions() {
+            let status = crate::cases::with(json!({"phase": "Ready"}), conditions.as_ref());
+            let db = database("shop", &store(json!({"replicas": 1}), Some(status)));
+            assert_eq!(db.readiness, None, "{readiness:?}");
+            assert_eq!(db.conditions, crate::cases::sent(conditions.as_ref()));
+        }
     }
 }

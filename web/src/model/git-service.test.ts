@@ -1,37 +1,39 @@
 import { describe, expect, test } from "bun:test"
 
+import type { Schemas } from "@/api/client"
 import {
-  KEEL_WEBHOOK,
   branchOf,
   buildProblem,
   builtContainers,
-  repositoryOf,
+  sourceContainer,
   type Build,
-  type BuildRun,
 } from "@/model/builds"
 import {
   branchProblem,
-  buildOptionsChanges,
-  buildOptionsOf,
   buildProfile,
   defaultPort,
   derivedMethod,
   dockerfileAt,
   createGitService,
-  deployKeyHost,
-  deployKeyPage,
-  keyscanCommand,
-  pinnedHost,
+  gitChange,
   gitNeeds,
-  gitObjects,
+  gitSourceChange,
+  gitSourceOf,
   newGitService,
-  parseRepository,
+  newGitSource,
+  offeredMethods,
   pathProblem,
-  tokenUser,
+  repositoryProblems,
   urlProblem,
+  withPathsOf,
+  type GitNeeds,
   type GitService,
 } from "@/model/git-service"
-import { reasonWord } from "@/model/service"
+import { build as buildOf, buildRun, capability } from "@/test/fixtures"
+
+/** The repository a change's Build reads. */
+const source = (change: Schemas.BuiltServiceChange) =>
+  change.build.source as Extract<Schemas.BuildSource, { type: "git" }>
 
 const form = (patch: Partial<GitService>): GitService => ({
   ...newGitService(),
@@ -42,54 +44,19 @@ const form = (patch: Partial<GitService>): GitService => ({
   ...patch,
 })
 
-type Object = Record<string, any>
-const find = (objects: Object[], kind: string) => objects.find((o) => o.kind === kind) as Object
-
-describe("repository addresses", () => {
-  test("HTTPS, scp-like and ssh:// addresses name the same repository", () => {
-    const want = { host: "github.com", path: "acme/site" }
-    expect(parseRepository("https://github.com/acme/site")).toEqual(want)
-    expect(parseRepository("https://github.com/acme/site.git/")).toEqual(want)
-    expect(parseRepository("git@github.com:acme/site.git")).toEqual(want)
-    expect(parseRepository("ssh://git@github.com/acme/site.git")).toEqual(want)
-    expect(parseRepository("https://gitlab.com/group/sub/app")).toEqual({
-      host: "gitlab.com",
-      path: "group/sub/app",
-    })
-  })
-
-  test("anything else, or a password in the address, is refused", () => {
-    expect(urlProblem("")).toBe("empty")
-    expect(urlProblem("github.com/acme/site")).toBe("invalid")
-    expect(urlProblem("https://github.com/acme")).toBe("invalid")
-    expect(urlProblem("ftp://example.com/a/b")).toBe("invalid")
-    expect(urlProblem("https://me:ghp_secret@github.com/acme/site")).toBe("invalid")
-  })
-
-  test("a deploy key is for the SSH host, with its port, and pinned only for GitHub and GitLab", () => {
-    expect(deployKeyHost("https://github.com/acme/site")).toBe("github.com")
-    expect(deployKeyHost("https://git.example.com:8443/acme/site")).toBe("git.example.com")
-    expect(deployKeyHost("ssh://git@git.example.com:2222/acme/site.git")).toBe(
-      "git.example.com:2222",
-    )
-    expect(deployKeyHost("git@git.example.com:acme/site.git")).toBe("git.example.com")
-    expect(deployKeyHost("not a url")).toBeUndefined()
-    expect(pinnedHost("github.com")).toBe(true)
-    expect(pinnedHost("git.example.com")).toBe(false)
-    expect(keyscanCommand("git.example.com")).toBe("ssh-keyscan -t ed25519,ecdsa git.example.com")
-    expect(keyscanCommand("git.example.com:2222")).toBe(
-      "ssh-keyscan -t ed25519,ecdsa -p 2222 git.example.com",
-    )
-    expect(deployKeyPage(parseRepository("https://github.com/acme/site")!)).toBe(
-      "https://github.com/acme/site/settings/keys/new",
-    )
-    expect(deployKeyPage(parseRepository("git@gitlab.com:g/app.git")!)).toBe(
-      "https://gitlab.com/g/app/-/settings/repository#js-deploy-keys-settings",
-    )
-    expect(deployKeyPage(parseRepository("https://git.example.com/acme/site")!)).toBeUndefined()
-    expect(tokenUser("github.com")).toBe("x-access-token")
-    expect(tokenUser("gitlab.com")).toBe("oauth2")
-    expect(tokenUser("git.example.com")).toBe("")
+describe("the branch and folders of a repository", () => {
+  test("review waits until the server has read this very address", () => {
+    const read = { current: true, answered: true, refused: false, failed: false }
+    expect(urlProblem(" ", read)).toBe("empty")
+    expect(urlProblem("git@github.com:acme/site.git", read)).toBeUndefined()
+    expect(urlProblem("git@github.com:acme/site.git", { ...read, current: false })).toBe("pending")
+    expect(urlProblem("git@github.com:acme/site.git", { ...read, answered: false })).toBe("pending")
+    expect(
+      urlProblem("github.com/acme/site", { ...read, answered: false, refused: true, failed: true }),
+    ).toBe("invalid")
+    expect(
+      urlProblem("git@github.com:acme/site.git", { ...read, answered: false, failed: true }),
+    ).toBe("unread")
   })
 
   test("branches and folders are checked as Git takes them", () => {
@@ -105,307 +72,336 @@ describe("repository addresses", () => {
   })
 })
 
-describe("the objects", () => {
-  test("a public repository: a Build that tells Keel, and a Deployment Keel moves", () => {
-    const objects = gitObjects(form({}), "shop", "zot.zot.svc:5000", {})
-    expect(objects.map((o) => o.kind)).toEqual(["Secret", "Deployment", "Service", "Build"])
-    const build = find(objects, "Build")
-    expect(build.apiVersion).toBe("builder.zeabur.com/v1alpha1")
-    expect(build.spec).toEqual({
-      builderRef: "railpack",
-      source: { git: { url: "https://github.com/acme/site.git", ref: "HEAD" } },
-      output: { image: "zot.zot.svc:5000/shop/site" },
-      notify: [{ type: "keel", url: KEEL_WEBHOOK }],
+describe("a Git source for a running service", () => {
+  test("names the workload and reads the repository as a new Git service does", () => {
+    const change = gitSourceChange(
+      {
+        ...newGitSource("dockerfile"),
+        url: " git@github.com:acme/site.git ",
+        branch: "main",
+        directory: "./web/",
+        access: "deployKey",
+      },
+      { kind: "Deployment", name: "site" },
+    )
+    expect(change).toEqual({
+      op: "setBuild",
+      workload: { kind: "Deployment", name: "site" },
+      build: {
+        source: {
+          type: "git",
+          url: "git@github.com:acme/site.git",
+          branch: "main",
+          access: { type: "deployKey" },
+        },
+        method: "dockerfile",
+        directory: "web",
+      },
     })
-    const deployment = find(objects, "Deployment")
-    expect(deployment.metadata.annotations).toEqual({ "keel.sh/policy": "force" })
-    const image = deployment.spec.template.spec.containers[0].image
-    expect(image).toBe("zot.zot.svc:5000/shop/site:pending")
-    expect(repositoryOf(image)).toBe(repositoryOf(build.spec.output.image))
-    expect(find(objects, "Secret").stringData).toEqual({ PORT: "3000" })
+  })
+})
+
+describe("changing a Git service's source", () => {
+  const build = (patch: Partial<Build>) =>
+    buildOf({
+      name: "site",
+      archive: false,
+      builder: "railpack",
+      gitUrl: "https://github.com/acme/site.git",
+      gitRef: "HEAD",
+      env: [],
+      ...patch,
+    })
+  const workload = { kind: "Deployment", name: "site" } as const
+
+  test("the form starts from the Build, and sent unchanged reads the same repository", () => {
+    const current = build({
+      builder: "dockerfile",
+      gitRef: "release/1.2",
+      contextDir: "apps/web",
+      dockerfile: "docker/Dockerfile",
+    })
+    expect(gitSourceChange(gitSourceOf(current), workload, "site")).toEqual({
+      op: "setBuild",
+      workload,
+      container: "site",
+      build: {
+        source: {
+          type: "git",
+          url: "https://github.com/acme/site.git",
+          branch: "release/1.2",
+          access: { type: "public" },
+        },
+        method: "dockerfile",
+        directory: "apps/web",
+        dockerfile: "docker/Dockerfile",
+      },
+    })
+  })
+
+  test("the paths sent are the Build's as they are now, not as the form found them", () => {
+    const form = {
+      ...gitSourceOf(build({ contextDir: "old" })),
+      branch: "dev",
+    }
+    const now = build({
+      builder: "dockerfile",
+      contextDir: "apps/web",
+      dockerfile: "Dockerfile.prod",
+    })
+    expect(
+      gitSourceChange(withPathsOf({ ...form, method: "dockerfile" }, now), workload),
+    ).toMatchObject({
+      build: {
+        source: { branch: "dev" },
+        directory: "apps/web",
+        dockerfile: "Dockerfile.prod",
+      },
+    })
+    expect(withPathsOf(form, undefined)).toBe(form)
+  })
+
+  test("the default branch stays the default", () => {
+    expect(gitSourceOf(build({ gitRef: "HEAD", resolvedRef: "refs/heads/main" })).branch).toBe("")
+    expect(gitSourceOf(build({ gitRef: "refs/heads/dev" })).branch).toBe("dev")
+  })
+
+  test("an SSH address keeps its deploy key; HTTPS credentials take a token typed again", () => {
+    const ssh = gitSourceOf(
+      build({
+        gitUrl: "git@github.com:acme/site.git",
+        credentials: { name: "site-git", own: true },
+        access: "deployKey",
+      }),
+    )
+    expect(ssh.access).toBe("deployKey")
+    expect(gitSourceChange(ssh, workload)).toMatchObject({
+      build: {
+        source: {
+          url: "git@github.com:acme/site.git",
+          access: { type: "deployKey" },
+        },
+      },
+    })
+    const token = gitSourceOf(
+      build({ credentials: { name: "site-git", own: true }, access: "token" }),
+    )
+    expect(token).toMatchObject({ access: "token", token: "" })
+    expect(repositoryProblems(token, { url: undefined, hostChecked: true }).token).toBe(true)
+  })
+
+  test("an uploaded folder's Build starts an empty repository with its paths and method", () => {
+    expect(
+      gitSourceOf(
+        build({
+          archive: true,
+          gitUrl: null,
+          builder: "dockerfile",
+          contextDir: "web",
+        }),
+      ),
+    ).toMatchObject({
+      url: "",
+      method: "dockerfile",
+      directory: "web",
+      access: "public",
+    })
+  })
+
+  test("the change goes to the container that runs the Build's image", () => {
+    const service = {
+      containers: [
+        { name: "migrate", image: "zot:5000/shop/site:1", init: true },
+        { name: "proxy", image: "nginx:1" },
+        { name: "site", image: "zot:5000/shop/site:1" },
+      ],
+    } as Parameters<typeof sourceContainer>[0]
+    expect(sourceContainer(service, build({ repository: "zot:5000/shop/site" }))).toBe("site")
+    expect(sourceContainer(service, undefined)).toBe("proxy")
+  })
+
+  test("a Build that only an init container runs offers no source change", () => {
+    const service = {
+      containers: [
+        { name: "migrate", image: "zot:5000/shop/migrate:1", init: true },
+        { name: "proxy", image: "nginx:1" },
+      ],
+    } as Parameters<typeof sourceContainer>[0]
+    expect(sourceContainer(service, build({ repository: "zot:5000/shop/migrate" }))).toBeUndefined()
+  })
+})
+
+describe("the change", () => {
+  test("a public repository builds from its default branch, with the port and no host", () => {
+    expect(gitChange(form({ branch: "  " }))).toEqual({
+      name: "site",
+      port: 3000,
+      variables: [],
+      security: "restricted",
+      build: {
+        source: {
+          type: "git",
+          url: "https://github.com/acme/site",
+          access: { type: "public" },
+        },
+        method: "railpack",
+        buildVariables: [],
+      },
+    })
+    expect(source(gitChange(form({ branch: " release/1.2 " }))).branch).toBe("release/1.2")
   })
 
   test("the Builds tab finds the service's Build by repository, as for any built image", () => {
     const service = {
       containers: [{ name: "site", image: "zot.zot.svc:5000/shop/site:pending" }],
     } as Parameters<typeof builtContainers>[0]
-    const build = { name: "site", repository: "zot.zot.svc:5000/shop/site" } as Parameters<
-      typeof builtContainers
-    >[1][number]
+    const build = {
+      name: "site",
+      repository: "zot.zot.svc:5000/shop/site",
+    } as Parameters<typeof builtContainers>[1][number]
     expect(builtContainers(service, [build]).map((b) => b.build.name)).toEqual(["site"])
   })
 
-  test("a token goes in a basic-auth Secret the Build names; the root directory is the context", () => {
-    const objects = gitObjects(
+  test("a token is trimmed; paths are cleaned; a Dockerfile only for a Dockerfile build", () => {
+    const change = gitChange(
       form({
         access: "token",
         username: "x-access-token",
         token: " ghp_1 ",
         directory: "./apps/web/",
         method: "dockerfile",
+        dockerfile: "./docker/Dockerfile.prod",
         port: "",
       }),
-      "shop",
-      "zot:5000",
-      {},
     )
-    const secret = objects.find((o) => (o.metadata as Object).name === "site-git") as Object
-    expect(secret.type).toBe("kubernetes.io/basic-auth")
-    expect(secret.metadata.labels["builder.zeabur.com/git-credentials"]).toBe("true")
-    expect(secret.stringData).toEqual({ username: "x-access-token", password: "ghp_1" })
-    const build = find(objects, "Build")
-    expect(build.spec.builderRef).toBe("dockerfile")
-    expect(build.spec.source.git.contextDir).toBe("apps/web")
-    expect(build.spec.source.credentialsRef).toEqual({ name: "site-git" })
-    expect(find(objects, "Service")).toBeUndefined()
-  })
-
-  test("build variables go to their own Secret, which the Build reads key by key", () => {
-    const objects = gitObjects(
-      form({
-        method: "dockerfile",
-        dockerfile: "./docker/Dockerfile.prod",
-        buildVariables: [{ name: "NPM_TOKEN", value: "npm_1" }],
-      }),
-      "shop",
-      "zot:5000",
-      {},
-    )
-    const secret = objects.find((o) => (o.metadata as Object).name === "site-build-env") as Object
-    expect(secret.stringData).toEqual({ NPM_TOKEN: "npm_1" })
-    const build = find(objects, "Build")
-    expect(build.spec.source.git.dockerfile).toBe("docker/Dockerfile.prod")
-    expect(build.spec.env).toEqual([
-      {
-        name: "NPM_TOKEN",
-        valueFrom: { secretKeyRef: { name: "site-build-env", key: "NPM_TOKEN" } },
-      },
-    ])
-    expect(JSON.stringify(build)).not.toContain("npm_1")
-    const railpack = find(gitObjects(form({ dockerfile: "x" }), "shop", "zot:5000", {}), "Build")
-    expect(railpack.spec.source.git.dockerfile).toBeUndefined()
-    expect(railpack.spec.env).toBeUndefined()
-  })
-
-  test("a deploy key is a change of its own, and the Build uses SSH", () => {
-    const changes = createGitService(
-      form({ access: "deployKey", sealedKey: "k1.sealed" }),
-      "shop",
-      "zot:5000",
-      {},
-    )
-    expect(changes.at(-1)).toEqual({ op: "deployKey", name: "site-git", key: "k1.sealed" })
-    const build = changes.find(
-      (c) => c.op === "create" && (c.object as Object).kind === "Build",
-    ) as { object: Object }
-    expect(build.object.spec.source.git.url).toBe("git@github.com:acme/site.git")
-    expect(JSON.stringify(changes)).not.toContain("PRIVATE KEY")
-    const typed = "ssh://git@git.example.com:2222/acme/site.git"
-    const other = createGitService(
-      form({ url: typed, access: "deployKey", sealedKey: "k1.sealed" }),
-      "shop",
-      "zot:5000",
-      {},
-    ).find((c) => c.op === "create" && (c.object as Object).kind === "Build") as { object: Object }
-    expect(other.object.spec.source.git.url).toBe(typed)
-  })
-
-  test("a repository picked from the GitHub App names its installation and no Secret", () => {
-    const objects = gitObjects(
-      form({ access: "githubApp", installationId: 4242, branch: "trunk" }),
-      "shop",
-      "zot:5000",
-      {},
-    )
-    const build = find(objects, "Build")
-    expect(build.spec.source.git.url).toBe("https://github.com/acme/site.git")
-    expect(build.spec.source.git.ref).toBe("trunk")
-    expect(build.spec.source.githubApp).toEqual({ installationId: 4242 })
-    expect(build.spec.source.credentialsRef).toBeUndefined()
-    expect(objects.some((o) => (o.metadata as Object).name === "site-git")).toBe(false)
-  })
-
-  test("no branch follows the default branch; a branch is taken as typed", () => {
-    expect(newGitService().branch).toBe("")
-    const ref = (branch: string) =>
-      find(gitObjects(form({ branch }), "shop", "zot:5000", {}), "Build").spec.source.git.ref
-    expect(ref("  ")).toBe("HEAD")
-    expect(ref(" release/1.2 ")).toBe("release/1.2")
-  })
-
-  test("a new Git service is Strict and runs as the user its image names", () => {
-    expect(newGitService().security).toBe("restricted")
-    const pod = find(gitObjects(form({}), "shop", "zot:5000", {}), "Deployment").spec.template.spec
-    expect(pod.automountServiceAccountToken).toBe(false)
-    expect(pod.securityContext).toEqual({
-      runAsNonRoot: true,
-      seccompProfile: { type: "RuntimeDefault" },
+    expect(source(change).access).toEqual({
+      type: "token",
+      username: "x-access-token",
+      token: "ghp_1",
     })
-    expect(pod.containers[0].securityContext).toEqual({
-      allowPrivilegeEscalation: false,
-      capabilities: { drop: ["ALL"] },
+    expect(change.build.directory).toBe("apps/web")
+    expect(change.build.dockerfile).toBe("docker/Dockerfile.prod")
+    expect(change.port).toBeUndefined()
+    expect(gitChange(form({ dockerfile: "x" })).build.dockerfile).toBeUndefined()
+  })
+
+  test("a deploy key sends the host's lines only when the form holds some", () => {
+    const lines = "[git.example.com]:2222 ssh-ed25519 AAAA"
+    expect(source(gitChange(form({ access: "deployKey", knownHosts: " " }))).access).toEqual({
+      type: "deployKey",
+    })
+    const other = form({
+      url: "ssh://git@git.example.com:2222/acme/site.git",
+      access: "deployKey",
+      knownHosts: lines,
+    })
+    expect(source(gitChange(other)).access).toEqual({
+      type: "deployKey",
+      knownHosts: lines,
+    })
+  })
+
+  test("a repository picked from the GitHub App names its installation", () => {
+    expect(source(gitChange(form({ access: "githubApp", installationId: 4242 }))).access).toEqual({
+      type: "githubApp",
+      installationId: 4242,
     })
   })
 
   test("Railpack builds are Strict and Dockerfile builds Compatible", () => {
-    expect(buildProfile("railpack")).toBe("restricted")
-    expect(buildProfile("dockerfile")).toBe("baseline")
+    expect(newGitService().security).toBe("restricted")
+    expect(buildProfile("railpack", false)).toBe("restricted")
+    expect(buildProfile("dockerfile", true)).toBe("baseline")
   })
 
-  test("a Compatible Git service writes only its own objects", () => {
-    const changes = createGitService(form({ security: "baseline" }), "shop", "zot:5000", {})
-    expect(changes.every((c) => c.op === "create")).toBe(true)
-    const deployment = changes.find(
-      (c) => c.op === "create" && (c.object as Object).kind === "Deployment",
-    ) as { object: Object }
-    expect(deployment.object.spec.template.spec.securityContext).toEqual({
-      seccompProfile: { type: "RuntimeDefault" },
-    })
+  test("a public URL sends its host; a new service listens on 8080", () => {
+    const fresh = {
+      ...newGitService(),
+      url: "https://github.com/acme/site",
+      name: "site",
+    }
+    const change = gitChange({ ...fresh, host: " site.example.com " })
+    expect(change.port).toBe(8080)
+    expect(change.host).toBe("site.example.com")
+    const background = gitChange({ ...fresh, port: "", publicUrl: false })
+    expect(background.port).toBeUndefined()
+    expect(background.host).toBeUndefined()
   })
 
-  test("a new Git service listens on 8080 with a public URL, and a cleared port stays a background service", () => {
-    const fresh = { ...newGitService(), url: "https://github.com/acme/site", name: "site" }
-    const objects = gitObjects({ ...fresh, host: "site.example.com" }, "shop", "zot:5000", {})
-    expect(find(objects, "Service").spec.ports[0].port).toBe(8080)
-    expect(find(objects, "Secret").stringData).toEqual({ PORT: "8080" })
-    expect(find(objects, "Ingress").spec.rules[0].host).toBe("site.example.com")
-
-    const background = gitObjects({ ...fresh, port: "", publicUrl: false }, "shop", "zot:5000", {})
-    expect(background.some((o) => ["Service", "Ingress"].includes((o as Object).kind))).toBe(false)
-  })
-
-  test("a public domain adds an Ingress", () => {
-    const objects = gitObjects(
-      form({ publicUrl: true, host: "site.example.com" }),
-      "shop",
-      "zot:5000",
-      { clusterIssuer: "letsencrypt" },
-    )
-    expect(find(objects, "Ingress").spec.rules[0].host).toBe("site.example.com")
-  })
-})
-
-describe("build options in the service's settings", () => {
-  const built = (env: Build["env"]) =>
-    ({ name: "site", contextDir: "apps/web", dockerfile: null, env }) as unknown as Build
-  const wired = { name: "NPM_TOKEN", secret: "site-build-env", key: "NPM_TOKEN" }
-
-  test("nothing changed plans nothing", () => {
-    const build = built([wired])
-    expect(buildOptionsChanges(build, buildOptionsOf(build))).toEqual([])
-  })
-
-  test("a new value of a wired variable changes only its Secret", () => {
-    const build = built([wired])
-    expect(
-      buildOptionsChanges(build, {
-        ...buildOptionsOf(build),
-        set: [{ name: "NPM_TOKEN", value: "npm_2" }],
-      }),
-    ).toEqual([
-      {
-        op: "data",
-        kind: "Secret",
-        name: "site-build-env",
-        changes: [{ op: "set", key: "NPM_TOKEN", value: "npm_2" }],
-      },
-    ])
-  })
-
-  test("the first variable makes the Secret; a removed one leaves the Build and its key", () => {
-    const first = buildOptionsChanges(built([]), {
-      directory: "",
-      dockerfile: "Dockerfile.prod",
-      removed: [],
-      set: [{ name: "SENTRY_TOKEN", value: "s" }],
-    })
-    expect(first[0]).toEqual({
-      op: "buildOptions",
-      build: "site",
-      contextDir: "",
-      dockerfile: "Dockerfile.prod",
-      env: [
-        {
-          op: "set",
-          name: "SENTRY_TOKEN",
-          valueFrom: { secretName: "site-build-env", key: "SENTRY_TOKEN" },
-        },
-      ],
-    })
-    expect(first[1]).toMatchObject({ op: "create", object: { kind: "Secret" } })
-    const literal = { name: "NODE_ENV", secret: null, key: null }
-    const build = built([wired, literal])
-    expect(
-      buildOptionsChanges(build, { ...buildOptionsOf(build), removed: ["NPM_TOKEN", "NODE_ENV"] }),
-    ).toEqual([
-      {
-        op: "buildOptions",
-        build: "site",
-        env: [
-          { op: "remove", name: "NPM_TOKEN" },
-          { op: "remove", name: "NODE_ENV" },
-        ],
-      },
-      {
-        op: "data",
-        kind: "Secret",
-        name: "site-build-env",
-        changes: [{ op: "remove", key: "NPM_TOKEN" }],
-      },
+  test("the form is one createBuiltService change", () => {
+    expect(createGitService(form({}))).toEqual([
+      { op: "createBuiltService", ...gitChange(form({})) },
     ])
   })
 })
 
 describe("what the cluster lacks", () => {
-  const capability = (name: string, existing: boolean) =>
-    ({ name, existing, components: [], evidence: [], installations: [] }) as never
-  const noKeel = capability("image-updates", false)
+  const builder = { id: "zeabur-builder", name: "Zeabur Builder" }
+  const keel = { id: "keel", name: "Keel" }
+  const noKeel = capability({ name: "image-updates", existing: false, install: keel })
+  const keelUnsupported = capability({ name: "image-updates", existing: false, install: null })
   const zot = "zot.zot.svc:5000"
-  test.each([
+  const cases: [
+    string,
+    "installed" | "not-installed" | undefined,
+    Schemas.Capability[] | undefined,
+    string | undefined,
+    GitNeeds | undefined,
+  ][] = [
     [
       "Builder, which brings zot, and Keel, all at once",
       "not-installed",
       [noKeel],
       zot,
-      { install: ["builds", "image-updates"], registrySetting: false },
+      {
+        install: [builder, keel],
+        keelUnavailable: false,
+        registrySetting: false,
+      },
     ],
     [
       "the Builder alone",
       "not-installed",
       [],
       zot,
-      { install: ["builds"], registrySetting: false },
+      { install: [builder], keelUnavailable: false, registrySetting: false },
     ],
     [
       "the registry setting, which no component gives",
       "installed",
       [],
       "",
-      { install: [], registrySetting: true },
+      { install: [], keelUnavailable: false, registrySetting: true },
     ],
     [
       "Keel, with another registry",
       "installed",
       [noKeel],
       "ghcr.io/acme",
-      { install: ["image-updates"], registrySetting: false },
+      { install: [keel], keelUnavailable: false, registrySetting: false },
+    ],
+    [
+      "Keel that this Kubernetes version cannot install, so nothing opens it",
+      "installed",
+      [keelUnsupported],
+      zot,
+      { install: [], keelUnavailable: true, registrySetting: false },
     ],
     ["nothing with a configured registry", "installed", [], "harbor.example.com", undefined],
     ["nothing while unknown", undefined, undefined, undefined, undefined],
-  ] as const)("%s", (_, builds, capabilities, registry, needs) => {
-    expect(gitNeeds({ builds, capabilities: capabilities as never, registry })).toEqual(
-      needs as never,
-    )
+  ]
+  test.each(cases)("%s", (_, builds, capabilities, registry, needs) => {
+    const read = builds && {
+      error: builds === "installed" ? undefined : { code: 404, reason: "NotFound", message: "" },
+      component: builder,
+    }
+    expect(gitNeeds({ builds: read, capabilities, registry })).toEqual(needs)
   })
-})
-
-test("a failed first build reads as one", () => {
-  expect(reasonWord("BuildFailed", false)).toBe("buildFailed")
 })
 
 describe("the Builds tab", () => {
   const build = (patch: Partial<Build>) =>
-    ({ name: "site", gitRef: "HEAD", resolvedRef: null, problem: null, ...patch }) as Build
+    buildOf({ name: "site", gitRef: "HEAD", resolvedRef: null, problem: null, ...patch })
   test("shows the branch the default branch resolved to, or none before it resolves", () => {
     expect(branchOf(build({ resolvedRef: "refs/heads/master" }))).toBe("master")
     expect(branchOf(build({}))).toBeUndefined()
@@ -419,11 +415,11 @@ describe("the Builds tab", () => {
       condition: "SourceReady",
       reason: "RefNotFound",
       message: "no branch or tag `main`",
-      since: null,
+      startedAt: null,
       lasting: true,
     }
     const failed = build({ problem })
-    const run = (phase: string) => ({ name: "site-1", build: "site", phase }) as BuildRun
+    const run = (phase: string) => buildRun({ name: "site-1", build: "site", phase })
     expect(buildProblem(failed, undefined)).toEqual(problem)
     expect(buildProblem(failed, run("Failed"))).toEqual(problem)
     expect(buildProblem(failed, run("Building"))).toBeUndefined()
@@ -444,6 +440,25 @@ describe("the port of a method", () => {
   test("Railpack starts at 8080; a Dockerfile starts with no network", () => {
     expect(defaultPort("railpack")).toBe("8080")
     expect(defaultPort("dockerfile")).toBe("")
+  })
+})
+
+describe("the methods offered", () => {
+  test("the agent while its builder is ready, or for a service that builds with it", () => {
+    expect(offeredMethods(false)).toEqual(["railpack", "dockerfile"])
+    expect(offeredMethods(true)).toEqual(["railpack", "dockerfile", "agent"])
+    expect(offeredMethods(false, "agent")).toEqual(["railpack", "dockerfile", "agent"])
+  })
+})
+
+describe("the profile of an agent build", () => {
+  test("is Strict when the agent writes the Dockerfile, and Compatible for the folder's own", () => {
+    expect(buildProfile("agent", false)).toBe("restricted")
+    expect(buildProfile("agent", true)).toBe("baseline")
+  })
+
+  test("is Compatible when the files are unknown, as the repository may have a Dockerfile", () => {
+    expect(buildProfile("agent", undefined)).toBe("baseline")
   })
 })
 

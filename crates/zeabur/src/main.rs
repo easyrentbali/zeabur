@@ -1,14 +1,22 @@
 //! `zeabur`: the in-cluster server.
 //!
-//! **Memory.** The server aims to sit under 30 MiB at rest. The async runtime has two worker
-//! threads, enough for one cluster's people, and at most four threads for blocking work (DNS
-//! lookups, file reads); a session keeps one connection pool to kube-apiserver.
+//! **Memory.** The server aims to sit under 30 MiB at rest. A session keeps one connection pool to
+//! kube-apiserver.
 //!
 //! **One replica.** Sessions are held in memory (see `zeabur_auth::session`), so the server runs
 //! as one replica; a restart signs everyone out.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "tests build JSON fixtures; the non-test build checks production code"
+    )
+)]
 
+mod components;
 mod config;
 mod output;
 mod pages;
@@ -16,6 +24,7 @@ mod proxy;
 mod server;
 mod telemetry;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,18 +39,19 @@ use zeabur_auth::passkey::PasskeyEndpoints;
 use zeabur_auth::session::{Bind, Clock, Sessions};
 use zeabur_kube::{ClusterEndpoint, UserClient, UserToken};
 
+use crate::components::ComponentsArgs;
 use crate::config::{Args, Config};
 use crate::server::{Auth, Connection, IssuerPage};
 
-/// Worker threads of the async runtime.
-const WORKERS: usize = 2;
-/// Threads for blocking work.
-const BLOCKING: usize = 4;
 /// How often sessions that are over are removed.
 const SWEEP: Duration = Duration::from_secs(60);
 /// How long answers in progress may take to finish once the server is asked to stop; well inside
 /// the 30 s a pod gets by default before it is killed.
 const DRAIN: Duration = Duration::from_secs(10);
+
+/// How long queued usage events may take to be sent after the server stopped; with [`DRAIN`],
+/// still inside the 30 s.
+const TELEMETRY_WAIT: Duration = Duration::from_secs(3);
 
 /// Info and above, and nothing from kube-rs (targets `kube_client`, `kube_core` …). kube-rs logs
 /// response bodies, such as an admission message that quotes a Secret value or an object it
@@ -52,8 +62,33 @@ fn log_filter() -> Targets {
         .with_target("kube", LevelFilter::OFF)
 }
 
-fn main() -> ExitCode {
-    let args = Args::parse();
+/// What the command line asks for: `zeabur components …`, else the server.
+enum Command {
+    Components(ComponentsArgs),
+    Serve(Box<Args>),
+}
+
+impl Command {
+    fn parse() -> Self {
+        let mut argv = std::env::args_os();
+        let program = argv.next().unwrap_or_default();
+        let mut rest = argv.peekable();
+        if rest.next_if(|first| first == "components").is_some() {
+            let program = OsString::from("zeabur components");
+            Self::Components(ComponentsArgs::parse_from(
+                std::iter::once(program).chain(rest),
+            ))
+        } else {
+            Self::Serve(Box::new(Args::parse_from(
+                std::iter::once(program).chain(rest),
+            )))
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let command = Command::parse();
     tracing_subscriber::fmt()
         .with_target(false)
         .finish()
@@ -62,26 +97,14 @@ fn main() -> ExitCode {
     if let Err(error) = zeabur_core::secret::forbid_core_dumps() {
         tracing::warn!(event = "server.core_dumps", %error, "core dumps stay possible");
     }
-    let config = match args.check() {
-        Ok(config) => config,
-        Err(message) => {
-            output::error(&message);
-            return ExitCode::FAILURE;
-        }
+    let result = match &command {
+        Command::Components(components) => components::run(components).await,
+        Command::Serve(args) => match args.check() {
+            Ok(config) => serve(args, config).await,
+            Err(message) => Err(message),
+        },
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(WORKERS)
-        .max_blocking_threads(BLOCKING)
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            output::error(&format!("cannot start the async runtime: {error}"));
-            return ExitCode::FAILURE;
-        }
-    };
-    match runtime.block_on(serve(&args, config)) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             output::error(&message);
@@ -146,7 +169,6 @@ async fn serve(args: &Args, config: Config) -> Result<(), String> {
     ));
     let auth = Arc::new(Auth {
         public: config.public_url,
-        issuer: config.issuer.clone(),
         oauth,
         sessions: Arc::clone(&sessions),
         connect,
@@ -196,7 +218,7 @@ async fn serve(args: &Args, config: Config) -> Result<(), String> {
             std::future::pending::<()>().await;
         }
     };
-    tokio::select! {
+    let result = tokio::select! {
         result = server.into_future() => {
             result.map_err(|e| format!("cannot serve on {address}: {e}"))
         }
@@ -204,17 +226,17 @@ async fn serve(args: &Args, config: Config) -> Result<(), String> {
             tracing::warn!(event = "server.stopped", "stopped with answers still open");
             Ok(())
         }
-    }
+    };
+    auth.telemetry.close(TELEMETRY_WAIT).await;
+    result
 }
 
 /// Listens on `address`, and where that is the default `[::]` and the node has no IPv6, on
 /// `0.0.0.0` instead; the address listened on.
 ///
-/// A cluster gives pods IPv4 addresses, IPv6 addresses or both [k8s-dual-stack], and a server on
-/// `0.0.0.0` cannot be reached over IPv6. A socket on `[::]` takes IPv6 connections and, on
-/// Linux, IPv4 ones too (as IPv4-mapped addresses) unless `net.ipv6.bindv6only` is set
-/// [linux-ipv6], so one listener serves all three kinds of cluster. A kernel with IPv6 turned
-/// off refuses that socket; then only IPv4 is there to serve.
+/// A cluster gives pods IPv4 addresses, IPv6 addresses or both [k8s-dual-stack]. A socket on `[::]`
+/// serves all three kinds, as on Linux it takes IPv4 connections too unless `net.ipv6.bindv6only`
+/// is set [linux-ipv6].
 ///
 /// [k8s-dual-stack]: https://kubernetes.io/docs/concepts/services-networking/dual-stack/
 /// [linux-ipv6]: https://man7.org/linux/man-pages/man7/ipv6.7.html

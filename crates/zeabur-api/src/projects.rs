@@ -2,11 +2,11 @@
 //!
 //! # The project document is the unit
 //!
-//! One read of a namespace (one LIST per kind, twelve in all) gives the whole projection, and
-//! `get` returns it as one document. The service and resource endpoints are cuts of that same
-//! read, for deep links and scripts; the web interface derives its service,
-//! variables and objects views from the cached document instead of reading the namespace again
-//! for each, so the parts of one screen cannot contradict each other.
+//! One read of a namespace (one LIST per kind, twelve in all) gives the whole projection, and `get`
+//! returns it as one document. The service and resource endpoints are cuts of that same read, for
+//! deep links and scripts; the web interface derives its service, variables and objects views from
+//! the cached document instead of reading the namespace again for each, so the parts of one screen
+//! cannot contradict each other.
 //!
 //! # Consistency
 //!
@@ -32,57 +32,77 @@
 //! and failing reason, read from its workloads and pods only (six LISTs per project, at most
 //! eight projects at a time), so a navigation list or a home page can say which service fails
 //! in which project without fetching every project's document, environment variables included.
-//! Namespaces that are not adopted get neither: there may be hundreds.
+//! Namespaces that are not adopted get neither: there may be hundreds. A project whose
+//! workloads kube-apiserver refuses (`403`) is marked `read: refused`, from the same read, so
+//! the interface can leave it out; any other failure is `read: failed`, without counts.
 //!
 //! [k8s-concepts]: https://kubernetes.io/docs/reference/using-api/api-concepts/
 
 pub mod backups;
+pub mod bucket_files;
+pub mod build_options;
 pub mod builds;
 pub mod compose;
+pub mod database_changes;
 pub mod database_export;
 pub mod databases;
 pub mod deploy_keys;
 pub(crate) mod events;
 pub mod gateways;
+pub mod image_service;
+mod members;
 pub mod namespace;
+pub mod namespace_access;
 pub mod network_policy;
 pub mod object_storage;
+pub mod object_storage_changes;
 pub mod oci_push;
-pub mod rights;
+mod owners;
+pub mod placement;
+pub mod private_address;
+pub mod project_isolation;
+pub mod recommendations;
 pub mod source_upload;
 pub mod storage;
 pub(crate) mod templates;
 pub mod usage;
+pub mod volume_backups;
 pub mod volume_restores;
 pub mod writes;
 
 use std::sync::Arc;
 
-use axum::Json;
-use axum::extract::Path;
+use axum::extract::State;
 use futures_util::StreamExt as _;
 use zeabur_core::names::{LABEL_PROJECT, is_system_namespace};
-use zeabur_core::problem::{Kind, MEDIA_TYPE as PROBLEM, Problem};
+use zeabur_core::problem::{Kind, Problem, Status};
 use zeabur_graph::Snapshot;
+use zeabur_kube::k8s_openapi::api::core::v1::Node;
 use zeabur_kube::k8s_openapi::api::events::v1::Event;
 use zeabur_kube::k8s_openapi::jiff::Timestamp;
 use zeabur_kube::{Cluster, ClusterExt as _, NamespaceObjects};
-use zeabur_model::{Origin, ProjectDetails, ProjectHealth, id};
+use zeabur_model::{ObjectReference, ProjectDetails, ProjectHealth, id};
 
-use crate::error::{ApiError, list_read, project_read, read_problem};
-use crate::handlers::Person;
+use crate::error::{ApiError, Problems, list_read, project_read, read_problem};
+use crate::extract::{Json, Path};
+use crate::handlers::{AppState, Person};
 use crate::views::{
-    ProjectDocument, ProjectExtensions, ProjectList, ProjectSummary, ServiceSummary, UnreadableView,
+    ProjectDocument, ProjectExtensions, ProjectList, ProjectSummary, ServiceSummary, WorkloadsRead,
 };
 
-/// How many adopted projects' workloads are read at the same time for their health.
+/// How many projects are read at the same time: adopted ones for their health, the others for
+/// whether the person may adopt them.
 const HEALTH_CONCURRENCY: usize = 8;
 
 /// The projects you may see, with the health of the adopted ones.
 #[utoipa::path(get, path = "/api/v1/projects", tag = "projects",
     operation_id = "listProjects",
-    responses((status = 200, body = ProjectList), (status = 403, body = Problem, content_type = PROBLEM)))]
-pub(crate) async fn list(Person(cluster): Person) -> Result<Json<ProjectList>, ApiError> {
+    responses((status = 200, body = ProjectList), Problems<403>))]
+pub(crate) async fn list(
+    State(state): State<AppState>,
+    Person(cluster): Person,
+) -> Result<Json<ProjectList>, ApiError> {
+    let now = (state.clock)();
     let namespaces = cluster.namespaces().await.map_err(|e| {
         let mut problem = e.into_problem("the list of namespaces");
         if problem.kind == Kind::Forbidden {
@@ -110,14 +130,16 @@ pub(crate) async fn list(Person(cluster): Person) -> Result<Json<ProjectList>, A
                 .is_some_and(|labels| labels.contains_key(LABEL_PROJECT));
             Some(ProjectSummary {
                 id: id::project(&name),
-                origin: Origin::complete("v1", "Namespace", None, &name),
+                origin: ObjectReference::complete("v1", "Namespace", None, &name),
                 system: is_system_namespace(&name),
                 details: ProjectDetails::from_annotations(namespace.metadata.annotations.as_ref()),
                 name,
                 adopted,
                 health: None,
                 services: None,
+                read: None,
                 deleting,
+                can_adopt: None,
             })
         })
         .collect();
@@ -128,53 +150,121 @@ pub(crate) async fn list(Person(cluster): Person) -> Result<Json<ProjectList>, A
         .filter(|(_, p)| p.adopted)
         .map(|(i, p)| (i, p.name.clone()))
         .collect();
-    let healths: Vec<(usize, Option<Services>)> = futures_util::stream::iter(adopted)
+    let healths: Vec<(usize, Health)> = futures_util::stream::iter(adopted)
         .map(|(i, name)| {
             let cluster = Arc::clone(&cluster);
-            async move { (i, health_of(cluster, name).await) }
+            async move { (i, health_of(cluster, name, now).await) }
         })
         .buffered(HEALTH_CONCURRENCY)
         .collect()
         .await;
     for (i, health) in healths {
-        if let (Some(item), Some((counts, services))) = (items.get_mut(i), health) {
-            item.health = Some(counts);
-            item.services = Some(services);
+        let Some(item) = items.get_mut(i) else {
+            continue;
+        };
+        item.read = Some(match health {
+            Health::Read(counts, services) => {
+                item.health = Some(counts);
+                item.services = Some(services);
+                WorkloadsRead::Read
+            }
+            Health::Refused => WorkloadsRead::Refused,
+            Health::Failed => WorkloadsRead::Failed,
+        });
+    }
+    let guarded = state.settings.identity.project_roles;
+    let offered: Vec<(usize, String)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.adopted && !p.system && !p.deleting)
+        .map(|(i, p)| (i, p.name.clone()))
+        .collect();
+    let (rights, can_create) = futures_util::join!(
+        futures_util::stream::iter(offered)
+            .map(|(i, name)| {
+                let cluster = Arc::clone(&cluster);
+                async move {
+                    (
+                        i,
+                        namespace::rights(cluster.as_ref(), &name, guarded).await.1,
+                    )
+                }
+            })
+            .buffered(HEALTH_CONCURRENCY)
+            .collect::<Vec<_>>(),
+        can_create(cluster.as_ref()),
+    );
+    for (i, can_adopt) in rights {
+        if let Some(item) = items.get_mut(i) {
+            item.can_adopt = Some(can_adopt);
         }
     }
-    let can_create = can_create(cluster.as_ref()).await;
     Ok(Json(ProjectList { items, can_create }))
 }
 
 /// Whether the person may create a Namespace, from one `SelfSubjectAccessReview`.
-async fn can_create(cluster: &dyn Cluster) -> namespace::Permission {
-    let request = zeabur_core::problem::Denied {
-        verb: "create".to_owned(),
-        group: String::new(),
-        resource: "namespaces".to_owned(),
-        name: None,
-        namespace: None,
-    };
-    match cluster.review_access(&request).await {
-        Ok(true) => namespace::Permission::Allowed,
-        Ok(false) => namespace::Permission::Denied,
-        Err(_) => namespace::Permission::Unknown,
-    }
+async fn can_create(cluster: &dyn Cluster) -> zeabur_model::AccessReview {
+    let request = zeabur_core::problem::Denied::new("create", "", "namespaces", None, None);
+    zeabur_model::AccessReview::from(cluster.review_access(&request).await)
 }
 
-/// A project's service health counts, and each service with its health.
-type Services = (ProjectHealth, Vec<ServiceSummary>);
+/// What reading a project's workloads for the list gave.
+enum Health {
+    /// Its service health counts, and each service with its health.
+    Read(ProjectHealth, Vec<ServiceSummary>),
+    /// kube-apiserver answered `401` or `403`: the person may not read the project.
+    Refused,
+    /// Any other error, such as a timeout or a `5xx`: not read this time.
+    Failed,
+}
 
-/// The service health counts of `project` and each service's health, from its workloads and
-/// pods; `None` when they cannot be read.
-async fn health_of(cluster: Arc<dyn Cluster>, project: String) -> Option<Services> {
-    let objects = cluster.namespace_workloads(&project).await.ok()?;
-    let (snapshot, _) = snapshot(objects);
+/// The health counts of `project`'s services and databases, and each service's health, from
+/// its workloads, pods and database objects. Databases that cannot be read are left out.
+async fn health_of(cluster: Arc<dyn Cluster>, project: String, now: Timestamp) -> Health {
+    let (objects, databases) = futures_util::join!(
+        cluster.namespace_workloads(&project),
+        databases::read_found(cluster.as_ref(), &[], &project, |_| true),
+    );
+    let objects = match objects {
+        Ok(objects) => objects,
+        Err(e) if e.is_refused() => return Health::Refused,
+        Err(_) => return Health::Failed,
+    };
+    let (snapshot, _) = snapshot(objects, now);
     let mut projection = zeabur_graph::project(&snapshot);
-    builds::built_images(cluster.as_ref(), &project, &mut projection.services).await;
-    let services: Vec<ServiceSummary> = projection.services.iter().map(service_summary).collect();
-    let counts = ProjectHealth::count(services.iter().map(|s| s.health));
-    Some((counts, services))
+    builds::built_images(cluster.as_ref(), &project, &mut projection.services, now).await;
+    let databases = databases.map_or_else(|_| Vec::new(), |found| found.items);
+    let services = projection
+        .services
+        .iter()
+        .filter(|s| !s.workload.is_owned_job());
+    let counts = ProjectHealth::count(
+        services
+            .clone()
+            .filter(|s| !part_of_database(s, &databases))
+            .map(|s| s.status.health)
+            .chain(databases.iter().map(|d| d.state.health())),
+    );
+    Health::Read(counts, services.map(service_summary).collect())
+}
+
+/// Whether a database controls the service's workload.
+fn part_of_database(
+    service: &zeabur_model::Service,
+    databases: &[zeabur_modules::databases::Database],
+) -> bool {
+    service
+        .workload
+        .owner_references
+        .iter()
+        .filter(|r| r.controller == Some(true))
+        .any(|r| {
+            databases.iter().any(|d| {
+                d.kind == r.kind
+                    && d.name == r.name
+                    && d.api_group == zeabur_model::adapters::api_group(&r.api_version)
+            })
+        })
 }
 
 /// A service as the project list shows it.
@@ -195,9 +285,9 @@ fn service_summary(service: &zeabur_model::Service) -> ServiceSummary {
     }
 }
 
-/// Builds the projection's input from what the cluster returned. Secrets arrive without values;
-/// only their key counts travel on.
-pub(crate) fn snapshot(objects: NamespaceObjects) -> (Snapshot, Vec<UnreadableView>) {
+/// Builds the projection's input from what the cluster returned, as of `now` (the server's
+/// clock). Secrets arrive without values; only their key counts travel on.
+pub fn snapshot(objects: NamespaceObjects, now: Timestamp) -> (Snapshot, Vec<Status>) {
     let mut secret_key_counts = std::collections::BTreeMap::new();
     let secrets = objects
         .secrets
@@ -223,12 +313,17 @@ pub(crate) fn snapshot(objects: NamespaceObjects) -> (Snapshot, Vec<UnreadableVi
         secret_key_counts,
         persistent_volume_claims: objects.persistent_volume_claims,
         ingresses: objects.ingresses,
-        now: Some(Timestamp::now()),
+        horizontal_pod_autoscalers: objects.horizontal_pod_autoscalers,
+        pod_disruption_budgets: objects.pod_disruption_budgets,
+        others: Vec::new(),
+        declared: Vec::new(),
+        owners: Vec::new(),
+        now: Some(now),
     };
     let unreadable = objects
         .unreadable
         .into_iter()
-        .map(UnreadableView::from)
+        .map(zeabur_kube::Unreadable::into_status)
         .collect();
     (snapshot, unreadable)
 }
@@ -236,19 +331,49 @@ pub(crate) fn snapshot(objects: NamespaceObjects) -> (Snapshot, Vec<UnreadableVi
 pub(crate) async fn document_of(
     cluster: &dyn Cluster,
     project: &str,
+    now: Timestamp,
 ) -> Result<ProjectDocument, ApiError> {
-    Ok(read(cluster, project).await?.document)
+    Ok(read(cluster, project, now).await?.document)
 }
 
 /// One read of a project: the document and what it was made from.
 pub(crate) struct ProjectRead {
     pub(crate) document: ProjectDocument,
     pub(crate) snapshot: Snapshot,
-    pub(crate) http_routes: Vec<serde_json::Value>,
+    pub(crate) http_routes: Vec<zeabur_model::http_route::HttpRoute>,
     pub(crate) events: Vec<zeabur_gaps::Event>,
 }
 
-pub(crate) async fn read(cluster: &dyn Cluster, project: &str) -> Result<ProjectRead, ApiError> {
+/// What the controllers of the failed Jobs record in `status.conditions`, from the owners
+/// [`owners::read`] found. A controller that is gone, not served or not readable says nothing;
+/// the Job's own conditions still do.
+fn job_owners(snapshot: &Snapshot) -> Vec<zeabur_gaps::Owner> {
+    zeabur_gaps::failed_job_owners(snapshot)
+        .into_iter()
+        .filter_map(|owner| {
+            let group = zeabur_model::adapters::api_group(&owner.api_version);
+            let found = snapshot.owners.iter().find(|o| {
+                zeabur_model::adapters::api_group(&o.api_version) == group
+                    && o.kind == owner.kind
+                    && o.metadata.name.as_deref() == Some(owner.name.as_str())
+                    && o.metadata.uid.as_deref() == Some(owner.uid.as_str())
+            })?;
+            Some(zeabur_gaps::Owner {
+                group: group.to_owned(),
+                kind: owner.kind.clone(),
+                name: owner.name.clone(),
+                uid: owner.uid.clone(),
+                status: found.status.clone()?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn read(
+    cluster: &dyn Cluster,
+    project: &str,
+    now: Timestamp,
+) -> Result<ProjectRead, ApiError> {
     let (objects, events) = futures_util::future::join(
         cluster.namespace_objects(project),
         cluster.list::<Event>(Some(project)),
@@ -257,39 +382,69 @@ pub(crate) async fn read(cluster: &dyn Cluster, project: &str) -> Result<Project
     let objects = objects
         .map_err(|e| read_problem(e, &format!("project {project}"), project_read(project)))?;
     let http_routes = objects.http_routes.clone();
-    let (snapshot, mut unreadable) = snapshot(objects);
+    let (mut snapshot, mut unreadable) = snapshot(objects, now);
+    owners::read(cluster, &mut snapshot).await;
     let mut projection = zeabur_graph::project(&snapshot);
     zeabur_graph::with_http_routes(&mut projection, &http_routes);
+    for owner in &mut projection.owners {
+        if zeabur_modules::backups::is_backup_kind(
+            zeabur_model::adapters::api_group(&owner.api_version),
+            &owner.kind,
+        ) {
+            owner.capability = Some(zeabur_model::placement::Capability::Backups);
+        }
+    }
     // Diagnoses read the namespace's events too. Without them (refused, or the read failed) the
     // pods' status still tells most of it, so the document is served and the refusal is named.
     let events: Vec<zeabur_gaps::Event> = match events {
         Ok(events) => events.iter().map(zeabur_gaps::Event::from_kube).collect(),
         Err(zeabur_kube::ClusterError::Status(status)) => {
-            unreadable.push(UnreadableView {
-                resource: "events.events.k8s.io".to_owned(),
-                kubernetes: status,
-            });
+            unreadable.push(crate::views::refused("events.k8s.io", "events", status));
             Vec::new()
         }
         Err(_) => Vec::new(),
     };
     // A refused list leaves `snapshot.services` empty; it says nothing about which exist.
-    let services_readable = !unreadable.iter().any(|u| u.resource == "services");
+    let services_readable = !unreadable.iter().any(|u| u.resource() == "services");
+    let owners = job_owners(&snapshot);
     let namespace = zeabur_gaps::Namespace::new(&snapshot, &events, &http_routes)
-        .services_readable(services_readable);
+        .services_readable(services_readable)
+        .owners(&owners);
     for service in &mut projection.services {
         service.diagnoses = namespace.diagnose(service);
     }
-    builds::built_images(cluster, project, &mut projection.services).await;
+    let mut policy_unreadable = Vec::new();
+    let (nodes_unreadable, (), network_policy) = futures_util::join!(
+        node_addresses(cluster, &snapshot, &mut projection.endpoints),
+        builds::built_images(cluster, project, &mut projection.services, now),
+        network_policy::extension(
+            cluster,
+            &snapshot,
+            &projection.connections,
+            &mut policy_unreadable
+        ),
+    );
+    unreadable.extend(nodes_unreadable);
+    unreadable.extend(policy_unreadable);
+    for service in &mut projection.services {
+        service.verdict = Some(crate::services::verdict::of(service, now));
+    }
+    let health = ProjectHealth::count(
+        projection
+            .services
+            .iter()
+            .filter(|s| !s.workload.is_owned_job())
+            .map(|s| s.status.health),
+    );
     let extensions = ProjectExtensions {
-        network_policy: network_policy::extension(cluster, &snapshot, &projection, &mut unreadable)
-            .await?,
+        network_policy: network_policy?,
     };
     Ok(ProjectRead {
         document: ProjectDocument {
             id: id::project(project),
+            health,
             project: projection,
-            unreadable,
+            errors: unreadable,
             extensions,
         },
         snapshot,
@@ -298,16 +453,46 @@ pub(crate) async fn read(cluster: &dyn Cluster, project: &str) -> Result<Project
     })
 }
 
+/// Adds the node addresses of every node port, read with the person's own credential. Members may
+/// list nodes (`zeabur-member`), so this asks for no new right. Without a node port nothing is
+/// read. A refused list is returned, and the node ports stay without addresses.
+async fn node_addresses(
+    cluster: &dyn Cluster,
+    snapshot: &Snapshot,
+    endpoints: &mut [zeabur_model::Endpoint],
+) -> Option<Status> {
+    let has_node_port = endpoints
+        .iter()
+        .flat_map(|e| &e.ports)
+        .any(|p| p.node_port.is_some());
+    if !has_node_port {
+        return None;
+    }
+    match cluster.list::<Node>(None).await {
+        Ok(nodes) => {
+            zeabur_graph::with_node_addresses(endpoints, &nodes, snapshot);
+            None
+        }
+        Err(zeabur_kube::ClusterError::Status(status)) => {
+            Some(crate::views::refused("", "nodes", status))
+        }
+        Err(_) => None,
+    }
+}
+
 /// A project's services, the resources they use, and how they relate: the project document.
 #[utoipa::path(get, path = "/api/v1/projects/{project}", tag = "projects",
     operation_id = "getProject",
-    params(("project" = String, Path, description = "The project's namespace")),
-    responses((status = 200, body = ProjectDocument), (status = 403, body = Problem, content_type = PROBLEM)))]
+    params(("project" = crate::rules::ProjectName, Path, description = "The project's namespace")),
+    responses((status = 200, body = ProjectDocument), Problems<403>))]
 pub(crate) async fn get(
+    State(state): State<AppState>,
     Person(cluster): Person,
     Path(project): Path<String>,
 ) -> Result<Json<ProjectDocument>, ApiError> {
-    Ok(Json(document_of(cluster.as_ref(), &project).await?))
+    Ok(Json(
+        document_of(cluster.as_ref(), &project, (state.clock)()).await?,
+    ))
 }
 
 /// The `404` for a service or resource the project document does not have.
@@ -316,4 +501,95 @@ pub(crate) fn not_found(project: &str, kind: &str, name: &str) -> ApiError {
         Kind::NotFound,
         format!("Project {project} has no {kind} named {name}, or you cannot see it."),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use zeabur_graph::OwnerObject;
+    use zeabur_kube::k8s_openapi::api::batch::v1::{Job, JobCondition, JobStatus};
+    use zeabur_kube::k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference};
+    use zeabur_model::readiness::{Condition, GenericStatus};
+
+    use super::*;
+
+    fn failed_job(name: &str, backup: &str) -> Job {
+        Job {
+            metadata: ObjectMeta {
+                name: Some(name.to_owned()),
+                owner_references: Some(vec![OwnerReference {
+                    api_version: "k8up.io/v1".to_owned(),
+                    kind: "Backup".to_owned(),
+                    name: backup.to_owned(),
+                    uid: format!("{backup}-uid"),
+                    controller: Some(true),
+                    ..OwnerReference::default()
+                }]),
+                ..ObjectMeta::default()
+            },
+            status: Some(JobStatus {
+                conditions: Some(vec![JobCondition {
+                    type_: "Failed".to_owned(),
+                    status: "True".to_owned(),
+                    ..JobCondition::default()
+                }]),
+                ..JobStatus::default()
+            }),
+            ..Job::default()
+        }
+    }
+
+    fn backup(name: &str, status: Option<GenericStatus>) -> OwnerObject {
+        OwnerObject {
+            api_version: "k8up.io/v1".to_owned(),
+            kind: "Backup".to_owned(),
+            resource: "backups".to_owned(),
+            metadata: ObjectMeta {
+                name: Some(name.to_owned()),
+                uid: Some(format!("{name}-uid")),
+                ..ObjectMeta::default()
+            },
+            status,
+        }
+    }
+
+    #[test]
+    fn a_failed_job_gets_its_controllers_status_from_the_owners_read() {
+        let says = GenericStatus {
+            conditions: vec![Condition {
+                type_: "Completed".to_owned(),
+                status: "False".to_owned(),
+                reason: Some("Failed".to_owned()),
+                message: Some("repository is locked".to_owned()),
+                ..Condition::default()
+            }],
+            ..GenericStatus::default()
+        };
+        let snapshot = Snapshot {
+            jobs: vec![
+                failed_job("nightly-1", "nightly"),
+                failed_job("hourly-1", "hourly"),
+            ],
+            owners: vec![
+                backup("nightly", Some(says.clone())),
+                backup("hourly", None),
+            ],
+            ..Snapshot::default()
+        };
+
+        let owners = job_owners(&snapshot);
+
+        let read: Vec<(&str, &GenericStatus)> = owners
+            .iter()
+            .map(|o| (o.name.as_str(), &o.status))
+            .collect();
+        assert_eq!(
+            read,
+            [("nightly", &says)],
+            "an unreadable owner says nothing"
+        );
+        assert_eq!(
+            (owners[0].group.as_str(), owners[0].kind.as_str()),
+            ("k8up.io", "Backup")
+        );
+    }
 }

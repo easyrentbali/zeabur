@@ -3,7 +3,7 @@
 `zeaburctl`: the command-line tool for people using a cluster.
 
 - `zeaburctl ui`: the web interface on this machine, with the current kubeconfig context.
-- `zeaburctl doctor`: checks the cluster version, the Zeabur Identity setup and recommended components.
+- `zeaburctl doctor`: checks the cluster version, the Zeabur Identity setup and components behind their tested version.
 
 ## `zeaburctl doctor`
 
@@ -33,5 +33,5 @@ stderr and the empty stdout.
 
 ## Features
 
-- `ui` (default): embed the web interface (`zeabur-ui`). `--no-default-features` builds without
-  it and needs no JavaScript toolchain.
+- `ui` (default): embed the web interface (`zeabur-local`'s `ui`). `--no-default-features`
+  builds without it and needs no JavaScript toolchain.

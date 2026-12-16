@@ -14,16 +14,24 @@ use std::pin::Pin;
 use futures_util::Stream;
 use futures_util::future::BoxFuture;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
+use k8s_openapi::api::autoscaling::v2::HorizontalPodAutoscaler;
 use k8s_openapi::api::batch::v1::{CronJob, Job};
 use k8s_openapi::api::core::v1::{
     ConfigMap, Namespace, PersistentVolumeClaim, Pod, Secret, Service,
 };
 use k8s_openapi::api::events::v1::Event;
 use k8s_openapi::api::networking::v1::Ingress;
+use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+#[expect(
+    clippy::disallowed_types,
+    reason = "the cluster port carries objects of any kind as on the wire"
+)]
 use kube::api::DynamicObject;
 use serde::de::DeserializeOwned;
-use zeabur_core::problem::{Denied, KubernetesStatus, Problem};
+use zeabur_core::problem::{Denied, Problem, Status};
+use zeabur_model::http_route::HttpRoute;
+use zeabur_model::table::Table;
 
 use crate::objects::{AccessRules, ResourceRef, ServedResource};
 
@@ -35,6 +43,14 @@ pub type Answer<'a, T> = BoxFuture<'a, Result<T, ClusterError>>;
 
 /// Lines of a followed log, as they arrive.
 pub type LogLines = Pin<Box<dyn Stream<Item = Result<String, ClusterError>> + Send>>;
+
+/// The states of one object, as [`Cluster::watch_object`] follows it: `None` while it does not
+/// exist.
+///
+/// Edge: the object is of any kind.
+#[expect(clippy::disallowed_types, reason = "the object is of any kind")]
+pub type ObjectStates<'a> =
+    Pin<Box<dyn Stream<Item = Result<Option<DynamicObject>, ClusterError>> + Send + 'a>>;
 
 /// A command run in a container ([`Cluster::exec`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +214,16 @@ pub trait Cluster: Send + Sync {
         command: &'a [String],
     ) -> Answer<'a, ExecStream>;
 
+    /// A connection to `port` of `pod` through kube-apiserver (`pods/portforward` over a
+    /// WebSocket), as `kubectl port-forward` opens one with the person's rights. It ends when
+    /// either side closes it.
+    fn port_forward<'a>(
+        &'a self,
+        namespace: &'a str,
+        pod: &'a str,
+        port: u16,
+    ) -> Answer<'a, tokio::io::DuplexStream>;
+
     /// A Secret's values. Only on an explicit request from the person; never cached or logged.
     fn reveal_secret<'a>(
         &'a self,
@@ -227,11 +253,25 @@ pub trait Cluster: Send + Sync {
 
     /// The objects of `resource` in `namespace` (every namespace when `None`); `None` when its
     /// API is not installed. A Secret's values are hidden ([`crate::objects`]).
+    ///
+    /// Edge: `resource` is any kind the cluster serves.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "`resource` is any kind the cluster serves"
+    )]
     fn list_objects<'a>(
         &'a self,
         resource: &'a ResourceRef,
         namespace: Option<&'a str>,
     ) -> Answer<'a, Option<Vec<DynamicObject>>>;
+
+    /// The objects of `resource` in `namespace` as kube-apiserver's Table rendering, the columns
+    /// `kubectl get` prints; `None` when its API is not installed.
+    fn list_table<'a>(
+        &'a self,
+        resource: &'a ResourceRef,
+        namespace: &'a str,
+    ) -> Answer<'a, Option<Table>>;
 
     /// Only the metadata of the objects of `resource` in `namespace` (every namespace when
     /// `None`), as `kubectl get` reads it for a table; `None` when its API is not installed.
@@ -250,8 +290,8 @@ pub trait Cluster: Send + Sync {
         namespace: &'a str,
     ) -> Answer<'a, Option<Vec<ObjectMeta>>>;
 
-    /// What the person may do in `namespace`, from one `SelfSubjectRulesReview`: a hint for
-    /// which kinds a listing would be refused. See [`crate::objects`].
+    /// What the person may do in `namespace`, from one `SelfSubjectRulesReview`; read only through
+    /// [`AccessRules::read_only`]. See [`crate::objects`].
     fn access_rules<'a>(&'a self, namespace: &'a str) -> Answer<'a, AccessRules>;
 
     /// Whether kube-apiserver's authorizers allow the person `request`, from one
@@ -263,14 +303,15 @@ pub trait Cluster: Send + Sync {
     fn review_access<'a>(&'a self, request: &'a Denied) -> Answer<'a, bool>;
 
     /// The objects of a built-in kind, which kube-apiserver always serves, in `namespace` (every
-    /// namespace, or a cluster-scoped kind, when `None`): no discovery check first, and a refusal
-    /// is an error. A Secret's values are hidden ([`crate::objects`]). Read it typed with
-    /// [`ClusterExt::list`].
-    fn list_kind<'a>(
+    /// namespace, or a cluster-scoped kind, when `None`), as kube-apiserver sent them: no
+    /// discovery check first, and a refusal is an error. Read them typed with
+    /// [`ClusterExt::list`], or as they are with [`ClusterExt::list_kind`]; either way a Secret's
+    /// values are hidden ([`crate::objects`]).
+    fn list_raw<'a>(
         &'a self,
         resource: &'a ResourceRef,
         namespace: Option<&'a str>,
-    ) -> Answer<'a, Vec<DynamicObject>>;
+    ) -> Answer<'a, RawList>;
 
     /// Only the metadata of the objects of a built-in kind in `namespace` (every namespace when
     /// `None`) that carry the label `key` with `value`: one list with a label selector, no
@@ -286,12 +327,33 @@ pub trait Cluster: Send + Sync {
     /// One object of `resource`; `None` when its API is not installed, a `404` error when the
     /// object does not exist ([`ClusterExt::find_object`] makes that `None` too). A Secret's
     /// values are hidden ([`crate::objects`]). `resource.kind` may be empty.
+    ///
+    /// Edge: `resource` is any kind the cluster serves.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "`resource` is any kind the cluster serves"
+    )]
     fn get_object<'a>(
         &'a self,
         resource: &'a ResourceRef,
         namespace: Option<&'a str>,
         name: &'a str,
     ) -> Answer<'a, Option<DynamicObject>>;
+
+    /// One object of `resource` (`None` while it does not exist): first as it is, then after
+    /// each change, until `timeout` passes. Lists it, then watches from the list's
+    /// `resourceVersion` with bookmarks, and lists again on `410 Gone` [k8s-watch]; the person
+    /// needs `list` and `watch`. The stream ends at the first error. A Secret's values are
+    /// hidden ([`crate::objects`]).
+    ///
+    /// [k8s-watch]: https://kubernetes.io/docs/reference/using-api/api-concepts/#efficient-detection-of-changes
+    fn watch_object<'a>(
+        &'a self,
+        resource: &'a ResourceRef,
+        namespace: Option<&'a str>,
+        name: &'a str,
+        timeout: std::time::Duration,
+    ) -> ObjectStates<'a>;
 
     // ── Writes ───────────────────────────────────────────────────────────────────────────────
     // Each write is one request as the person; kube-apiserver authorises it with their rights.
@@ -300,17 +362,30 @@ pub trait Cluster: Send + Sync {
     /// `resourceVersion`.
     fn write<'a>(&'a self, request: &'a WriteRequest) -> Answer<'a, Written>;
 
+    /// A token for ServiceAccount `name` in `namespace`, from a `TokenRequest` (`create` of
+    /// `serviceaccounts/token`) for the API server's own audience, valid for `seconds` or less
+    /// [k8s-token-request]. kube-apiserver may shorten it
+    /// (`--service-account-max-token-expiration`), so [`IssuedToken::expires_at`] is the expiry it
+    /// answered.
+    ///
+    /// [k8s-token-request]: https://kubernetes.io/docs/reference/kubernetes-api/authentication-resources/token-request-v1/
+    fn request_token<'a>(
+        &'a self,
+        namespace: &'a str,
+        name: &'a str,
+        seconds: i64,
+    ) -> Answer<'a, IssuedToken>;
+
     // ── Reads through the service proxy ──────────────────────────────────────────────────────
 
-    /// `GET path_and_query` of `service` through kube-apiserver's service proxy
-    /// (`/api/v1/namespaces/{namespace}/services/{name}:{port}/proxy/…`) [k8s-proxy], as the
-    /// person: the right it needs is `get` on `services/proxy` for that Service. The answer must
-    /// be JSON.
+    /// `GET path_and_query` of `service` through kube-apiserver's service proxy [k8s-proxy], as the
+    /// person: it needs `get` on `services/proxy` for that Service. The answer is the Service's own
+    /// body, of no kind Zeabur knows (the metrics store's JSON, the log store's JSON lines): an
+    /// edge, which the caller decodes. `path_and_query` is Zeabur's own (it starts with `/` and
+    /// is already encoded), never a person's.
     ///
-    /// kube-apiserver does not pass the person's identity on: it removes `Authorization` and the
-    /// impersonation headers before proxying [k8s-authn-filter], so the Service sees a request
-    /// without a user and cannot tell people apart. `path_and_query` is Zeabur's own (it starts
-    /// with `/` and is already encoded), never a person's.
+    /// The Service cannot tell people apart, as kube-apiserver removes `Authorization` and the
+    /// impersonation headers before proxying [k8s-authn-filter].
     ///
     /// [k8s-proxy]: https://kubernetes.io/docs/tasks/access-application-cluster/access-cluster-services/#manually-constructing-apiserver-proxy-urls
     /// [k8s-authn-filter]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/endpoints/filters/authentication.go
@@ -318,13 +393,14 @@ pub trait Cluster: Send + Sync {
         &'a self,
         service: &'a ServicePort,
         path_and_query: &'a str,
-    ) -> Answer<'a, serde_json::Value>;
+    ) -> Answer<'a, String>;
 }
 
 /// The typed reads built on [`Cluster`], for every implementation and for `dyn Cluster`.
 pub trait ClusterExt: Cluster {
     /// Every object of the built-in kind `K` in `namespace` (every namespace, or a
-    /// cluster-scoped kind, when `None`), as [`Cluster::list_kind`] reads them.
+    /// cluster-scoped kind, when `None`), as [`Cluster::list_raw`] reads them, decoded once from
+    /// the bytes kube-apiserver sent.
     fn list<K>(
         &self,
         namespace: Option<&str>,
@@ -333,20 +409,31 @@ pub trait ClusterExt: Cluster {
         K: k8s_openapi::Resource + DeserializeOwned,
     {
         let resource = ResourceRef::of::<K>();
-        async move {
-            self.list_kind(&resource, namespace)
-                .await?
-                .into_iter()
-                .map(|object| {
-                    serde_json::to_value(object)
-                        .and_then(serde_json::from_value)
-                        .map_err(|e| ClusterError::Decode(e.to_string()))
-                })
-                .collect()
-        }
+        async move { self.list_raw(&resource, namespace).await?.typed() }
+    }
+
+    /// The objects of a built-in kind as [`DynamicObject`]s, as [`Cluster::list_raw`] reads them.
+    ///
+    /// Edge: for a caller that reads each object alone, so one that does not read is named.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "for a caller that reads each object alone, so one that does not read is named"
+    )]
+    fn list_kind(
+        &self,
+        resource: &ResourceRef,
+        namespace: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<DynamicObject>, ClusterError>> + Send {
+        async move { self.list_raw(resource, namespace).await?.objects() }
     }
 
     /// [`Cluster::get_object`], with an object that does not exist as `None`.
+    ///
+    /// Edge: `resource` is any kind the cluster serves.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "`resource` is any kind the cluster serves"
+    )]
     fn find_object(
         &self,
         resource: &ResourceRef,
@@ -358,6 +445,28 @@ pub trait ClusterExt: Cluster {
                 Err(error) if error.is_not_found() => Ok(None),
                 other => other,
             }
+        }
+    }
+
+    /// One object of the built-in kind `K`, decoded; `None` when it does not exist. A Secret's
+    /// values are hidden ([`crate::objects`]).
+    fn find<K>(
+        &self,
+        namespace: Option<&str>,
+        name: &str,
+    ) -> impl Future<Output = Result<Option<K>, ClusterError>> + Send
+    where
+        K: k8s_openapi::Resource + DeserializeOwned,
+    {
+        let resource = ResourceRef::of::<K>();
+        async move {
+            let Some(object) = self.find_object(&resource, namespace, name).await? else {
+                return Ok(None);
+            };
+            serde_json::to_value(object)
+                .and_then(serde_json::from_value)
+                .map(Some)
+                .map_err(|e| ClusterError::Decode(e.to_string()))
         }
     }
 
@@ -393,6 +502,85 @@ pub trait ClusterExt: Cluster {
 }
 
 impl<C: Cluster + ?Sized> ClusterExt for C {}
+
+/// The answer to a LIST as kube-apiserver sent it, decoded when it is read.
+///
+/// Decoding straight from these bytes into the type a caller wants keeps each object from being
+/// parsed into an intermediate tree first. Secrets are decoded without their values
+/// ([`crate::objects`]).
+#[derive(Debug, Clone)]
+pub struct RawList {
+    secrets: bool,
+    body: Vec<u8>,
+}
+
+impl RawList {
+    /// The body of a LIST of `resource`.
+    #[must_use]
+    pub fn new(resource: &ResourceRef, body: Vec<u8>) -> Self {
+        Self {
+            secrets: resource.is_secret(),
+            body,
+        }
+    }
+
+    /// The objects as [`DynamicObject`]s. A Secret's values are hidden.
+    ///
+    /// Edge: the list is of any kind.
+    ///
+    /// # Errors
+    /// [`ClusterError::Decode`] when the body is not a list of objects.
+    #[expect(clippy::disallowed_types, reason = "the list is of any kind")]
+    pub fn objects(&self) -> Result<Vec<DynamicObject>, ClusterError> {
+        if self.secrets {
+            return crate::secrets::list(&self.body);
+        }
+        decode(&self.body)
+    }
+
+    /// The body of a LIST of `objects`, as the in-memory cluster answers.
+    ///
+    /// Edge: the objects are of any kind.
+    ///
+    /// # Errors
+    /// [`ClusterError::Decode`] when an object cannot be written out.
+    #[cfg(feature = "memory")]
+    #[expect(clippy::disallowed_types, reason = "the objects are of any kind")]
+    pub fn of(resource: &ResourceRef, objects: &[DynamicObject]) -> Result<Self, ClusterError> {
+        let body = serde_json::to_vec(&serde_json::json!({ "items": objects }))
+            .map_err(|e| ClusterError::Decode(e.to_string()))?;
+        Ok(Self::new(resource, body))
+    }
+
+    /// The objects as `K`.
+    ///
+    /// # Errors
+    /// [`ClusterError::Decode`] when the body is not a list of `K`.
+    pub fn typed<K: DeserializeOwned>(&self) -> Result<Vec<K>, ClusterError> {
+        if self.secrets {
+            return self
+                .objects()?
+                .into_iter()
+                .map(|object| {
+                    serde_json::to_value(object)
+                        .and_then(serde_json::from_value)
+                        .map_err(|e| ClusterError::Decode(e.to_string()))
+                })
+                .collect();
+        }
+        decode(&self.body)
+    }
+}
+
+fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<Vec<T>, ClusterError> {
+    #[derive(serde::Deserialize)]
+    struct Items<T> {
+        items: Option<Vec<T>>,
+    }
+    serde_json::from_slice::<Items<T>>(body)
+        .map(|list| list.items.unwrap_or_default())
+        .map_err(|e| ClusterError::Decode(e.to_string()))
+}
 
 /// A port of a Service, as the service proxy names it: `namespace/name:port`, the port by number
 /// or by name.
@@ -432,6 +620,8 @@ pub struct ClusterPod {
     pub node_name: Option<String>,
     /// `status.phase`.
     pub phase: Option<String>,
+    /// When its `Ready` condition last turned `True`, while it is Ready.
+    pub ready_since: Option<k8s_openapi::jiff::Timestamp>,
     /// Its regular containers.
     pub containers: Vec<ContainerResources>,
     /// Its init containers, in order; sidecars are marked.
@@ -515,23 +705,64 @@ impl ObjectTarget {
 }
 
 /// How a write changes its object.
+///
+/// Edge: each body is the JSON that goes on the wire, an object of any kind or a patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteBody {
     /// A new object, `apiVersion`, `kind` and `metadata` included, created with `POST` to its
     /// collection; refused (`409 AlreadyExists`) when one of that name exists.
-    Create(serde_json::Value),
+    Create(WireJson),
+    /// A new object as [`WriteBody::Create`], created as another field manager. The `POST` records
+    /// that manager's `Update` entry in `managedFields`, which a later server-side apply counts as
+    /// another manager's [k8s-ssa-managers].
+    ///
+    /// [k8s-ssa-managers]: https://kubernetes.io/docs/reference/using-api/server-side-apply/#field-management
+    CreateAs {
+        /// The field manager.
+        field_manager: &'static str,
+        /// The object, `apiVersion`, `kind` and `metadata` included.
+        object: WireJson,
+    },
     /// An RFC 6902 JSON Patch, an array of operations [rfc6902]; its `test` operations make it
     /// all-or-nothing against what was read.
     ///
     /// [rfc6902]: https://www.rfc-editor.org/rfc/rfc6902
-    JsonPatch(serde_json::Value),
+    JsonPatch(WireJson),
+    /// An RFC 7386 JSON Merge Patch [rfc7386]: the fields it names are set, a `null` removes one,
+    /// and nothing is tested against what was read.
+    ///
+    /// [rfc7386]: https://www.rfc-editor.org/rfc/rfc7386
+    MergePatch(WireJson),
+    /// A server-side apply of the whole object [k8s-ssa], `apiVersion`, `kind` and `metadata`
+    /// included: it creates the object or sets the fields it names, and kube-apiserver records
+    /// them as Zeabur's. Never forced, so a field another manager owns fails the write with
+    /// `409 Conflict` and names that manager.
+    ///
+    /// [k8s-ssa]: https://kubernetes.io/docs/reference/using-api/server-side-apply/
+    Apply(WireJson),
+    /// A server-side apply as [`WriteBody::Apply`], as another field manager. A later apply by
+    /// one manager removes only the fields it owns, so an apply as Zeabur that leaves out a field
+    /// keeps the field this manager wrote [k8s-ssa-managers].
+    ///
+    /// [k8s-ssa-managers]: https://kubernetes.io/docs/reference/using-api/server-side-apply/#field-management
+    ApplyAs {
+        /// The field manager.
+        field_manager: &'static str,
+        /// The object.
+        object: WireJson,
+        /// Send `force=true`: a field that another manager owns with another value becomes this
+        /// manager's, and the write does not fail with `409 Conflict` [k8s-ssa-conflicts].
+        ///
+        /// [k8s-ssa-conflicts]: https://kubernetes.io/docs/reference/using-api/server-side-apply/#conflicts
+        force: bool,
+    },
     /// An RFC 6902 JSON Patch of a Pod's `ephemeralcontainers` subresource
     /// [k8s-ephemeral]: kube-apiserver keeps only the change to `spec.ephemeralContainers` and
     /// refuses one that changes or removes a container already there. RBAC sees a `patch` of
     /// `pods/ephemeralcontainers`.
     ///
     /// [k8s-ephemeral]: https://kubernetes.io/docs/concepts/workloads/pods/ephemeral-containers/
-    EphemeralContainers(serde_json::Value),
+    EphemeralContainers(WireJson),
     /// A deletion, `DELETE` of the object with background propagation and these
     /// [`Preconditions`]; refused (`409 Conflict`) when the object no longer meets them.
     Delete(Preconditions),
@@ -551,6 +782,9 @@ pub struct Preconditions {
     /// `gracePeriodSeconds`: how long a pod's containers may take to stop; its own
     /// `terminationGracePeriodSeconds` when `None`, at once when `0`.
     pub grace_period_seconds: Option<u32>,
+    /// `propagationPolicy: Foreground` instead of `Background`: the object stays until the
+    /// garbage collector has deleted what it owns.
+    pub foreground: bool,
 }
 
 /// One write to one object.
@@ -566,14 +800,49 @@ pub struct WriteRequest {
     pub dry_run: bool,
 }
 
+/// A token kube-apiserver issued ([`Cluster::request_token`]). Shown once; never logged.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IssuedToken {
+    /// `status.token`.
+    pub token: String,
+    /// `status.expirationTimestamp`.
+    pub expires_at: k8s_openapi::jiff::Timestamp,
+}
+
+impl std::fmt::Debug for IssuedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedToken")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a write left behind.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Written {
     /// The object's `resourceVersion` after the write.
     pub resource_version: Option<String>,
+    /// The object's `metadata.generation` after the write, for the kinds that keep one.
+    pub generation: Option<i64>,
+    /// The object's `metadata.uid` after the write.
+    pub uid: Option<String>,
+    /// The object as kube-apiserver answered, with its defaults and admission's changes; `None`
+    /// for a delete. A Secret has its keys and no values, as [`crate::objects`] reads one.
+    ///
+    /// Edge: the object is of any kind.
+    pub object: Option<WireJson>,
+    /// The text of each `Warning` header of the answer, a dry run's too: what Pod Security
+    /// admission, a deprecated API or a `ValidatingAdmissionPolicy` says about a write it allows.
+    pub warnings: Vec<String>,
 }
 
 pub use zeabur_core::names::GatewayRef;
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "a write body or its answer is JSON of any kind on the wire"
+)]
+type WireJson = serde_json::Value;
 
 /// The person, as the cluster sees them.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -582,6 +851,8 @@ pub struct Identity {
     pub username: String,
     /// Groups.
     pub groups: Vec<String>,
+    /// What the authenticator added, such as the display name.
+    pub extra: BTreeMap<String, Vec<String>>,
 }
 
 /// Which part of a container's log to read.
@@ -635,9 +906,13 @@ pub struct NamespaceObjects {
     pub persistent_volume_claims: Vec<PersistentVolumeClaim>,
     /// Ingresses.
     pub ingresses: Vec<Ingress>,
-    /// Gateway API HTTPRoutes, as JSON (no typed bindings ship with k8s-openapi); empty when
-    /// the CRD is not installed.
-    pub http_routes: Vec<serde_json::Value>,
+    /// `HorizontalPodAutoscalers` (`autoscaling/v2`).
+    pub horizontal_pod_autoscalers: Vec<HorizontalPodAutoscaler>,
+    /// `PodDisruptionBudgets` (`policy/v1`).
+    pub pod_disruption_budgets: Vec<PodDisruptionBudget>,
+    /// Gateway API HTTPRoutes, one that does not read fully with its [`HttpRoute::errors`]; empty
+    /// when the CRD is not installed.
+    pub http_routes: Vec<HttpRoute>,
     /// Kinds that could not be listed, with kube-apiserver's answer.
     pub unreadable: Vec<Unreadable>,
 }
@@ -648,7 +923,47 @@ pub struct Unreadable {
     /// The resource, as `group/resource` (`deployments.apps`, `secrets`).
     pub resource: String,
     /// kube-apiserver's answer.
-    pub status: KubernetesStatus,
+    pub status: Status,
+}
+
+impl Unreadable {
+    /// kube-apiserver's answer, naming the resource in `details` as `NewForbidden` does when the
+    /// answer did not.
+    #[must_use]
+    pub fn into_status(self) -> Status {
+        let Self { resource, status } = self;
+        if status.details.as_ref().is_some_and(|d| !d.kind.is_empty()) {
+            return status;
+        }
+        let (kind, group) = resource.split_once('.').unwrap_or((resource.as_str(), ""));
+        let mut details = status.details.as_deref().cloned().unwrap_or_default();
+        kind.clone_into(&mut details.kind);
+        group.clone_into(&mut details.group);
+        status.with_details(details)
+    }
+}
+
+impl From<Unreadable> for Status {
+    fn from(unreadable: Unreadable) -> Self {
+        unreadable.into_status()
+    }
+}
+
+/// Container image references from a workload template; never environment or Secret values.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkloadImages {
+    /// Deployment, StatefulSet or DaemonSet.
+    pub kind: String,
+    /// The workload's namespace.
+    pub namespace: String,
+    /// The workload's name.
+    pub name: String,
+    /// Metadata labels used by catalogue detection.
+    pub labels: BTreeMap<String, String>,
+    /// Pod template labels used to associate runtime images with a component.
+    pub template_labels: BTreeMap<String, String>,
+    /// Container name to configured image reference.
+    pub images: BTreeMap<String, String>,
 }
 
 /// Facts about the whole cluster, for capability detection.
@@ -677,6 +992,8 @@ pub struct ClusterFacts {
     /// The `spec.version` of those `HelmChart` objects that name one, as `namespace/name` →
     /// version.
     pub k3s_helm_chart_versions: BTreeMap<String, String>,
+    /// The labels of those `HelmChart` objects, as `namespace/name` → labels.
+    pub k3s_helm_chart_labels: BTreeMap<String, BTreeMap<String, String>>,
     /// The `HelmChart` objects RKE2 deploys from its own charts, which carry the
     /// `rke2.cattle.io/inject-cluster-config: "true"` annotation, as `namespace/name` → the
     /// `helm.cattle.io/chart-url` annotation (empty when absent) [rke2-charts].
@@ -686,6 +1003,8 @@ pub struct ClusterFacts {
     /// Labels of every Deployment, StatefulSet and DaemonSet the person can list, for detection
     /// by workload labels.
     pub workload_labels: Vec<(String, BTreeMap<String, String>)>,
+    /// Workload template images for installed version provenance.
+    pub workload_images: Vec<WorkloadImages>,
     /// Probes that could not run.
     pub unreadable: Vec<Unreadable>,
 }
@@ -695,7 +1014,7 @@ pub struct ClusterFacts {
 pub enum ClusterError {
     /// kube-apiserver answered with an error status.
     #[error("kube-apiserver: {0:?}")]
-    Status(KubernetesStatus),
+    Status(Status),
     /// kube-apiserver could not be reached, or the connection failed.
     #[error("cannot reach kube-apiserver: {0}")]
     Transport(String),
@@ -730,13 +1049,20 @@ impl ClusterError {
         }
     }
 
-    /// Whether kube-apiserver refused the person (see [`KubernetesStatus::is_refusal`]).
+    /// Whether a write's answer was lost: the connection failed, or the answer could not be read,
+    /// so kube-apiserver may or may not have made the write.
+    #[must_use]
+    pub const fn is_lost(&self) -> bool {
+        matches!(self, Self::Transport(_) | Self::Decode(_))
+    }
+
+    /// Whether kube-apiserver refused the person (see [`Status::is_refusal`]).
     #[must_use]
     pub const fn is_refused(&self) -> bool {
         matches!(self, Self::Status(status) if status.is_refusal())
     }
 
-    /// Whether kube-apiserver answered `404` (see [`KubernetesStatus::is_not_found`]); a name
+    /// Whether kube-apiserver answered `404` (see [`Status::is_not_found`]); a name
     /// refused before it was sent is not this.
     #[must_use]
     pub const fn is_not_found(&self) -> bool {

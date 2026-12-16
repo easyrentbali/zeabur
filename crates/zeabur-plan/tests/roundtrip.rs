@@ -7,6 +7,12 @@
 //!
 //! [quickcheck]: https://www.cs.tufts.edu/comp/150FP/archive/john-hughes/quick.pdf
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "tests build JSON fixtures"
+)]
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +22,7 @@ mod tests {
     use zeabur_graph::{Snapshot, project};
     use zeabur_model::{Project, Resource, Service, WorkloadKind, WorkloadRef};
     use zeabur_plan::rules::EnvEdit;
-    use zeabur_plan::{Change, Input, Plan, PlanRequest, ResourceRef, plan};
+    use zeabur_plan::{Change, Input, Plan, PlanRequest, Reads, ResourceRef, plan};
 
     /// One generated workload.
     #[derive(Debug, Clone)]
@@ -192,8 +198,11 @@ mod tests {
             .collect();
         plan(
             Input {
-                secret_values: &secrets,
-                objects: &objects,
+                reads: Reads {
+                    secret_values: &secrets,
+                    objects: &objects,
+                    ..Reads::default()
+                },
                 ..Input::new(snapshot, "2026-10-15T00:00:00Z")
             },
             &PlanRequest { changes },
@@ -386,10 +395,11 @@ mod tests {
             let service = service(&projected, "web");
             prop_assert_eq!(service.workload.replicas.as_ref().map(|r| r.desired), Some(replicas));
             let resources = service.containers[0].resources.clone().unwrap();
-            prop_assert_eq!(resources.requests.cpu, Some(format!("{cpu}m")));
-            prop_assert_eq!(resources.requests.memory, Some(format!("{memory}Mi")));
-            prop_assert_eq!(resources.limits.memory, Some(format!("{}Mi", memory + headroom)));
-            prop_assert_eq!(resources.limits.cpu, None);
+            let written = |list: &zeabur_model::ResourceList, name: &str| list.get(name).map(str::to_owned);
+            prop_assert_eq!(written(&resources.requests, "cpu"), Some(format!("{cpu}m")));
+            prop_assert_eq!(written(&resources.requests, "memory"), Some(format!("{memory}Mi")));
+            prop_assert_eq!(written(&resources.limits, "memory"), Some(format!("{}Mi", memory + headroom)));
+            prop_assert_eq!(resources.limits.get("cpu"), None);
             prop_assert_eq!(literal_env(&projected, "other"), literal_env(&before, "other"));
             prop_assert_eq!(projected.connections, before.connections);
         }
@@ -403,7 +413,7 @@ mod tests {
             edited["spec"]["template"]["spec"]["containers"][0]["image"] = json!(format!("example/app:{tag}"));
             edited["metadata"]["labels"] = json!({"team": label});
             let yaml = serde_json::to_string(&edited).unwrap();
-            let plan = planned(&snapshot, vec![Change::Edit { resource: deployments(), name: "web".to_owned(), yaml }]);
+            let plan = planned(&snapshot, vec![Change::Edit { resource: deployments(), name: "web".to_owned(), yaml, spec_only: false }]);
             // The YAML the plan dialog shows is the objects as planned.
             let want = format!("image: example/app:{tag}");
             let written = |yaml: &Option<String>| {

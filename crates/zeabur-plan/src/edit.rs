@@ -1,21 +1,28 @@
-//! A YAML edit as a JSON Patch: what differs between the object as read and the object as the
-//! person edited it, each change guarded by a `test` of the value it replaces [rfc6902].
+//! A YAML edit as a JSON Patch: the difference between the object as read and the object as the
+//! person edited it (`json_patch::diff`) [rfc6902].
 //!
 //! Fields the server owns (`status`, `metadata.resourceVersion`, `uid`, `generation`,
 //! `creationTimestamp`, `managedFields`, …) and the annotations controllers and tools keep for
-//! themselves ([`MANAGED_ANNOTATIONS`]) are left as they are, whether the edit keeps, changes or
-//! drops them: the YAML a person edits leaves them out. Lists merged by key
-//! ([`crate::json::list_key`]: containers, env, mounts, ports, …) are compared entry by entry, so
-//! editing one container does not touch the others. Other lists are replaced whole, and so is a
-//! keyed list whose kept entries change order or that gains an entry before one it keeps.
+//! themselves ([`MANAGED_ANNOTATIONS`]) are kept as read, whether the edit keeps, changes or drops
+//! them: the YAML a person edits leaves them out. Lists are compared by position.
+//!
+//! The plan's precondition pins the object: its `metadata.generation`, or its `resourceVersion`
+//! when it has no generation. The generation changes with the spec only
+//! [k8s-conventions-metadata], so a patch of an object with a generation first tests each
+//! metadata field it changes (labels, annotations, finalizers), as read.
 //!
 //! [rfc6902]: https://www.rfc-editor.org/rfc/rfc6902
+//! [k8s-conventions-metadata]: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#metadata
+
+use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 pub use zeabur_graph::manifest::LAST_APPLIED;
 
-use crate::fields::Step;
-use crate::json::{add, escape, list_key, remove, replace, test};
+use crate::json::test;
+
+#[expect(clippy::disallowed_types, reason = "a JSON Patch operation is JSON")]
+type PatchOperation = Value;
 
 /// Annotations an edit never changes.
 ///
@@ -36,6 +43,11 @@ const EDIT_IGNORES: [&str; 3] = [
 
 /// `object` without what an edit never changes.
 #[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub fn editable(object: &Value) -> Value {
     let mut out = object.clone();
     if let Some(map) = out.as_object_mut() {
@@ -63,203 +75,101 @@ pub fn editable(object: &Value) -> Value {
     out
 }
 
-/// One change of the patch, and the field it touches in `managedFields` terms.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EditOperation {
-    /// The `test` and the change.
-    pub operations: Vec<Value>,
-    /// The field, for ownership.
-    pub field: Vec<Step>,
-    /// The field, dotted, for a person.
-    pub shown: String,
+/// `edited` with what an edit never changes taken from `current`.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
+fn kept(current: &Value, edited: &Value) -> Value {
+    let mut wanted = editable(edited);
+    let (Some(read), Some(out)) = (current.as_object(), wanted.as_object_mut()) else {
+        return wanted;
+    };
+    if let Some(status) = read.get("status") {
+        out.insert("status".to_owned(), status.clone());
+    }
+    let Some(read) = read.get("metadata").and_then(Value::as_object) else {
+        return wanted;
+    };
+    let Some(metadata) = out
+        .entry("metadata")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+    else {
+        return wanted;
+    };
+    for field in zeabur_graph::manifest::SERVER_METADATA
+        .iter()
+        .chain(&EDIT_IGNORES)
+    {
+        if let Some(value) = read.get(*field) {
+            metadata.insert((*field).to_owned(), value.clone());
+        }
+    }
+    let managed: Map<String, Value> = read
+        .get("annotations")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| MANAGED_ANNOTATIONS.contains(&name.as_str()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    if !managed.is_empty()
+        && let Some(annotations) = metadata
+            .entry("annotations")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+    {
+        annotations.extend(managed);
+    }
+    wanted
 }
 
-/// The operations that turn `current` into `edited`, both [`editable`].
+/// The operations that turn `current`, the object as read, into `edited`, the object as the
+/// person wrote it: one group per change, after a `test` of the metadata field it is the first
+/// to change.
 #[must_use]
-pub fn edit_operations(current: &Value, edited: &Value) -> Vec<EditOperation> {
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
+pub fn edit_operations(current: &Value, edited: &Value) -> Vec<Vec<PatchOperation>> {
+    let wanted = kept(current, edited);
+    let Ok(Value::Array(diff)) = serde_json::to_value(json_patch::diff(current, &wanted)) else {
+        return Vec::new();
+    };
+    let generation = current
+        .pointer("/metadata/generation")
+        .is_some_and(Value::is_number);
+    let mut tested = BTreeSet::new();
     let mut out = Vec::new();
-    walk(current, edited, &Location::default(), None, &mut out);
+    for operation in diff {
+        let path = operation
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut operations = Vec::new();
+        if generation
+            && let Some(field) = metadata_field(&path)
+            && tested.insert(field.clone())
+            && let Some(value) = current.pointer(&field)
+        {
+            operations.push(test(&field, value.clone()));
+        }
+        operations.push(operation);
+        out.push(operations);
+    }
     out
 }
 
-#[derive(Debug, Clone, Default)]
-struct Location {
-    pointer: String,
-    steps: Vec<Step>,
-    shown: String,
-}
-
-impl Location {
-    fn field(&self, name: &str) -> Self {
-        Self {
-            pointer: format!("{}/{}", self.pointer, escape(name)),
-            steps: [self.steps.clone(), vec![Step::field(name)]].concat(),
-            shown: if self.shown.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{}.{name}", self.shown)
-            },
-        }
-    }
-
-    /// The entry at `index` of this keyed list, identified by its `key` field.
-    ///
-    /// `managedFields` names an entry by every key field of its list: a container port by its
-    /// number and its protocol (`+listMapKey=containerPort`, `+listMapKey=protocol`), and the
-    /// protocol defaults to `TCP` [k8s-core-types]. An entry named by the number alone would
-    /// match no owner, and a field Helm, Argo CD or Flux owns there would be taken over.
-    ///
-    /// [k8s-core-types]: https://github.com/kubernetes/api/blob/master/core/v1/types.go
-    fn entry(&self, index: usize, key: &str, id: &Value, item: &Value) -> Self {
-        let mut map = Map::new();
-        map.insert(key.to_owned(), id.clone());
-        if key == "containerPort" {
-            let protocol = item
-                .get("protocol")
-                .cloned()
-                .unwrap_or_else(|| Value::from("TCP"));
-            map.insert("protocol".to_owned(), protocol);
-        }
-        let shown_id = id.as_str().map_or_else(|| id.to_string(), str::to_owned);
-        Self {
-            pointer: format!("{}/{index}", self.pointer),
-            steps: [self.steps.clone(), vec![Step::Key(Value::Object(map))]].concat(),
-            shown: format!("{}[{key}={shown_id}]", self.shown),
-        }
-    }
-
-    fn change(&self, operations: Vec<Value>) -> EditOperation {
-        EditOperation {
-            operations,
-            field: self.steps.clone(),
-            shown: self.shown.clone(),
-        }
-    }
-}
-
-fn walk(
-    current: &Value,
-    edited: &Value,
-    at: &Location,
-    field: Option<&str>,
-    out: &mut Vec<EditOperation>,
-) {
-    if current == edited {
-        return;
-    }
-    match (current, edited) {
-        (Value::Object(old), Value::Object(new)) => {
-            for (name, value) in old {
-                let child = at.field(name);
-                match new.get(name) {
-                    Some(updated) => walk(value, updated, &child, Some(name), out),
-                    None => out.push(child.change(vec![
-                        test(&child.pointer, value.clone()),
-                        remove(&child.pointer),
-                    ])),
-                }
-            }
-            for (name, value) in new {
-                if !old.contains_key(name) {
-                    let child = at.field(name);
-                    out.push(child.change(vec![add(&child.pointer, value.clone())]));
-                }
-            }
-        }
-        (Value::Array(old), Value::Array(new)) => {
-            if !keyed(field, old, new, at, out) {
-                out.push(at.change(vec![
-                    test(&at.pointer, current.clone()),
-                    replace(&at.pointer, edited.clone()),
-                ]));
-            }
-        }
-        _ => out.push(at.change(vec![
-            test(&at.pointer, current.clone()),
-            replace(&at.pointer, edited.clone()),
-        ])),
-    }
-}
-
-/// Compares a keyed list entry by entry; `false` when it cannot (no key, a duplicate or missing
-/// key, or a reordering), and the list is then replaced whole.
-fn keyed(
-    field: Option<&str>,
-    old: &[Value],
-    new: &[Value],
-    at: &Location,
-    out: &mut Vec<EditOperation>,
-) -> bool {
-    let Some(key) = field.and_then(list_key) else {
-        return false;
-    };
-    let ids = |list: &[Value]| -> Option<Vec<Value>> {
-        let ids: Vec<Value> = list
-            .iter()
-            .map(|e| e.get(key).cloned())
-            .collect::<Option<_>>()?;
-        let mut sorted: Vec<String> = ids.iter().map(Value::to_string).collect();
-        sorted.sort();
-        sorted.dedup();
-        (sorted.len() == ids.len()).then_some(ids)
-    };
-    let (Some(old_ids), Some(new_ids)) = (ids(old), ids(new)) else {
-        return false;
-    };
-    // The entries both keep must stay in the same order.
-    let kept_old: Vec<&Value> = old_ids.iter().filter(|id| new_ids.contains(id)).collect();
-    let kept_new: Vec<&Value> = new_ids.iter().filter(|id| old_ids.contains(id)).collect();
-    if kept_old != kept_new {
-        return false;
-    }
-    // New entries are appended (`/-`), so they must come after every kept one; an entry
-    // inserted before them would land at the end. Order carries meaning in these lists (init
-    // containers run in order, a variable may refer only to those before it [k8s-dependent-env]).
-    //
-    // [k8s-dependent-env]: https://kubernetes.io/docs/tasks/inject-data-application/define-interdependent-environment-variables/
-    let first_new = new_ids.iter().position(|id| !old_ids.contains(id));
-    let last_kept = new_ids.iter().rposition(|id| old_ids.contains(id));
-    if let (Some(first_new), Some(last_kept)) = (first_new, last_kept)
-        && first_new < last_kept
-    {
-        return false;
-    }
-    let mut changes = Vec::new();
-    // Changed entries, at their current positions.
-    for (index, (id, entry)) in old_ids.iter().zip(old).enumerate() {
-        if let Some(position) = new_ids.iter().position(|n| n == id)
-            && let Some(updated) = new.get(position)
-        {
-            let child = at.entry(index, key, id, entry);
-            let mut inner = Vec::new();
-            walk(entry, updated, &child, None, &mut inner);
-            for mut operation in inner {
-                operation
-                    .operations
-                    .insert(0, test(&format!("{}/{key}", child.pointer), id.clone()));
-                changes.push(operation);
-            }
-        }
-    }
-    // Removed entries, from the last, so earlier positions stay valid.
-    for (index, (id, entry)) in old_ids.iter().zip(old).enumerate().rev() {
-        if !new_ids.contains(id) {
-            let child = at.entry(index, key, id, entry);
-            changes.push(child.change(vec![
-                test(&child.pointer, entry.clone()),
-                remove(&child.pointer),
-            ]));
-        }
-    }
-    // New entries, appended in their order.
-    for (id, entry) in new_ids.iter().zip(new) {
-        if !old_ids.contains(id) {
-            let child = at.entry(0, key, id, entry);
-            changes.push(child.change(vec![add(&format!("{}/-", at.pointer), entry.clone())]));
-        }
-    }
-    out.extend(changes);
-    true
+/// The metadata field `path` is in, as a pointer: `/metadata/labels` for
+/// `/metadata/labels/app`.
+fn metadata_field(path: &str) -> Option<String> {
+    let field = path.strip_prefix("/metadata/")?.split('/').next()?;
+    Some(format!("/metadata/{field}"))
 }
 
 #[cfg(test)]
@@ -273,7 +183,7 @@ mod tests {
     fn patched(current: &Value, edited: &Value) -> Value {
         let operations: Vec<Value> = edit_operations(current, edited)
             .into_iter()
-            .flat_map(|o| o.operations)
+            .flatten()
             .collect();
         apply_patch(current, &operations).unwrap()
     }
@@ -341,54 +251,26 @@ mod tests {
             let mut edited = current.clone();
             let mut untouched = Vec::new();
             if let Some(containers) = edited.pointer_mut("/spec/template/spec/containers").and_then(Value::as_array_mut) {
-                for (container, action) in containers.iter_mut().zip(&touch) {
+                for (at, (container, action)) in containers.iter_mut().zip(&touch).enumerate() {
                     match action {
                         1 => container["image"] = json!("edited:1"),
                         2 => container["env"] = json!([{"name": "E", "value": "edited"}]),
-                        _ => untouched.push(container["name"].as_str().unwrap_or_default().to_owned()),
+                        _ => untouched.push(at),
                     }
                 }
             }
-            let fields: Vec<String> = edit_operations(&current, &edited)
+            let paths: Vec<String> = edit_operations(&current, &edited)
                 .into_iter()
-                .map(|o| o.shown)
+                .flatten()
+                .filter_map(|o| o["path"].as_str().map(str::to_owned))
                 .collect();
-            prop_assert!(!fields.iter().any(|f| f == "spec.template.spec.containers"), "replaced whole: {:?}", fields);
-            for name in untouched {
-                let shown = format!("spec.template.spec.containers[name={name}]");
-                prop_assert!(!fields.iter().any(|f| f.starts_with(&shown)), "{} in {:?}", shown, fields);
+            let containers = "/spec/template/spec/containers";
+            prop_assert!(!paths.iter().any(|p| p == containers), "replaced whole: {:?}", paths);
+            for at in untouched {
+                let entry = format!("{containers}/{at}");
+                prop_assert!(!paths.iter().any(|p| p == &entry || p.starts_with(&format!("{entry}/"))), "{} in {:?}", entry, paths);
             }
         }
-    }
-
-    #[test]
-    fn a_reordered_keyed_list_is_replaced_whole() {
-        let current = json!({"containers": [{"name": "a"}, {"name": "b"}]});
-        let edited = json!({"containers": [{"name": "b"}, {"name": "a"}]});
-        let operations = edit_operations(&current, &edited);
-        assert_eq!(operations.len(), 1);
-        assert_eq!(operations[0].shown, "containers");
-        assert_eq!(patched(&current, &edited), edited);
-    }
-
-    #[test]
-    fn a_port_is_named_by_its_number_and_protocol_as_managed_fields_name_it() {
-        let current = json!({"ports": [{"containerPort": 80, "name": "web"},
-                                       {"containerPort": 53, "protocol": "UDP"}]});
-        let edited = json!({"ports": [{"containerPort": 80, "name": "http"},
-                                      {"containerPort": 53, "protocol": "UDP", "name": "dns"}]});
-        let fields: Vec<Vec<Step>> = edit_operations(&current, &edited)
-            .into_iter()
-            .map(|o| o.field)
-            .collect();
-        let port = |key: Value| vec![Step::field("ports"), Step::Key(key), Step::field("name")];
-        assert_eq!(
-            fields,
-            [
-                port(json!({"containerPort": 80, "protocol": "TCP"})),
-                port(json!({"containerPort": 53, "protocol": "UDP"})),
-            ]
-        );
     }
 
     #[test]
@@ -399,6 +281,49 @@ mod tests {
         assert_eq!(
             editable(&object),
             json!({"metadata": {"name": "x", "annotations": {"team": "a"}}})
+        );
+    }
+
+    /// An edit that leaves out the server's fields and the annotations an edit never changes
+    /// keeps them, also when it adds the first annotation of its own.
+    #[test]
+    fn an_edit_keeps_what_it_never_changes() {
+        let current = json!({"metadata": {"name": "x", "generation": 2, "resourceVersion": "4",
+            "annotations": {crate::releases::REVISION: "3"}},
+            "spec": {"replicas": 1}, "status": {"ready": true}});
+        let edited = json!({"metadata": {"name": "x", "annotations": {"team": "a"}},
+            "spec": {"replicas": 1}});
+        let mut expected = current.clone();
+        expected["metadata"]["annotations"]["team"] = json!("a");
+        assert_eq!(patched(&current, &edited), expected);
+    }
+
+    /// The generation of an object does not change with its labels, so a label change first
+    /// tests the labels as read; an object without a generation is pinned by its
+    /// `resourceVersion` and gets no such test.
+    #[test]
+    fn a_label_change_tests_the_labels_as_read_when_the_generation_pins_the_object() {
+        let edited = json!({"metadata": {"name": "x", "labels": {"tier": "web", "team": "b"}}});
+        let operations = |current: &Value| -> Vec<Value> {
+            edit_operations(current, &edited)
+                .into_iter()
+                .flatten()
+                .collect()
+        };
+        let labels = json!({"tier": "web", "team": "a"});
+        let versioned = json!({"metadata": {"name": "x", "generation": 1, "labels": labels}});
+        assert_eq!(
+            operations(&versioned),
+            [
+                test("/metadata/labels", labels.clone()),
+                json!({"op": "replace", "path": "/metadata/labels/team", "value": "b"}),
+            ]
+        );
+        let unversioned =
+            json!({"metadata": {"name": "x", "resourceVersion": "4", "labels": labels}});
+        assert_eq!(
+            operations(&unversioned),
+            [json!({"op": "replace", "path": "/metadata/labels/team", "value": "b"})]
         );
     }
 }

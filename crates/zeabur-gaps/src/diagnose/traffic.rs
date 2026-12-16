@@ -12,7 +12,8 @@
 //! - **`targetPort`.** A Service sends to its `targetPort` (its `port` when unset). A name must be
 //!   the name of a container port, or the Service has nowhere to send; a number reaches any port
 //!   the program listens on, declared or not, so a number is only named when the containers declare
-//!   ports and none of them is it [k8s-service-ports].
+//!   ports and none of them is it [k8s-service-ports]. Restartable init containers can supply a
+//!   named port on the Service's protocol [k8s-find-port].
 //! - **No ready pod.** A Service sends only to ready pods; with none ready it has no endpoint
 //!   [k8s-service].
 //! - **Route not accepted.** A Gateway accepts an `HTTPRoute`, and resolves its backends, per
@@ -23,17 +24,21 @@
 //! [k8s-container-ports]: https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#ports
 //! [helm-create]: https://helm.sh/docs/helm/helm_create/
 //! [k8s-service-ports]: https://kubernetes.io/docs/concepts/services-networking/service/#field-spec-ports
+//! [k8s-find-port]: https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/endpointslice/utils.go#L377-L409
 //! [gateway-route-status]: https://gateway-api.sigs.k8s.io/reference/spec/#routeconditiontype
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
+use k8s_openapi::api::core::v1::{ContainerPort, ServicePort};
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use zeabur_graph::{Snapshot, Workload, endpoint, env, ingress_backends, named_hosts};
+use zeabur_model::http_route::HttpRoute;
 use zeabur_model::{
-    DiagnosisKind, Endpoint, Health, HttpRoute, Message, Origin, Service, WorkloadKind,
+    DiagnosisKind, Endpoint, Evidence, Health, HttpRouteExt, Message, ObjectReference, Service,
+    WorkloadKind,
 };
 
-use super::{Found, parse, truncate};
+use super::{Found, truncate};
 
 /// What sends to what in a namespace, read once for all its services: its Services, the Ingress and
 /// `HTTPRoute` backends, and the hosts the workloads' variables name.
@@ -41,24 +46,24 @@ use super::{Found, parse, truncate};
 pub(super) struct Traffic<'a> {
     /// The Services by name as endpoints, the first of each name. A service names its own
     /// ([`Service::endpoint_names`]); they are looked up here.
-    endpoints: BTreeMap<&'a str, Endpoint>,
+    /// The original Kubernetes ports are kept in declaration order.
+    endpoints: BTreeMap<&'a str, (Endpoint, &'a [ServicePort])>,
     /// Whether the Services could be listed
     /// ([`Namespace::services_readable`](super::Namespace::services_readable)); when not,
     /// `endpoints` is empty and none is known to be missing.
     services_readable: bool,
     /// By backend name, the Ingresses that send to it and the field that says so, in the order
     /// of the Ingresses and their backends.
-    ingresses: BTreeMap<&'a str, Vec<(String, Origin)>>,
+    ingresses: BTreeMap<&'a str, Vec<(String, ObjectReference)>>,
     /// The `HTTPRoutes`, as given.
-    routes: &'a [Value],
+    routes: &'a [HttpRoute],
     /// By Service name, the positions in `routes` of those that send to it
-    /// ([`HttpRoute::routes_to`]); each is deserialised once. One that is not an `HTTPRoute`
-    /// sends to none.
+    /// ([`HttpRouteExt::local_services`]).
     routed: BTreeMap<String, BTreeSet<usize>>,
     /// By workload name, the workloads whose variables name it as a host
     /// ([`zeabur_graph::names_host`]) and the variable's field, in the order of the workloads,
     /// their containers and their variables.
-    hosts: BTreeMap<String, Vec<(WorkloadKind, &'a str, Origin)>>,
+    hosts: BTreeMap<String, Vec<(WorkloadKind, &'a str, ObjectReference)>>,
 }
 
 impl<'a> Traffic<'a> {
@@ -66,23 +71,20 @@ impl<'a> Traffic<'a> {
     pub(super) fn new(
         snapshot: &'a Snapshot,
         workloads: &[Workload<'a>],
-        http_routes: &'a [Value],
+        http_routes: &'a [HttpRoute],
     ) -> Self {
-        let mut ingresses: BTreeMap<&str, Vec<(String, Origin)>> = BTreeMap::new();
+        let mut ingresses: BTreeMap<&str, Vec<(String, ObjectReference)>> = BTreeMap::new();
         for ingress in &snapshot.ingresses {
             let ingress_name = ingress.metadata.name.as_deref().unwrap_or_default();
             for (backend, path) in ingress_backends(ingress) {
                 ingresses.entry(backend).or_default().push((
                     ingress_name.to_owned(),
-                    Origin::field("Ingress", ingress_name, path),
+                    ObjectReference::field("Ingress", ingress_name, path),
                 ));
             }
         }
         let mut routed: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
         for (position, route) in http_routes.iter().enumerate() {
-            let Ok(route) = serde_json::from_value::<HttpRoute>(route.clone()) else {
-                continue;
-            };
             for backend in route.local_services() {
                 routed
                     .entry(backend.to_owned())
@@ -92,7 +94,8 @@ impl<'a> Traffic<'a> {
         }
         // Only a workload's name is ever looked up, so each value is read once against them.
         let names: BTreeMap<&str, &str> = workloads.iter().map(|w| (w.name(), w.name())).collect();
-        let mut hosts: BTreeMap<String, Vec<(WorkloadKind, &str, Origin)>> = BTreeMap::new();
+        let mut hosts: BTreeMap<String, Vec<(WorkloadKind, &str, ObjectReference)>> =
+            BTreeMap::new();
         for &other in workloads {
             let containers = other.pod_spec().into_iter().flat_map(|spec| {
                 spec.init_containers
@@ -118,7 +121,10 @@ impl<'a> Traffic<'a> {
         let mut endpoints = BTreeMap::new();
         for object in &snapshot.services {
             if let Some(name) = object.metadata.name.as_deref() {
-                endpoints.entry(name).or_insert_with(|| endpoint(object));
+                endpoints.entry(name).or_insert_with(|| {
+                    let ports = object.spec.as_ref().and_then(|s| s.ports.as_deref());
+                    (endpoint(object), ports.unwrap_or_default())
+                });
             }
         }
         Self {
@@ -140,32 +146,32 @@ impl<'a> Traffic<'a> {
     /// `HTTPRoute` backends, then other workloads' variables naming it as a host. Each with the
     /// name of what sends and the field that says so. None when the Services could not be
     /// listed.
-    fn senders(&self, workload: Workload<'_>) -> Vec<(String, Origin)> {
+    fn senders(&self, workload: Workload<'_>) -> Vec<(String, ObjectReference)> {
         let name = workload.name();
         if !self.services_readable || self.endpoints.contains_key(name) {
             return Vec::new();
         }
         let mut out = self.ingresses.get(name).cloned().unwrap_or_default();
-        for route in self.routes_to([name]) {
-            let route_name = route
-                .pointer("/metadata/name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            out.push((
+        out.extend(self.routes_to([name]).into_iter().map(|route| {
+            let route_name = route.metadata.name.as_deref().unwrap_or_default();
+            (
                 route_name.to_owned(),
-                Origin::field("HTTPRoute", route_name, "spec.rules".to_owned()),
-            ));
-        }
-        for (kind, other, origin) in self.hosts.get(name).into_iter().flatten() {
-            if !(*kind == workload.kind() && *other == name) {
-                out.push(((*other).to_owned(), origin.clone()));
-            }
-        }
+                ObjectReference::field("HTTPRoute", route_name, "spec.rules".to_owned()),
+            )
+        }));
+        out.extend(
+            self.hosts
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|(kind, other, _)| !(*kind == workload.kind() && *other == name))
+                .map(|(_, other, origin)| ((*other).to_owned(), origin.clone())),
+        );
         out
     }
 
     /// The `HTTPRoutes` that send to one of `names`, each once, in the order given.
-    fn routes_to<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> Vec<&'a Value> {
+    fn routes_to<'n>(&self, names: impl IntoIterator<Item = &'n str>) -> Vec<&'a HttpRoute> {
         let positions: BTreeSet<usize> = names
             .into_iter()
             .filter_map(|name| self.routed.get(name))
@@ -230,6 +236,38 @@ pub(crate) fn declared(workload: Workload<'_>) -> Vec<(String, Option<String>, i
         .collect()
 }
 
+/// The native sidecar port selected by name and protocol, if no app port matches both.
+pub(crate) fn sidecar_port(
+    workload: Workload<'_>,
+    service: &ServicePort,
+) -> Option<(String, Option<String>, i32)> {
+    let IntOrString::String(name) = service.target_port.as_ref()? else {
+        return None;
+    };
+    let spec = workload.pod_spec()?;
+    let sidecars = spec.init_containers.as_ref()?;
+    let matches = |p: &ContainerPort| {
+        p.name.as_ref() == Some(name)
+            && p.protocol.as_deref().unwrap_or("TCP")
+                == service.protocol.as_deref().unwrap_or("TCP")
+    };
+    if spec
+        .containers
+        .iter()
+        .flat_map(|c| c.ports.iter().flatten())
+        .any(matches)
+    {
+        return None;
+    }
+    sidecars
+        .iter()
+        .filter(|c| c.restart_policy.as_deref() == Some("Always"))
+        .find_map(|c| {
+            let p = c.ports.as_ref()?.iter().find(|p| matches(p))?;
+            Some((c.name.clone(), p.name.clone(), p.container_port))
+        })
+}
+
 pub(super) fn unreachable(
     found: &mut Found,
     service: &Service,
@@ -242,7 +280,7 @@ pub(super) fn unreachable(
     }
     let name = workload.name();
     let ports = declared(workload);
-    let mut add = |cause: &str, params: &[(&str, String)], evidence: Vec<Origin>, when| {
+    let mut add = |cause: &str, params: &[(&str, String)], evidence: Vec<Evidence>, when| {
         let sentence = |part: &str| {
             params.iter().fold(
                 Message::new(&format!("diagnosis.unreachable.{part}.{cause}"))
@@ -260,7 +298,7 @@ pub(super) fn unreachable(
         );
     };
 
-    let endpoints: Vec<&Endpoint> = service
+    let endpoints: Vec<_> = service
         .endpoint_names
         .iter()
         .filter_map(|name| traffic.endpoints.get(name.as_str()))
@@ -271,17 +309,20 @@ pub(super) fn unreachable(
             add(
                 "noService",
                 &[("from", from.clone())],
-                senders.into_iter().map(|(_, origin)| origin).collect(),
+                senders
+                    .into_iter()
+                    .map(|(_, origin)| origin.into())
+                    .collect(),
                 None,
             );
         }
         return;
     }
 
-    for endpoint in &endpoints {
-        for port in &endpoint.ports {
+    for (endpoint, service_ports) in &endpoints {
+        for (port, raw) in endpoint.ports.iter().zip(*service_ports) {
             let target = target_of(port);
-            if !target_matches(&target, &ports) {
+            if !target_matches(&target, &ports) && sidecar_port(workload, raw).is_none() {
                 add(
                     "targetPort",
                     &[
@@ -289,7 +330,7 @@ pub(super) fn unreachable(
                         ("targetPort", target),
                         ("ports", describe(&ports)),
                     ],
-                    vec![port.origin.clone()],
+                    vec![port.origin.clone().into()],
                     None,
                 );
             }
@@ -305,7 +346,10 @@ pub(super) fn unreachable(
         add(
             "noReadyEndpoints",
             &[("endpoint", service.endpoint_names.join(", "))],
-            endpoints.iter().map(|e| e.origin.clone()).collect(),
+            endpoints
+                .iter()
+                .map(|(e, _)| e.origin.clone().into())
+                .collect(),
             None,
         );
     }
@@ -318,55 +362,37 @@ pub(super) fn unreachable(
 /// An `HTTPRoute` to the service that a parent did not accept, or whose backends it did not
 /// resolve.
 fn refused_route(
-    add: &mut impl FnMut(&str, &[(&str, String)], Vec<Origin>, Option<k8s_openapi::jiff::Timestamp>),
-    route: &Value,
+    add: &mut impl FnMut(&str, &[(&str, String)], Vec<Evidence>, Option<k8s_openapi::jiff::Timestamp>),
+    route: &HttpRoute,
 ) {
-    let route_name = route
-        .pointer("/metadata/name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let route_name = route.metadata.name.as_deref().unwrap_or_default();
     let refused = route
-        .pointer("/status/parents")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .flat_map(|parent| {
-            parent
-                .get("conditions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .find(|condition| {
-            let field = |key: &str| condition.get(key).and_then(Value::as_str);
-            matches!(field("type"), Some("Accepted" | "ResolvedRefs"))
-                && field("status") == Some("False")
-        });
+        .status
+        .iter()
+        .flat_map(|status| status.parents.iter().flatten())
+        .flat_map(|parent| parent.conditions.iter().flatten())
+        .find(|condition| condition.refuses(&["Accepted", "ResolvedRefs"]));
     if let Some(condition) = refused {
-        let field = |key: &str| {
-            condition
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned()
-        };
         // The controller's message names what it could not resolve ("service port 8081 not
         // found"); some leave it empty.
-        let message = field("message");
-        let origin = Origin::field("HTTPRoute", route_name, "status.parents".to_owned());
+        let message = condition.message.as_deref().unwrap_or_default();
+        let origin = ObjectReference::field("HTTPRoute", route_name, "status.parents".to_owned());
         add(
             "routeNotAccepted",
             &[
                 ("route", route_name.to_owned()),
-                ("condition", field("type")),
-                ("reason", field("reason")),
+                ("condition", condition.r#type.clone()),
+                ("reason", condition.reason.clone().unwrap_or_default()),
             ],
             vec![if message.is_empty() {
-                origin
+                origin.into()
             } else {
-                origin.with_value(truncate(&message))
+                origin.with_value(truncate(message))
             }],
-            parse(condition.get("lastTransitionTime").and_then(Value::as_str)),
+            condition
+                .last_transition_time
+                .as_deref()
+                .and_then(|time| time.parse().ok()),
         );
     }
 }

@@ -1,18 +1,17 @@
 ---
 title: 上传文件夹并部署服务
 description: 将电脑上的文件夹或 .zip 文件交给 Zeabur Builder 构建。通过网页或 zeaburctl 创建服务、上传新版本。
-source: "cfbc3e677752"
 ---
 
-在项目中选择**新增** → **上传文件夹**，将文件夹拖入虚线框，填写服务名称和端口，再点击**检查变更**。应用变更后，文件夹会立即上传，上传完成后开始首次构建。
+在项目中选择**新建** → **上传文件夹**，将文件夹拖入虚线框，填写服务名称和端口，再点击**检查变更**。应用变更后，文件夹会立即上传，上传完成后开始首次构建。
 
-不需要 Git 仓库。浏览器将文件夹打包后，直接发送到集群中的 registry。Zeabur 不会保存文件夹，也不会放入配置文件、机密变量或卷。
+不需要 Git 仓库。浏览器将文件夹打包后，直接发送到集群中的 registry。Zeabur 开源版不会保存文件夹，也不会放入配置文件、机密变量或卷。
 
 ## 开始前
 
-- 条件与[从 Git 部署](./git.mdx)相同：已安装 Zeabur Builder 和 Keel，chart 已配置 `builds.registry`，你有在项目中创建服务和 Build 的权限。缺少组件时，**上传文件夹**下方会写出缺少哪些，点击后会列出安装命令。
+- 条件与[从 Git 部署](./git.mdx)相同：已安装 Zeabur Builder 和 Keel，chart 已配置 `builds.registry`，你有在项目中创建服务和 Build 的权限。缺少组件时，**上传文件夹**下方会写出缺少哪些，点击后会在**集群** → **组件**打开第一个组件的安装对话框。
 - Zeabur Builder 必须配置 `registry.tokenKey`，上传时才能获取有时效的令牌。未配置时，上传会停在 **Zeabur Builder 不允许上传**。
-- 你需要有读取项目中机密变量的权限。Zeabur Builder 将上传令牌写入 `<服务名称>-upload` 机密变量，Zeabur 使用你的权限读取，不使用自身的权限。
+- 你需要有读取项目中机密变量的权限。Zeabur Builder 将上传令牌写入 `<服务名称>-upload` 机密变量，Zeabur 开源版使用你的权限读取，不使用自身的权限。
 
 ## 创建服务
 
@@ -21,14 +20,14 @@ source: "cfbc3e677752"
 
 ### 选择文件夹
 
-打开**新增** → **上传文件夹**，将文件夹拖入虚线框，或点击**选择文件夹**。如果已有 `.zip` 文件，直接拖入或点击**选择 .zip 文件**。从 GitHub 下载的 `.zip` 通常会多包一层文件夹，Zeabur 会自动去掉这一层。
+打开**新建** → **上传文件夹**，将文件夹拖入虚线框，或点击**选择文件夹**。如果已有 `.zip` 文件，直接拖入或点击**选择 .zip 文件**。从 GitHub 下载的 `.zip` 通常会多包一层文件夹，Zeabur 开源版会自动去掉这一层。
 
 打包时：
 
 - 不会上传 `.gitignore` 排除的文件，子文件夹中的 `.gitignore` 仅作用于该文件夹。只读取最上层的 `.dockerignore`，匹配规则从最上层开始计算，与 Docker 一致。
 - 一律不上传 `.git` 文件夹。
 - 浏览器无法读取文件权限，因此会将以 `#!` 开头的文件设为可执行。
-- 在 Linux 或 macOS 上制作的 `.zip` 会保留权限和符号链接；指向文件夹外面的链接会被拒绝。
+- 在 Linux 或 macOS 上制作的 `.zip` 会保留权限和符号链接，但指向文件夹外面的链接会被拒绝。
 
 打包完成后，虚线框会显示文件数、打包后的大小，以及排除的文件数。
 
@@ -41,9 +40,9 @@ source: "cfbc3e677752"
 
 ### 配置构建和运行方式
 
-**名称**、**端口**、**公开域名**、**环境变量**、**构建变量**、**规格**和**安全性**的含义与[从 Git 部署](./git.mdx)相同。
+**名称**、**端口**、**公开域名**、**环境变量**、**构建变量**和**安全性**的含义与[从 Git 部署](./git.mdx)相同。
 
-**构建方式**选择 **Railpack** 时，构建器会判断所用语言。选择 **Dockerfile** 时，使用文件夹最上层的 Dockerfile。要构建其中的某个子文件夹，在**更多设置**的**根目录**中填写其路径，例如 `apps/web`。
+**构建方式**选择 **Railpack** 时，构建器会判断所用语言。选择 **Dockerfile** 时，使用文件夹最上层的 Dockerfile。集群配置好 Agent 时，选择 **Agent** 会由模型写出 Dockerfile，见[用 Agent 构建](./git.mdx#用-agent-构建)。要构建其中的某个子文件夹，在**更多设置**的**根目录**中填写其路径，例如 `apps/web`。
 
 </Step>
 <Step>
@@ -59,17 +58,17 @@ source: "cfbc3e677752"
 
 ## 上传新版本
 
-在服务的**构建**标签页点击**上传文件夹**，选择新版本的文件夹。Zeabur 会沿用该服务的构建方式和配置。
+在服务的**构建**标签页点击**上传文件夹**，选择新版本的文件夹。Zeabur 开源版会沿用该服务的构建方式和配置。
 
 ## 用 zeaburctl 上传
 
-在终端和脚本中可以使用 [`zeaburctl up`](../reference/zeaburctl.mdx#up)，无需知道 registry 或 Zeabur 的地址。使用 Zeabur Identity 登录时，文件夹会交给集群中的 Zeabur。使用安装程序提供的管理员 kubeconfig 等其他凭证时，命令会在你的电脑上运行相同的步骤，凭证不会离开你的电脑。
+在终端和脚本中可以使用 [`zeaburctl up`](../reference/zeaburctl.mdx#up)，无需知道 registry 或 Zeabur 开源版的地址。命令用你的 kubeconfig 通过 Kubernetes API 操作，从你的电脑推送文件夹。凭证不会离开你的电脑，在项目中是**开发者**就够了。
 
 ```sh
 zeaburctl up ./site --project shop --service site
 ```
 
-如果服务不存在，命令会创建服务。在脚本或 CI 中，必须同时填写 `--project` 和 `--service`，且项目必须已存在。
+如果服务不存在，命令会创建服务。在脚本或 CI 中必须填写 `--service`；kubeconfig context 没有设置 Namespace 时，还要填写 `--project`。项目必须已存在。要用 API 令牌从 GitHub Actions 上传，见[从自己的电脑或 CI 连接](./from-outside.mdx#从-ci-连接)。
 
 ## 确认结果
 
@@ -84,7 +83,7 @@ Build 的 `SOURCE` 为 `Archive`，`REVISION` 为上传内容的 digest。BuildR
 
 ## 用 kubectl 做同样的事
 
-上传时创建的对象与[从 Git 部署](./git.mdx#用-kubectl-完成相同操作)相同，只有 Build 的来源不同：`spec.source` 为 `archive`，而非 `git`，也没有 `credentialsRef`。按照 Git 页面的 YAML 创建 Deployment、Service、`<服务名称>-env`，将 `web` 替换为 `site`，再创建以下 Build：
+上传时创建的对象与[从 Git 部署](./git.mdx#用-kubectl-完成相同操作)相同，只有 Build 的来源不同：`spec.source.type` 为 `archive`，而非 `git`，也没有 `credentialsRef`。按照 Git 页面的 YAML 创建 Deployment、Service、`<服务名称>-env`，将 `web` 替换为 `site`，再创建以下 Build：
 
 ```yaml
 apiVersion: builder.zeabur.com/v1alpha1
@@ -98,6 +97,7 @@ metadata:
 spec:
   builderRef: railpack
   source:
+    type: archive
     archive: {}
   output:
     image: zot.zot.svc:5000/shop/site
@@ -115,7 +115,7 @@ printf '{"auths":{"localhost:5000":{"registrytoken":"%s"}}}' \
 kubectl -n zot get secret zot-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
 kubectl -n zot port-forward svc/zot 5000:5000 &
 tar -czf source.tar.gz -C ./site .
-oras push --registry-config auth.json --ca-file ca.crt \
+oras push --registry-config auth.json --ca-file ca.crt --plain-http=false \
   localhost:5000/shop/site/source:upload-1 \
   --artifact-type application/vnd.zeabur.source.v1+tar \
   source.tar.gz:application/vnd.oci.image.layer.v1.tar+gzip
@@ -123,7 +123,7 @@ kubectl -n shop patch build site --type=merge \
   -p '{"spec":{"source":{"archive":{"digest":"sha256:<oras 输出的 digest>"}}}}'
 ```
 
-上传新版本时，更换 annotation 的值、推送新内容，再修改 `digest`。网页和 `zeaburctl up` 会应用 `.gitignore`、`.dockerignore` 和大小限制，自行打包时需要自行排除不需要的文件。推送格式和限制见 [Zeabur Builder 的说明](https://oss.zeabur.com/docs/builder/archive-source)。
+上传新版本时，更换 annotation 的值、推送新内容，再修改 `digest`。网页和 `zeaburctl up` 会应用 `.gitignore`、`.dockerignore` 和大小限制，自行打包时需要自行排除不需要的文件。推送格式和限制见 [Zeabur Builder 的说明](https://oss.zeabur.com/docs/builder/builds/archive-source)。
 
 ## 上传卡住时
 
@@ -131,7 +131,7 @@ kubectl -n shop patch build site --type=merge \
 | --- | --- |
 | **等待文件夹** | 上传尚未开始，或上传途中关闭了页面。在**构建**中点击**上传文件夹**。 |
 | **Zeabur Builder 不允许上传** | 确认 Zeabur Builder 已配置 `registry.tokenKey`，且你能读取 `<服务名称>-upload` 机密变量。 |
-| **文件夹上传失败** | 点击**重试**。令牌在 15 分钟后失效，Zeabur 会重新获取一个。 |
+| **文件夹上传失败** | 点击**重试**。令牌在 15 分钟后失效，Zeabur 开源版会重新获取一个。 |
 | **文件夹已上传，但构建没有开始** | 点击**重试**。如果仍然失败，在**构建**中查看 Build 的状况。 |
 | 构建报告找不到来源 | 上传内容可能已由 registry 清理。registry 默认只保留每个服务最近 20 次上传的内容，重新上传即可。 |
 

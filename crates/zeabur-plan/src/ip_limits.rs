@@ -21,15 +21,23 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use serde_json::{Value, json};
+use k8s_openapi::api::networking::v1::{
+    IPBlock, NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyPeer, NetworkPolicyPort,
+    NetworkPolicySpec,
+};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta};
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use serde_json::json;
 use zeabur_model::WorkloadRef;
 use zeabur_model::adapters::traefik;
 
-use crate::access::{meta_of, middleware_resource, owner_of};
+use crate::access::{middleware_resource, owner_of};
 use crate::change::{Change, EgressLimitChange, RouteKind, RouteRef, Target};
 use crate::checks::ResourceRef;
-use crate::json::{add, replace, test};
-use crate::plan::{ErrorKind, PlanError, Planner, error, ingress_target};
+use crate::json::{add, meta_of, replace, test};
+use crate::objects::MiddlewareSpec;
+use crate::plan::{ErrorKind, PlanError, Planner, error, ingress_target, to_json};
+use crate::route_backend::{Feature, backend, unsupported};
 
 const MANAGED_BY: &str = "app.kubernetes.io/managed-by";
 
@@ -62,6 +70,7 @@ pub(crate) fn owned_policy(planner: &Planner<'_>, workload: &str) -> Option<Stri
     let name = egress_limit_name(workload);
     planner
         .input
+        .reads
         .objects
         .iter()
         .any(|f| f.resource == policy_resource() && f.name == name)
@@ -144,29 +153,67 @@ fn checked(given: &[String], ranges: bool) -> Result<Vec<String>, PlanError> {
 }
 
 /// The `spec` of the egress policy for pods with `labels`.
-fn egress_spec(labels: &BTreeMap<String, String>, cidrs: &[String]) -> Value {
+fn egress_spec(labels: &BTreeMap<String, String>, cidrs: &[String]) -> NetworkPolicySpec {
+    let selector = |labels: &[(&str, &str)]| LabelSelector {
+        match_labels: Some(
+            labels
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        ),
+        ..LabelSelector::default()
+    };
+    let port = |protocol: &str| NetworkPolicyPort {
+        protocol: Some(protocol.to_owned()),
+        port: Some(IntOrString::Int(53)),
+        ..NetworkPolicyPort::default()
+    };
     let mut egress = vec![
-        json!({"to": [{"podSelector": {}}]}),
-        json!({
-            "to": [{
-                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
-                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
-            }],
-            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
-        }),
+        NetworkPolicyEgressRule {
+            to: Some(vec![NetworkPolicyPeer {
+                pod_selector: Some(LabelSelector::default()),
+                ..NetworkPolicyPeer::default()
+            }]),
+            ports: None,
+        },
+        NetworkPolicyEgressRule {
+            to: Some(vec![NetworkPolicyPeer {
+                namespace_selector: Some(selector(&[(
+                    "kubernetes.io/metadata.name",
+                    "kube-system",
+                )])),
+                pod_selector: Some(selector(&[("k8s-app", "kube-dns")])),
+                ..NetworkPolicyPeer::default()
+            }]),
+            ports: Some(vec![port("UDP"), port("TCP")]),
+        },
     ];
     if !cidrs.is_empty() {
-        let to: Vec<Value> = cidrs
-            .iter()
-            .map(|c| json!({"ipBlock": {"cidr": c}}))
-            .collect();
-        egress.push(json!({ "to": to }));
+        egress.push(NetworkPolicyEgressRule {
+            to: Some(
+                cidrs
+                    .iter()
+                    .map(|cidr| NetworkPolicyPeer {
+                        ip_block: Some(IPBlock {
+                            cidr: cidr.clone(),
+                            except: None,
+                        }),
+                        ..NetworkPolicyPeer::default()
+                    })
+                    .collect(),
+            ),
+            ports: None,
+        });
     }
-    json!({
-        "podSelector": {"matchLabels": labels},
-        "policyTypes": ["Egress"],
-        "egress": egress,
-    })
+    NetworkPolicySpec {
+        pod_selector: Some(LabelSelector {
+            match_labels: Some(labels.clone()),
+            ..LabelSelector::default()
+        }),
+        policy_types: Some(vec!["Egress".to_owned()]),
+        egress: Some(egress),
+        ..NetworkPolicySpec::default()
+    }
 }
 
 #[expect(
@@ -174,17 +221,22 @@ fn egress_spec(labels: &BTreeMap<String, String>, cidrs: &[String]) -> Value {
     reason = "the planner's change kinds are split across modules by area"
 )]
 impl Planner<'_> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn ip_allow(
         &mut self,
         route: &RouteRef,
         enabled: bool,
         cidrs: &[String],
     ) -> Result<(), PlanError> {
-        if route.kind == RouteKind::HttpRoute {
-            return Err(error(
-                ErrorKind::Invalid,
-                "ip_allow_needs_ingress",
-                "Gateway API has no filter for client addresses; limit a domain on an Ingress.",
+        let writer = backend(route.kind);
+        if !writer.supports(Feature::IpAllow) {
+            return Err(unsupported(
+                Feature::IpAllow,
+                writer,
+                "Gateway API has no filter for client addresses. Limit a domain on an Ingress.",
             ));
         }
         let ranges = if enabled {
@@ -201,7 +253,8 @@ impl Planner<'_> {
             refused.field = Some("cidrs".to_owned());
             return Err(refused);
         }
-        let object = self.access_route(route, "")?;
+        let object = self.checked_route(route, "")?;
+        self.refuse_without_traefik(&object, &route.name)?;
         let ingress = route.name.as_str();
         let name = traefik::ip_allow_name(ingress);
         let meta = meta_of(&object);
@@ -234,10 +287,10 @@ impl Planner<'_> {
             } else if found.pointer("/spec/ipAllowList").is_some() {
                 vec![add("/spec/ipAllowList/sourceRange", json!(ranges))]
             } else {
-                vec![add(
-                    "/spec",
-                    json!({"ipAllowList": {"sourceRange": ranges}}),
-                )]
+                let spec = MiddlewareSpec::IpAllowList {
+                    source_range: ranges,
+                };
+                vec![add("/spec", to_json(&spec)?)]
             };
             let at = self.working(crate::access::middleware_target(&name), found);
             self.patch(at, spec)?;
@@ -245,8 +298,10 @@ impl Planner<'_> {
             self.created_middleware(
                 &name,
                 owner_of(&meta).as_ref(),
-                &json!({"ipAllowList": {"sourceRange": ranges}}),
-            );
+                MiddlewareSpec::IpAllowList {
+                    source_range: ranges,
+                },
+            )?;
         }
         if !listed {
             let index = self.working(ingress_target(ingress), object);
@@ -255,6 +310,10 @@ impl Planner<'_> {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn egress_limit(&mut self, change: &EgressLimitChange) -> Result<(), PlanError> {
         let reference: &WorkloadRef = &change.workload;
         let found = self.workload(reference)?;
@@ -262,6 +321,7 @@ impl Planner<'_> {
         let name = egress_limit_name(&reference.name);
         let existing = self
             .input
+            .reads
             .objects
             .iter()
             .find(|f| f.resource == policy_resource() && f.name == name)
@@ -305,20 +365,24 @@ impl Planner<'_> {
         if let Some(object) = existing {
             let before = object.get("spec").cloned().unwrap_or_default();
             let index = self.working(policy_target(&name), object);
-            return self.patch(index, vec![test("/spec", before), replace("/spec", spec)]);
+            return self.patch(
+                index,
+                vec![test("/spec", before), replace("/spec", to_json(&spec)?)],
+            );
         }
-        let body = json!({
-            "apiVersion": "networking.k8s.io/v1",
-            "kind": "NetworkPolicy",
-            "metadata": {
-                "name": name,
-                "namespace": self.input.snapshot.namespace,
-                "labels": {MANAGED_BY: "zeabur"},
+        let body = NetworkPolicy {
+            metadata: ObjectMeta {
+                name: Some(name.clone()),
+                namespace: Some(self.input.snapshot.namespace.clone()),
+                labels: Some(BTreeMap::from([(
+                    MANAGED_BY.to_owned(),
+                    "zeabur".to_owned(),
+                )])),
+                ..ObjectMeta::default()
             },
-            "spec": spec,
-        });
-        self.created(policy_target(&name), body);
-        Ok(())
+            spec: Some(spec),
+        };
+        self.created(policy_target(&name), &body)
     }
 }
 

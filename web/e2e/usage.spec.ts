@@ -1,8 +1,16 @@
 import type { Page } from "@playwright/test"
 
+import type {
+  MetricsStoreSetting,
+  PodSample,
+  ProjectUsage,
+  ServiceMetrics,
+  Status,
+} from "../src/api/zeabur.ts"
+import { answer, answerWith } from "./api.ts"
 import { expect, test } from "./fixtures.ts"
 
-// /usage, /history and /settings/metrics-store are stubbed (page.route), so every state shows on
+// /usage, /metrics and /settings/metrics-store are stubbed through ./api.ts, so every state shows on
 // any server. ZEABUR_E2E_NAMESPACE, ZEABUR_E2E_SERVICE and ZEABUR_E2E_POD as in ui.spec.ts.
 const env = (name: string, fallback = "") => process.env[name] ?? fallback
 const namespace = env("ZEABUR_E2E_NAMESPACE")
@@ -12,17 +20,22 @@ const page_ = `/projects/${encodeURIComponent(namespace)}/services/Deployment/${
 const STORE = "observability/vmsingle-vm-victoria-metrics-k8s-stack:8428"
 const MiB = 2 ** 20
 
-const forbidden = (resource: string) => ({
-  resource,
-  kubernetes: { code: 403, reason: "Forbidden", message: `${resource} is forbidden` },
+const forbidden = (kind: string, group = "", name?: string): Status => ({
+  code: 403,
+  reason: "Forbidden",
+  message: `${group ? `${kind}.${group}` : kind} is forbidden`,
+  details: { kind, group, name },
 })
 
-function usage(state: string, pods: { pod: string; cpu: number; memory: number }[] = []) {
+function usage(
+  state: ProjectUsage["state"],
+  pods: { pod: string; cpu: number; memory: number }[] = [],
+): ProjectUsage {
   return {
     id: `projects/${namespace}/usage`,
     state,
     window: "15s",
-    unreadable: state === "unreadable" ? [forbidden("pods.metrics.k8s.io")] : [],
+    errors: state === "unreadable" ? [forbidden("pods", "metrics.k8s.io")] : [],
     pods: pods.map((p) => ({
       origin: { apiVersion: "metrics.k8s.io/v1beta1", kind: "PodMetrics", name: p.pod },
       pod: p.pod,
@@ -33,34 +46,47 @@ function usage(state: string, pods: { pod: string; cpu: number; memory: number }
   }
 }
 
-function history(state: string, extra: object = {}) {
-  const times = Array.from({ length: 241 }, (_, i) => 1_760_000_000 + i * 15)
+const END = 1_760_003_600
+
+function history(
+  state: ServiceMetrics["state"],
+  extra: Partial<ServiceMetrics> = {},
+): ServiceMetrics {
   return {
-    id: `projects/${namespace}/services/deployment/${service}/history`,
+    id: `projects/${namespace}/services/deployment/${service}/metrics`,
     state,
     source: { service: STORE, via: "service-proxy" },
     range: "1h",
     step: 15,
-    times: state === "available" ? times : [],
-    cpu: [],
-    memory: [],
-    unreadable: [],
+    end: new Date(END * 1000).toISOString(),
+    items: [],
+    errors: [],
     ...extra,
   }
 }
 
-const series = (scale: number) => [
-  { pod, values: Array.from({ length: 241 }, (_, i) => scale * (1 + Math.sin(i / 20) / 4)) },
-]
+/** A sample of the pod at each of the hour's 241 steps. */
+const samples = (millicores: number, bytes: number): PodSample[] =>
+  Array.from({ length: 241 }, (_, i) => {
+    const wave = 1 + Math.sin(i / 20) / 4
+    return {
+      metadata: { name: pod },
+      timestamp: new Date((END - 3_600 + i * 15) * 1000).toISOString(),
+      window: "120s",
+      usage: {
+        cpu: `${Math.round(millicores * wave * 1e6)}n`,
+        memory: String(Math.round(bytes * wave)),
+      },
+    }
+  })
 
-async function stub(page: Page, path: RegExp, body: object) {
-  await page.route(path, (route) =>
-    route.fulfill({ contentType: "application/json", body: JSON.stringify(body) }),
-  )
+async function stubUsage(page: Page, body: ProjectUsage) {
+  await answer(page, "getProjectUsage", [namespace], body)
 }
 
-const usagePath = /\/api\/v1\/projects\/[^/]+\/usage$/
-const historyPath = /\/api\/v1\/projects\/[^/]+\/services\/[^/]+\/[^/]+\/history(\?.*)?$/
+async function stubHistory(page: Page, body: ServiceMetrics) {
+  await answer(page, "getServiceMetrics", [namespace, "deployment", service], body)
+}
 
 test.beforeAll(() => {
   if (!namespace || !pod) throw new Error("ZEABUR_E2E_NAMESPACE and ZEABUR_E2E_POD are not set")
@@ -69,8 +95,8 @@ test.beforeAll(() => {
 test("live usage per replica against what it reserves, and a replica without a sample", async ({
   page,
 }) => {
-  await stub(page, usagePath, usage("available", [{ pod, cpu: 42, memory: 120 * MiB }]))
-  await stub(page, historyPath, history("not-configured"))
+  await stubUsage(page, usage("available", [{ pod, cpu: 42, memory: 120 * MiB }]))
+  await stubHistory(page, history("not-configured"))
   await page.goto(page_)
   const panel = page.getByRole("region", { name: "Current usage" })
   await expect(panel.getByText("Live")).toBeVisible()
@@ -82,15 +108,14 @@ test("live usage per replica against what it reserves, and a replica without a s
 test("without metrics-server, the reserved amounts stay and Install is offered", async ({
   page,
 }) => {
-  await stub(page, usagePath, usage("not-installed"))
-  await stub(page, historyPath, history("not-configured"))
+  await stubUsage(page, usage("not-installed"))
+  await stubHistory(page, history("not-configured"))
   await page.goto(page_)
   const panel = page.getByRole("region", { name: "Current usage" })
   await expect(panel).toContainText("Live usage needs metrics-server.")
-  await expect(panel.getByRole("link", { name: "Install" })).toHaveAttribute(
-    "href",
-    /\/cluster\/components\?component=metrics%2Fmetrics-server/,
-  )
+  await panel.getByRole("button", { name: "Install" }).click()
+  await expect(page.getByRole("dialog", { name: /Metrics Server/ })).toBeVisible()
+  await page.keyboard.press("Escape")
   await expect(panel).toContainText(/Each replica \(×\d+\)/)
   await page.goto(`/projects/${encodeURIComponent(namespace)}?view=list`)
   const table = page.getByRole("table", { name: /Services/ })
@@ -99,8 +124,8 @@ test("without metrics-server, the reserved amounts stay and Install is offered",
 })
 
 test("a refused read of live usage is a quiet line with the missing right", async ({ page }) => {
-  await stub(page, usagePath, usage("unreadable"))
-  await stub(page, historyPath, history("not-configured"))
+  await stubUsage(page, usage("unreadable"))
+  await stubHistory(page, history("not-configured"))
   await page.goto(page_)
   const panel = page.getByRole("region", { name: "Current usage" })
   await expect(panel).toContainText("Seeing live usage")
@@ -109,7 +134,7 @@ test("a refused read of live usage is a quiet line with the missing right", asyn
 })
 
 test("the services table shows each service's live CPU and memory", async ({ page }) => {
-  await stub(page, usagePath, usage("available", [{ pod, cpu: 1234, memory: 3 * 2 ** 30 }]))
+  await stubUsage(page, usage("available", [{ pod, cpu: 1234, memory: 3 * 2 ** 30 }]))
   await page.goto(`/projects/${encodeURIComponent(namespace)}?view=list`)
   const row = page
     .getByRole("table", { name: /Services/ })
@@ -123,38 +148,31 @@ test("the services table shows each service's live CPU and memory", async ({ pag
 test("history in each state: no store, not allowed, not answering, no samples", async ({
   page,
 }) => {
-  await stub(page, usagePath, usage("not-installed"))
+  await stubUsage(page, usage("not-installed"))
   const panel = page.getByRole("region", { name: "History" })
 
-  await stub(page, historyPath, history("not-configured"))
+  await stubHistory(page, history("not-configured"))
   await page.goto(page_)
   await expect(panel).toContainText("History needs a metrics store.")
   await expect(panel.getByRole("link", { name: "Choose another store" })).toHaveAttribute(
     "href",
-    "/settings",
+    "/cluster/settings#settings-metrics-store",
   )
 
-  await page.unroute(historyPath)
-  await stub(page, historyPath, {
+  await stubHistory(page, {
     ...history("unreadable"),
-    unreadable: [
-      forbidden("services/proxy (observability/vmsingle-vm-victoria-metrics-k8s-stack)"),
-    ],
+    errors: [forbidden("services/proxy", "", "vmsingle-vm-victoria-metrics-k8s-stack")],
   })
   await page.reload()
   await expect(panel).toContainText("Seeing usage history")
   await panel.getByRole("button", { name: "Details" }).click()
-  await expect(panel).toContainText(
-    "get services/proxy (observability/vmsingle-vm-victoria-metrics-k8s-stack)",
-  )
+  await expect(panel).toContainText("get services/proxy")
 
-  await page.unroute(historyPath)
-  await stub(page, historyPath, { ...history("unavailable"), message: "no endpoints available" })
+  await stubHistory(page, { ...history("unavailable"), message: "no endpoints available" })
   await page.reload()
   await expect(panel).toContainText("The metrics store did not respond.")
 
-  await page.unroute(historyPath)
-  await stub(page, historyPath, history("available", { cpu: [], memory: [] }))
+  await stubHistory(page, history("available"))
   await page.reload()
   await expect(panel).toContainText(`No samples for ${service} in the last hour.`)
 })
@@ -162,14 +180,12 @@ test("history in each state: no store, not allowed, not answering, no samples", 
 test("history draws a line per replica or the total, and keeps the choice in the URL", async ({
   page,
 }) => {
-  await stub(page, usagePath, usage("not-installed"))
-  await stub(
+  await stubUsage(page, usage("not-installed"))
+  await stubHistory(
     page,
-    historyPath,
     history("available", {
-      cpu: series(40),
-      memory: series(100 * MiB),
-      restarts: [{ pod, at: 1_760_001_800, oomKilled: true }],
+      items: samples(40, 100 * MiB),
+      restarts: [{ pod, at: END - 1_800, oomKilled: true }],
     }),
   )
   await page.goto(page_)
@@ -189,34 +205,28 @@ test("history draws a line per replica or the total, and keeps the choice in the
 test("the metrics store setting says where it is kept, who may change it, and saves", async ({
   page,
 }) => {
-  const setting = {
+  const setting: MetricsStoreSetting = {
     id: "settings/metrics-store",
     service: STORE,
     default: STORE,
     source: "default",
     storedIn: { apiVersion: "v1", kind: "ConfigMap", namespace: "zeabur", name: "zeabur-settings" },
-    canChange: "allowed",
+    canChange: { allowed: true },
     state: "not-configured",
-    unreadable: [],
+    errors: [],
   }
   let saved: unknown
-  await page.route(/\/api\/v1\/settings\/metrics-store$/, async (route) => {
-    if (route.request().method() === "PUT") {
-      saved = route.request().postDataJSON()
-      await route.fulfill({
-        contentType: "application/json",
-        body: JSON.stringify({
-          ...setting,
-          service: "monitoring/prometheus-operated:9090",
-          source: "setting",
-          state: "available",
-        }),
-      })
-    } else {
-      await route.fulfill({ contentType: "application/json", body: JSON.stringify(setting) })
+  await answer(page, "getMetricsStore", [], setting)
+  await answerWith(page, "setMetricsStore", [{ service: "" }], (request): MetricsStoreSetting => {
+    saved = request.postDataJSON()
+    return {
+      ...setting,
+      service: "monitoring/prometheus-operated:9090",
+      source: "setting",
+      state: "available",
     }
   })
-  await page.goto("/settings")
+  await page.goto("/cluster/settings")
   const panel = page.getByRole("region", { name: "Usage history" })
   await expect(panel).toContainText("Not found")
   await expect(panel).toContainText("Usually only cluster administrators can change this.")

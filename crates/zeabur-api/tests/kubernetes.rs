@@ -3,24 +3,52 @@
 //! version and the API server's readiness readable by anyone signed in, backup providers not
 //! installed, the first request after their RoleBinding is deleted answered with `403`, and
 //! writes through plan and apply (Helm's fields kept, one winner of 64 concurrent applies, a write
-//! outside the role refused before anything is written, the other keys of a Secret the person
-//! cannot read kept, and the object stored being the one the plan showed), and usage and history
-//! read as a person with `view` (and, for history, `services/proxy`).
+//! outside the role refused before anything is written, one key of a Secret the person cannot
+//! read changed with its other keys kept, and the object stored being the one the plan showed),
+//! usage and history read as a person with `view` (and, for history, `services/proxy`), a
+//! database's members found by owner references, and Pod Security warnings in a plan.
 //!
 //! Needs a disposable cluster where the current kubeconfig context is cluster admin
 //! (CONTRIBUTING.md, "Tests"); the admin connection only prepares the namespace and the person.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "tests build JSON fixtures"
+)]
+
+#[cfg(test)]
+#[path = "kubernetes/autoscaling.rs"]
+mod autoscaling;
+#[cfg(test)]
+#[path = "kubernetes/cnpg.rs"]
+mod cnpg;
 #[cfg(test)]
 mod common;
+#[cfg(test)]
+#[path = "kubernetes/components.rs"]
+mod components;
 #[cfg(test)]
 #[path = "kubernetes/creations.rs"]
 mod creations;
 #[cfg(test)]
+#[path = "kubernetes/databases.rs"]
+mod databases;
+#[cfg(test)]
 #[path = "kubernetes/files.rs"]
 mod files;
 #[cfg(test)]
+#[path = "kubernetes/owners.rs"]
+mod owners;
+#[cfg(test)]
+#[path = "kubernetes/pod_security.rs"]
+mod pod_security;
+#[cfg(test)]
 #[path = "kubernetes/project_deletion.rs"]
 mod project_deletion;
+#[cfg(test)]
+#[path = "kubernetes/templates.rs"]
+mod templates;
 #[cfg(test)]
 #[path = "kubernetes/terminal.rs"]
 mod terminal;
@@ -30,6 +58,7 @@ mod tests {
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use base64::Engine as _;
     use http_body_util::BodyExt as _;
     use kube::Client;
     use kube::api::{Api, DeleteParams};
@@ -39,7 +68,7 @@ mod tests {
     use zeabur_kube::k8s_openapi::api::rbac::v1::{Role, RoleBinding};
     use zeabur_test_support::sandbox::{PERSON, Sandbox, create};
 
-    use crate::common::{app, app_with, plan_and_apply, planned_and_applied, send};
+    use crate::common::{app, apply_body, plan_and_apply, planned_and_applied, send};
 
     const SECRET_VALUE: &str = "s3cr3t-value-that-must-not-leak";
 
@@ -155,8 +184,8 @@ mod tests {
 
         // Backups: discovery says Velero and K8up are not installed on a plain k3s, before any of
         // the person's rights matter (Velero's objects would be read cluster-wide). CloudNativePG
-        // may be served meanwhile: project_deletion makes a stand-in of its CRD, which this person
-        // cannot list.
+        // may be served meanwhile: project_deletion and databases make stand-ins of its CRDs,
+        // which this person cannot list.
         let (status, body) = call(&app, "GET", &format!("/api/v1/projects/{ns}/backups")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let backups: Value = serde_json::from_str(&body).unwrap();
@@ -168,8 +197,8 @@ mod tests {
         modules.sort_unstable();
         assert_eq!(modules, ["cloudnative-pg", "k8up", "velero"]);
         assert!(
-            providers.iter().all(|p| p["state"] == "not-installed"
-                || (p["module"] == "cloudnative-pg" && p["state"] == "refused")),
+            providers.iter().all(|p| p["error"]["reason"] == "NotFound"
+                || (p["module"] == "cloudnative-pg" && p["error"]["reason"] == "Forbidden")),
             "{body}"
         );
 
@@ -206,10 +235,12 @@ mod tests {
             "changes": [{"op": "set", "name": name, "value": value}]}]})
     }
 
-    /// Writes as the person: a field Helm owns is not taken over; a change goes through plan and
-    /// apply and lands as the field manager `zeabur`; of 64 concurrent applies of one plan exactly
-    /// one succeeds; a write the person's role does not allow is refused by the dry run and
-    /// writes nothing.
+    /// Writes as the person: a field Helm owns is not taken over, also a port whose key the
+    /// server's default filled; a change goes through plan and apply and lands as the field
+    /// manager `zeabur`; of 64 concurrent applies of one plan exactly one succeeds; a write the
+    /// person's role does not allow is refused by the plan's dry run and writes nothing; an edit
+    /// by someone else between plan and apply is refused; a write whose answer is lost is
+    /// reported as unknown.
     #[tokio::test]
     #[ignore = "needs a disposable cluster"]
     #[expect(clippy::too_many_lines, reason = "one scenario, read top to bottom")]
@@ -274,11 +305,59 @@ mod tests {
         // A field Helm owns is not taken over.
         let (status, problem) = post(&app, &plan_uri, &set_env("HELM_VAR", "mine")).await;
         assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem["managedBy"], "Helm", "{problem}");
+
+        // Helm creates with an Update, not an Apply. The port's key holds `protocol: TCP`, which
+        // the server's default fills; the dry run of an edit of the port says Helm loses it.
+        deployments
+            .create(
+                &kube::api::PostParams {
+                    field_manager: Some("helm".to_owned()),
+                    ..kube::api::PostParams::default()
+                },
+                &serde_json::from_value(json!({"apiVersion": "apps/v1", "kind": "Deployment",
+                    "metadata": {"name": "api", "namespace": ns},
+                    "spec": {"replicas": 0, "selector": {"matchLabels": {"app": "api"}},
+                             "template": {"metadata": {"labels": {"app": "api"}},
+                                          "spec": {"containers": [{"name": "api", "image": "busybox:1.37",
+                                              "ports": [{"name": "metrics", "containerPort": 9090}]}]}}}}))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/projects/{ns}/objects/apps/v1/deployments/api"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let shown: Value = serde_json::from_str(&body).unwrap();
+        let yaml = shown["yaml"]
+            .as_str()
+            .unwrap()
+            .replace("name: metrics", "name: scrape");
+        let (status, problem) = post(
+            &app,
+            &plan_uri,
+            &json!({"changes": [{"op": "edit",
+                "resource": {"group": "apps", "version": "v1", "resource": "deployments"},
+                "name": "api", "yaml": yaml}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem["managedBy"], "Helm", "{problem}");
+        assert_eq!(problem["type"], "/problems/managed", "{problem}");
 
         // A new variable: plan, apply, and it lands as `zeabur`, Helm's field untouched.
         let (status, plan) = post(&app, &plan_uri, &set_env("FROM_ZEABUR", "yes")).await;
         assert_eq!(status, StatusCode::OK, "{plan}");
-        let (status, applied) = post(&app, &apply_uri, &json!({"token": plan["token"]})).await;
+        let (status, applied) = post(
+            &app,
+            &apply_uri,
+            &apply_body(&set_env("FROM_ZEABUR", "yes")["changes"], &plan),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         let web = deployments.get("web").await.unwrap();
         let env = web
@@ -317,7 +396,7 @@ mod tests {
         // Of 64 concurrent applies of one plan, exactly one succeeds.
         let (status, plan) = post(&app, &plan_uri, &set_env("RACE", "won")).await;
         assert_eq!(status, StatusCode::OK, "{plan}");
-        let race = json!({"token": plan["token"]});
+        let race = apply_body(&set_env("RACE", "won")["changes"], &plan);
         let racers: Vec<_> = (0..64)
             .map(|_| {
                 let app = app.clone();
@@ -347,13 +426,11 @@ mod tests {
             "{statuses:?}"
         );
 
-        // The role has no `patch` on ConfigMaps: the plan is made, the dry run is refused, and
-        // nothing is written.
+        // The role has no `patch` on ConfigMaps: the plan's dry run is refused, and nothing is
+        // written.
         let change = json!({"changes": [{"op": "data", "kind": "ConfigMap", "name": "settings",
             "changes": [{"op": "set", "key": "MODE", "value": "b"}]}]});
-        let (status, plan) = post(&app, &plan_uri, &change).await;
-        assert_eq!(status, StatusCode::OK, "{plan}");
-        let (status, problem) = post(&app, &apply_uri, &json!({"token": plan["token"]})).await;
+        let (status, problem) = post(&app, &plan_uri, &change).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
         assert_eq!(
             problem["denied"],
@@ -366,7 +443,8 @@ mod tests {
         let restart = json!({"changes": [{"op": "restart", "workload": {"kind": "Deployment", "name": "web"}}]});
         let (status, plan) = post(&app, &plan_uri, &restart).await;
         assert_eq!(status, StatusCode::OK, "{plan}");
-        let (status, applied) = post(&app, &apply_uri, &json!({"token": plan["token"]})).await;
+        let (status, applied) =
+            post(&app, &apply_uri, &apply_body(&restart["changes"], &plan)).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
         let web = deployments.get("web").await.unwrap();
         assert!(
@@ -374,12 +452,49 @@ mod tests {
                 .pointer("/spec/template/metadata/annotations/kubectl.kubernetes.io~1restartedAt")
                 .is_some()
         );
+
+        // Someone else edits the Deployment between plan and apply: the plan's preconditions
+        // refuse the apply, and their edit stays.
+        let late = set_env("LATE", "no");
+        let (status, plan) = post(&app, &plan_uri, &late).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        deployments
+            .patch(
+                "web",
+                &PatchParams::default(),
+                &Patch::Merge(json!({"spec": {"template": {"metadata": {"annotations": {
+                    "example.com/edited-by": "someone-else"}}}}})),
+            )
+            .await
+            .unwrap();
+        let (status, problem) = post(&app, &apply_uri, &apply_body(&late["changes"], &plan)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        let web = deployments.get("web").await.unwrap().data.to_string();
+        assert!(
+            web.contains("someone-else") && !web.contains("LATE"),
+            "{web}"
+        );
+
+        // The answer to a write is lost after kube-apiserver took it: the apply names that write
+        // as unknown, and the write is there.
+        let lossy = crate::common::app(
+            &zeabur_kube::recording::Recording::new(person.clone()).losing_answers_to("web"),
+        );
+        let lost = set_env("LOST", "yes");
+        let (status, plan) = post(&lossy, &plan_uri, &lost).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let (status, problem) =
+            post(&lossy, &apply_uri, &apply_body(&lost["changes"], &plan)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{problem}");
+        assert_eq!(problem["unknown"]["name"], "web", "{problem}");
+        let web = deployments.get("web").await.unwrap().data.to_string();
+        assert!(web.contains("LOST"), "{web}");
     }
 
     /// Releases and the second set of writes as the person: the releases a Deployment's
     /// ReplicaSets hold, a rollback, a claim that cannot grow on k3s's `local-path` class, a new
     /// volume, a probe with scaling and resources, a YAML edit of a NetworkPolicy, and a Secret
-    /// edited as YAML that keeps its masked values.
+    /// edited from the YAML the object route gives, values included.
     #[tokio::test]
     #[ignore = "needs a disposable cluster"]
     #[expect(clippy::too_many_lines, reason = "one scenario, read top to bottom")]
@@ -498,25 +613,15 @@ mod tests {
             Some(&json!("busybox:1.37"))
         );
 
-        // local-path cannot grow its claims: the dry run refuses, nothing is written.
-        let (status, plan) = post(
+        // local-path cannot grow its claims: the plan's dry run refuses, nothing is written.
+        let (status, problem) = post(
             &app,
             &format!("/api/v1/projects/{ns}/plan"),
             &json!({"changes": [{"op": "expandVolume", "claim": "uploads", "size": "2Gi"}]}),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{plan}");
-        assert!(
-            plan["warnings"].to_string().contains("storageClassUnknown"),
-            "{plan}"
-        );
-        let (status, problem) = post(
-            &app,
-            &format!("/api/v1/projects/{ns}/apply"),
-            &json!({"token": plan["token"]}),
-        )
-        .await;
-        assert!(status.is_client_error(), "{status} {problem}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+        assert_eq!(problem["fields"][0]["field"], "spec", "{problem}");
         let claim = api("", "v1", "PersistentVolumeClaim")
             .get("uploads")
             .await
@@ -586,17 +691,63 @@ mod tests {
             Some(&json!(["Ingress", "Egress"]))
         );
 
-        // A Secret edited as YAML: the masked value stays, the new key lands.
-        let yaml = "apiVersion: v1\nkind: Secret\nmetadata: {name: web}\ntype: Opaque\ndata:\n  password: (hidden)\nstringData:\n  token: abc\n";
-        let (status, body) = plan_and_apply(&app, &ns, json!([{"op": "edit",
+        // A Secret edited from the YAML the object route gives, with its values: the stored key
+        // stays, the new key lands.
+        let (status, body) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/projects/{ns}/objects/core/v1/secrets/web"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let shown: Value = serde_json::from_str(&body).unwrap();
+        let yaml = shown["yaml"]
+            .as_str()
+            .unwrap()
+            .replace("\ndata:\n", "\ndata:\n  token: YWJj\n");
+        assert!(
+            yaml.contains("password: aHVudGVyMg=="),
+            "the YAML has the value"
+        );
+        let plan = planned_and_applied(&app, &ns, json!([{"op": "edit",
             "resource": {"group": "", "version": "v1", "resource": "secrets"}, "name": "web", "yaml": yaml}])).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            plan["objects"][0]["write"]["type"],
+            json!("patch"),
+            "a YAML edit is compared with the Secret as read"
+        );
         let secret = api("", "v1", "Secret").get("web").await.unwrap();
         assert_eq!(
             secret.data.pointer("/data/password"),
             Some(&json!("aHVudGVyMg=="))
         );
         assert_eq!(secret.data.pointer("/data/token"), Some(&json!("YWJj")));
+        // A Secret's type cannot change [k8s-secret-types]: the plan has it, kube-apiserver's
+        // dry run refuses it, and its answer names the field.
+        //
+        // [k8s-secret-types]: https://kubernetes.io/docs/concepts/configuration/secret/#secret-types
+        let (_, body) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/projects/{ns}/objects/core/v1/secrets/web"),
+        )
+        .await;
+        let shown: Value = serde_json::from_str(&body).unwrap();
+        let yaml = shown["yaml"]
+            .as_str()
+            .unwrap()
+            .replace("type: Opaque", "type: example.com/token");
+        let (status, body) = plan_and_apply(&app, &ns, json!([{"op": "edit",
+            "resource": {"group": "", "version": "v1", "resource": "secrets"}, "name": "web", "yaml": yaml}])).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["kubernetes"]["code"], json!(422), "{body}");
+        assert!(
+            body["kubernetes"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("type")),
+            "{body}"
+        );
+        assert!(!body.to_string().contains("aHVudGVyMg=="), "{body}");
     }
 
     /// A namespace whose person has the Role `rules`, the API as that person, and the admin
@@ -643,15 +794,18 @@ mod tests {
             // Not even the key, nor its value base64-encoded as a Secret stores it.
             assert!(!body.contains("password"), "{name}: {body}");
         }
-        // The Secret itself is readable through its own route, with its values hidden.
+        // The Secret itself is readable through its own route, with its values.
         let (status, body) = call(
             &app,
             "GET",
             &format!("/api/v1/projects/{ns}/objects/core/v1/secrets/db"),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert!(!body.contains(SECRET_VALUE), "{body}");
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains(&base64::engine::general_purpose::STANDARD.encode(SECRET_VALUE)),
+            "the YAML has the value in base64"
+        );
     }
 
     /// An admin's handle on one kind of object in `ns`.
@@ -662,26 +816,16 @@ mod tests {
         Api::namespaced_with(admin.clone(), ns, &resource)
     }
 
-    /// Editing one key of a Secret whose values the person cannot read keeps its other keys and
-    /// their values; so does editing one key of a ConfigMap. Losing them was a bug once: without
-    /// the values, the plan must add the key alone, never the whole `data` map. The Secret's
-    /// labels edited as YAML need no values either, and a change of its type is refused by
-    /// kube-apiserver, not by Zeabur.
-    ///
-    /// Kubernetes has no right to see a Secret's keys without its values: `list` and `watch`
-    /// return the values as `get` does [k8s-rbac-secrets]. Zeabur reads values only with `get`
-    /// (when a person reveals them or plans a Secret edit) and lists Secrets as a table without
-    /// them, so a Role with `list` and `patch` but not `get` is the person who plans such an edit
-    /// without the values.
-    ///
-    /// [k8s-rbac-secrets]: https://kubernetes.io/docs/concepts/security/rbac-good-practices/#listing-secrets
+    /// A person sets and removes one key of a Secret, and the other keys stay. The plan's result
+    /// is the server's dry run of the write, which shows every key and no value. A ConfigMap's keys
+    /// edit the same way.
     #[tokio::test]
     #[ignore = "needs a disposable cluster"]
-    async fn editing_one_key_keeps_the_others_without_reading_the_values() {
+    async fn a_secret_key_change_keeps_the_other_keys_and_shows_no_value() {
         let (sandbox, app) = project_as(
             "zeabur-keys",
             json!([{"apiGroups": [""], "resources": ["secrets", "configmaps"],
-                    "verbs": ["list", "patch"]}]),
+                    "verbs": ["get", "list", "patch"]}]),
         )
         .await;
         let (ns, admin) = (sandbox.namespace().to_owned(), sandbox.admin().clone());
@@ -689,7 +833,7 @@ mod tests {
         create(
             &secrets,
             json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "db", "namespace": ns},
-                   "stringData": {"password": "hunter2", "user": "admin"}}),
+                   "stringData": {"password": "hunter2", "user": "admin", "token": "t0k"}}),
         )
         .await;
         let config_maps = objects(&admin, &ns, "", "ConfigMap");
@@ -700,93 +844,94 @@ mod tests {
         )
         .await;
 
-        let edit = |kind: &str, name: &str, key: &str| {
-            json!({"changes": [{"op": "data", "kind": kind, "name": name,
-                "changes": [{"op": "set", "key": key, "value": "new"}]}]})
-        };
-        let (status, plan) = post(
+        let plan = planned_and_applied(
             &app,
-            &format!("/api/v1/projects/{ns}/plan"),
-            &edit("Secret", "db", "password"),
+            &ns,
+            json!([{"op": "data", "kind": "Secret", "name": "db",
+                "changes": [{"op": "set", "key": "password", "value": "hunter3"}]}]),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{plan}");
-        assert!(
-            plan["warnings"].to_string().contains("secretValuesUnknown"),
-            "the plan could not read the values: {plan}"
+        // The value typed comes back in the write; no other value shows.
+        let mut shown = plan["objects"][0].clone();
+        shown.as_object_mut().unwrap().remove("write");
+        for value in [
+            "hunter2",
+            "aHVudGVyMg==",
+            "hunter3",
+            "aHVudGVyMw==",
+            "admin",
+            "YWRtaW4=",
+        ] {
+            assert!(!shown.to_string().contains(value), "{value} in {plan}");
+        }
+        assert_eq!(
+            shown["after"]["data"],
+            json!({"password": "(hidden)", "token": "(hidden)", "user": "(hidden)"}),
+            "{plan}"
         );
-        let (status, body) = post(
+        assert!(shown["after"].get("stringData").is_none(), "{plan}");
+        planned_and_applied(
             &app,
-            &format!("/api/v1/projects/{ns}/apply"),
-            &json!({"token": plan["token"]}),
+            &ns,
+            json!([{"op": "data", "kind": "Secret", "name": "db",
+                "changes": [{"op": "remove", "key": "token"}]}]),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        // A new key, the same way.
-        let (status, body) =
-            plan_and_apply(&app, &ns, edit("Secret", "db", "token")["changes"].clone()).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
         let secret = secrets.get("db").await.unwrap();
         assert_eq!(
             secret.data["data"],
-            json!({"password": "bmV3", "user": "YWRtaW4=", "token": "bmV3"})
+            json!({"password": "aHVudGVyMw==", "user": "YWRtaW4="})
         );
 
         let (status, body) = plan_and_apply(
             &app,
             &ns,
-            edit("ConfigMap", "settings", "MODE")["changes"].clone(),
+            json!([{"op": "data", "kind": "ConfigMap", "name": "settings",
+                "changes": [{"op": "set", "key": "MODE", "value": "new"}]}]),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         let settings = config_maps.get("settings").await.unwrap();
         assert_eq!(settings.data["data"], json!({"MODE": "new", "LEVEL": "3"}));
+    }
 
-        // The Secret's YAML, its values masked as the YAML view shows them: a label lands and
-        // no value is written.
-        let yaml = |kind: &str| {
-            format!(
-                "apiVersion: v1\nkind: Secret\nmetadata: {{name: db, labels: {{tier: data}}}}\n\
-                 type: {kind}\ndata:\n  password: (hidden)\n  user: (hidden)\n  token: (hidden)\n"
-            )
-        };
-        let edit = |kind: &str| {
-            json!([{"op": "edit", "resource": {"group": "", "version": "v1", "resource": "secrets"},
-                    "name": "db", "yaml": yaml(kind)}])
-        };
-        let (status, body) = plan_and_apply(&app, &ns, edit("Opaque")).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+    /// A person who may patch a Secret but not get it is told that `get` is missing: the plan
+    /// shows the Secret as read next to the dry run's answer. Nothing is written.
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
+    async fn a_patch_without_get_is_told_that_get_is_missing() {
+        let (sandbox, app) = project_as(
+            "zeabur-no-get",
+            json!([{"apiGroups": [""], "resources": ["secrets"], "verbs": ["list", "patch"]},
+                   {"apiGroups": [""], "verbs": ["get", "list"],
+                    "resources": ["pods", "services", "configmaps", "persistentvolumeclaims"]},
+                   {"apiGroups": ["apps", "batch"], "resources": ["*"], "verbs": ["get", "list"]}]),
+        )
+        .await;
+        let (ns, admin) = (sandbox.namespace().to_owned(), sandbox.admin().clone());
+        let secrets = objects(&admin, &ns, "", "Secret");
+        create(
+            &secrets,
+            json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "db", "namespace": ns},
+                   "stringData": {"password": "hunter2"}}),
+        )
+        .await;
+        let (status, problem) = post(
+            &app,
+            &format!("/api/v1/projects/{ns}/plan"),
+            &json!({"changes": [{"op": "data", "kind": "Secret", "name": "db",
+                "changes": [{"op": "set", "key": "password", "value": "hunter3"}]}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(
+            problem["denied"],
+            json!({"verb": "get", "group": "", "resource": "secrets",
+                   "name": "db", "namespace": ns}),
+            "{problem}"
+        );
         let secret = secrets.get("db").await.unwrap();
-        assert_eq!(
-            secret
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get("tier"))
-                .map(String::as_str),
-            Some("data")
-        );
-        assert_eq!(
-            secret.data["data"],
-            json!({"password": "bmV3", "user": "YWRtaW4=", "token": "bmV3"})
-        );
-        // A Secret's type cannot change [k8s-secret-types]: the plan has it, kube-apiserver's
-        // dry run refuses it, and its answer names the field.
-        //
-        // [k8s-secret-types]: https://kubernetes.io/docs/concepts/configuration/secret/#secret-types
-        let (status, body) = plan_and_apply(&app, &ns, edit("example.com/token")).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-        assert_eq!(body["kubernetes"]["code"], json!(422), "{body}");
-        assert!(
-            body["kubernetes"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("type")),
-            "{body}"
-        );
-        assert_eq!(
-            secrets.get("db").await.unwrap().data["type"],
-            json!("Opaque")
-        );
+        assert_eq!(secret.data["data"], json!({"password": "aHVudGVyMg=="}));
     }
 
     /// The object as the person sees it in a plan or on its page
@@ -809,11 +954,7 @@ mod tests {
     }
 
     /// The diff the person approves is the write that happens: for each change kind, the plan's
-    /// `after` is the object kube-apiserver stores, apart from what the server sets itself. That
-    /// is the server's metadata and status, and the defaults kube-apiserver fills in for fields a
-    /// new probe leaves out [k8s-probe].
-    ///
-    /// [k8s-probe]: https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#Probe
+    /// `after` is the object kube-apiserver stores, apart from the server's metadata and status.
     #[tokio::test]
     #[ignore = "needs a disposable cluster"]
     async fn the_object_stored_is_the_plans_after() {
@@ -848,22 +989,8 @@ mod tests {
         ];
         for change in changes {
             let plan = planned_and_applied(&app, &ns, json!([change])).await;
-            let mut after = plan["objects"][0]["after"].clone();
-            if change["op"] == "probe" {
-                let probe = after
-                    .pointer_mut(&format!("{container}/readinessProbe"))
-                    .and_then(Value::as_object_mut)
-                    .unwrap();
-                for (field, default) in [
-                    ("timeoutSeconds", 1),
-                    ("periodSeconds", 10),
-                    ("successThreshold", 1),
-                    ("failureThreshold", 3),
-                ] {
-                    probe.entry(field).or_insert(json!(default));
-                }
-            }
-            assert_eq!(as_shown(&stored().await), as_shown(&after), "{change}");
+            let after = &plan["objects"][0]["after"];
+            assert_eq!(as_shown(&stored().await), as_shown(after), "{change}");
         }
 
         // A YAML edit that inserts a variable before the one the list had (a keyed list), made
@@ -875,21 +1002,7 @@ mod tests {
         // (`status.observedGeneration`, set after the annotation in the same sync [k8s-sync]).
         //
         // [k8s-sync]: https://github.com/kubernetes/kubernetes/blob/master/pkg/controller/deployment/sync.go
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let settled = loop {
-            let object = stored().await;
-            if object.pointer("/status/observedGeneration")
-                == object.pointer("/metadata/generation")
-            {
-                break object;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the Deployment controller did not catch up; last seen {object}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        };
-        let mut edited = zeabur_graph::manifest::clean(&settled);
+        let mut edited = zeabur_graph::manifest::clean(&settled(&deployments, "web").await);
         edited
             .pointer_mut(&format!("{container}/env"))
             .and_then(Value::as_array_mut)
@@ -906,10 +1019,125 @@ mod tests {
         );
     }
 
+    /// The Deployment `name` once its controller has seen its last change
+    /// (`status.observedGeneration`). The controller notes the revision in the annotations after a
+    /// template change, through the status subresource, in the same sync [k8s-sync]. An edit made
+    /// before that plans to set the annotation back, and its `test` of the annotations fails.
+    ///
+    /// [k8s-sync]: https://github.com/kubernetes/kubernetes/blob/master/pkg/controller/deployment/sync.go
+    async fn settled(deployments: &Api<kube::api::DynamicObject>, name: &str) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let object = serde_json::to_value(deployments.get(name).await.unwrap()).unwrap();
+            if object.pointer("/status/observedGeneration")
+                == object.pointer("/metadata/generation")
+            {
+                return object;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the Deployment controller did not catch up; last seen {object}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
+    /// A plan is the server's dry run of each write, so it shows what kube-apiserver stores,
+    /// defaults included. A ConfigMap key edit plans the data the apply stores. A YAML edit that
+    /// adds a port without a protocol plans `TCP` [k8s-port], and its preview reads the rolling
+    /// update the server fills in [k8s-strategy]: one replica rolls with a surge, so with no
+    /// downtime. A label that someone else changes between plan and apply refuses the edit,
+    /// although the Deployment's generation stays the same.
+    ///
+    /// [k8s-port]: https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/pod-v1/#ports
+    /// [k8s-strategy]: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-update-deployment
+    #[tokio::test]
+    #[ignore = "needs a disposable cluster"]
+    async fn a_plan_shows_what_the_server_stores_for_a_config_map_and_a_yaml_edit() {
+        let (sandbox, app) = project_as(
+            "zeabur-dry-run",
+            json!([{"apiGroups": ["", "apps"], "resources": ["*"],
+                    "verbs": ["get", "list", "patch"]}]),
+        )
+        .await;
+        let (ns, admin) = (sandbox.namespace().to_owned(), sandbox.admin().clone());
+        let config_maps = objects(&admin, &ns, "", "ConfigMap");
+        create(
+            &config_maps,
+            json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "settings", "namespace": ns},
+                   "data": {"MODE": "a", "LEVEL": "3"}}),
+        )
+        .await;
+        let plan = planned_and_applied(
+            &app,
+            &ns,
+            json!([{"op": "data", "kind": "ConfigMap", "name": "settings",
+                "changes": [{"op": "set", "key": "MODE", "value": "b"}]}]),
+        )
+        .await;
+        let after = &plan["objects"][0]["after"];
+        assert_eq!(after["data"], json!({"MODE": "b", "LEVEL": "3"}), "{plan}");
+        let stored = serde_json::to_value(config_maps.get("settings").await.unwrap()).unwrap();
+        assert_eq!(as_shown(&stored), as_shown(after));
+
+        let deployments = objects(&admin, &ns, "apps", "Deployment");
+        create(
+            &deployments,
+            json!({"apiVersion": "apps/v1", "kind": "Deployment",
+                "metadata": {"name": "web", "namespace": ns, "labels": {"tier": "front"}},
+                "spec": {"replicas": 1, "selector": {"matchLabels": {"app": "web"}},
+                    "template": {"metadata": {"labels": {"app": "web"}},
+                        "spec": {"containers": [{"name": "web", "image": "busybox:1.37",
+                            "command": ["sleep", "3600"]}]}}}}),
+        )
+        .await;
+        let mut edited = zeabur_graph::manifest::clean(&settled(&deployments, "web").await);
+        edited["metadata"]["labels"]["tier"] = json!("middle");
+        edited["spec"]["template"]["spec"]["containers"][0]["ports"] =
+            json!([{"containerPort": 8080}]);
+        let edit = json!([{"op": "edit", "name": "web", "yaml": edited.to_string(),
+            "resource": {"group": "apps", "version": "v1", "resource": "deployments"}}]);
+        let plan_uri = format!("/api/v1/projects/{ns}/plan");
+        let (status, plan) = post(&app, &plan_uri, &json!({"changes": edit})).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        assert_eq!(
+            plan["objects"][0]["after"]
+                .pointer("/spec/template/spec/containers/0/ports/0/protocol"),
+            Some(&json!("TCP")),
+            "{plan}"
+        );
+        let rollout = &plan["preview"]["rollouts"][0];
+        assert_eq!(rollout["strategy"], json!("RollingUpdate"), "{plan}");
+        assert_eq!(rollout["downtime"], json!(false), "{plan}");
+
+        deployments
+            .patch(
+                "web",
+                &kube::api::PatchParams::default(),
+                &kube::api::Patch::Merge(json!({"metadata": {"labels": {"tier": "back"}}})),
+            )
+            .await
+            .unwrap();
+        let (status, problem) = post(
+            &app,
+            &format!("/api/v1/projects/{ns}/apply"),
+            &apply_body(&edit, &plan),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        let web = serde_json::to_value(deployments.get("web").await.unwrap()).unwrap();
+        assert_eq!(web.pointer("/metadata/labels/tier"), Some(&json!("back")));
+        assert!(
+            web.pointer("/spec/template/spec/containers/0/ports")
+                .is_none(),
+            "{web}"
+        );
+    }
+
     /// Deletions as the person: a ready-made NetworkPolicy created and then undone at the
     /// `resourceVersion` its creation returned is gone; a deletion planned before someone else
     /// changed the object is refused with `409` by its precondition; a deletion the person's role
-    /// does not allow is refused by the dry run, naming the `delete`, and deletes nothing.
+    /// does not allow is refused by the plan's dry run, naming the `delete`, and deletes nothing.
     #[tokio::test]
     #[ignore = "needs a disposable cluster"]
     async fn deletions_keep_to_their_preconditions_and_the_persons_rights() {
@@ -956,13 +1184,10 @@ mod tests {
         let (status, applied) =
             plan_and_apply(&app, &ns, json!([{"op": "create", "object": preset}])).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
-        let (status, plan) = post(
-            &app,
-            &format!("/api/v1/projects/{ns}/plan"),
-            &json!({"changes": [{"op": "delete", "resource": resource,
-                                 "name": "zeabur-isolate-web"}]}),
-        )
-        .await;
+        let undo = json!([{"op": "delete", "resource": resource, "name": "zeabur-isolate-web"}]);
+        let plan_uri = format!("/api/v1/projects/{ns}/plan");
+        let apply_uri = format!("/api/v1/projects/{ns}/apply");
+        let (status, plan) = post(&app, &plan_uri, &json!({"changes": undo})).await;
         assert_eq!(status, StatusCode::OK, "{plan}");
         policies
             .patch(
@@ -972,12 +1197,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let (status, problem) = post(
-            &app,
-            &format!("/api/v1/projects/{ns}/apply"),
-            &json!({"token": plan["token"]}),
-        )
-        .await;
+        let (status, problem) = post(&app, &apply_uri, &apply_body(&undo, &plan)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{problem}");
         assert!(
             policies
@@ -987,7 +1207,7 @@ mod tests {
                 .is_some()
         );
 
-        // The role has no `delete` on ConfigMaps: planned, refused by the dry run, kept.
+        // The role has no `delete` on ConfigMaps: refused by the plan's dry run, kept.
         let config_maps = objects(&admin, &ns, "", "ConfigMap");
         create(
             &config_maps,
@@ -995,21 +1215,10 @@ mod tests {
                    "metadata": {"name": "settings", "namespace": ns}, "data": {"MODE": "a"}}),
         )
         .await;
-        let (status, plan) = post(
-            &app,
-            &format!("/api/v1/projects/{ns}/plan"),
-            &json!({"changes": [{"op": "delete",
-                "resource": {"group": "", "version": "v1", "resource": "configmaps"},
-                "name": "settings"}]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{plan}");
-        let (status, problem) = post(
-            &app,
-            &format!("/api/v1/projects/{ns}/apply"),
-            &json!({"token": plan["token"]}),
-        )
-        .await;
+        let delete = json!([{"op": "delete",
+            "resource": {"group": "", "version": "v1", "resource": "configmaps"},
+            "name": "settings"}]);
+        let (status, problem) = post(&app, &plan_uri, &json!({"changes": delete})).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
         assert_eq!(
             problem["denied"],
@@ -1034,12 +1243,10 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// Adopting a namespace and letting it go, as a person whose Role names the Namespace itself.
-    /// kube-apiserver authorises a request for `namespaces/{name}` in namespace `name`
-    /// ([requestinfo]), so a Role in the namespace limited by `resourceNames` is enough. Without
-    /// `patch` the person sees `canChange: denied` and the apply's dry run is refused with the
-    /// request named; with it, the plan adds and then removes the one label, and the label
-    /// kube-apiserver sets on every namespace (`kubernetes.io/metadata.name`) stays.
+    /// Adopting a namespace and letting it go, as a person whose Role names the Namespace itself:
+    /// kube-apiserver authorises `namespaces/{name}` in namespace `name` ([requestinfo]), so a Role
+    /// limited by `resourceNames` is enough. Without `patch` the person sees `canChange: denied`;
+    /// with it, the plan adds and then removes the one label.
     ///
     /// [requestinfo]: https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/apiserver/pkg/endpoints/request/requestinfo.go
     #[tokio::test]
@@ -1068,35 +1275,28 @@ mod tests {
         set_rules(read(&ns)).await;
         let namespace_uri = format!("/api/v1/projects/{ns}/namespace");
         // RBAC follows a Role's change within moments; wait for the answer wanted.
-        let can_change = |wanted: &'static str| {
+        let can_change = |wanted: bool| {
             let app = app.clone();
             let uri = namespace_uri.clone();
             async move {
                 for _ in 0..50 {
                     let (status, body) = call(&app, "GET", &uri).await;
                     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                    if status == StatusCode::OK && body["canChange"] == wanted {
+                    if status == StatusCode::OK && body["canChange"]["allowed"] == wanted {
                         return body;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
-                panic!("canChange never became {wanted}");
+                panic!("canChange.allowed never became {wanted}");
             }
         };
-        let namespace = can_change("denied").await;
+        let namespace = can_change(false).await;
         assert_eq!(namespace["adopted"], false);
 
-        let (status, plan) = post(
+        let (status, problem) = post(
             &app,
             &format!("/api/v1/projects/{ns}/plan"),
             &json!({"changes": [{"op": "adopt"}]}),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{plan}");
-        let (status, problem) = post(
-            &app,
-            &format!("/api/v1/projects/{ns}/apply"),
-            &json!({"token": plan["token"]}),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
@@ -1108,7 +1308,7 @@ mod tests {
         let mut patching = read(&ns);
         patching[0]["verbs"] = json!(["get", "patch"]);
         set_rules(patching).await;
-        can_change("allowed").await;
+        can_change(true).await;
         let before = namespace_labels(&admin, &ns).await;
         planned_and_applied(&app, &ns, json!([{"op": "adopt"}])).await;
         let mut expected = before.clone();
@@ -1400,7 +1600,15 @@ mod tests {
             namespace: None,
             ..zeabur_api::Settings::default()
         };
-        let app = app_with(&person, settings);
+        let app = zeabur_api::router_with(
+            std::sync::Arc::new(zeabur_api::access::SingleCluster(std::sync::Arc::new(
+                person,
+            ))),
+            zeabur_api::Options {
+                settings,
+                ..zeabur_api::Options::default()
+            },
+        );
 
         // metrics-server leaves a pod out until it has two scrapes of it.
         let usage = until(&app, &format!("/api/v1/projects/{ns}/usage"), 120, |u| {
@@ -1421,12 +1629,16 @@ mod tests {
         assert_eq!(web["containers"][0]["name"], "web");
 
         // `view` has no `services/proxy`: the store refuses the person.
-        let history_uri = format!("/api/v1/projects/{ns}/services/deployment/web/history");
+        let history_uri = format!("/api/v1/projects/{ns}/services/deployment/web/metrics");
         let history = until(&app, &history_uri, 30, |h| h["state"] != "unavailable").await;
         assert_eq!(history["state"], "unreadable", "{history}");
         assert_eq!(
-            history["unreadable"][0]["resource"],
-            format!("services/proxy ({ns}/vm)")
+            (
+                &history["errors"][0]["details"]["kind"],
+                &history["errors"][0]["details"]["name"]
+            ),
+            (&json!("services/proxy"), &json!("vm")),
+            "{history}"
         );
 
         create(
@@ -1445,20 +1657,14 @@ mod tests {
         .await;
         let history = until(&app, &history_uri, 240, |h| {
             h["state"] == "available"
-                && h["cpu"].as_array().is_some_and(|series| {
-                    series.iter().any(|s| {
-                        s["values"]
-                            .as_array()
-                            .is_some_and(|values| values.iter().any(Value::is_f64))
-                    })
+                && h["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|i| i["usage"]["cpu"].is_string())
+                        && items.iter().any(|i| i["usage"]["memory"].is_string())
                 })
-                && h["memory"]
-                    .as_array()
-                    .is_some_and(|series| !series.is_empty())
         })
         .await;
         assert!(
-            history["cpu"][0]["pod"]
+            history["items"][0]["metadata"]["name"]
                 .as_str()
                 .unwrap()
                 .starts_with("web-"),

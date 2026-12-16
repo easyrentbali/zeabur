@@ -1,10 +1,10 @@
-//! The cluster's backups through Velero: not installed is an answer, setting the location keeps
-//! its keys out of every answer, the schedule is created, paused and backed up from, a finished
-//! backup goes into a new project while the original runs and back under its own name once it is
-//! gone, both without routes and with the plan read from the backup's list, a backup of the whole
-//! cluster offers the projects it holds that are gone, domains come back
-//! from the backup or move from the project that serves them, and the refusals: someone RBAC does
-//! not let write, a plan the cluster moved past, a domain another project serves.
+//! The cluster's backups through Velero: not installed is an answer, setting the location keeps its
+//! keys out of every answer, the schedule is created, paused and backed up from, a finished backup
+//! goes into a new project while the original runs and back under its own name once it is gone,
+//! both without routes and with the plan read from the backup's list, a backup of the whole cluster
+//! offers the projects it holds that are gone, domains come back from the backup or move from the
+//! project that serves them, and the refusals: someone RBAC does not let write, a plan the cluster
+//! moved past, a domain another project serves.
 
 #[cfg(test)]
 mod tests {
@@ -18,6 +18,7 @@ mod tests {
     use zeabur_kube::{DynamicObject, NamespaceObjects, ServedResource};
 
     use crate::common::{app, send};
+    use crate::velero::run_velero;
 
     const SECRET_KEY: &str = "very-secret-access-key";
 
@@ -40,31 +41,48 @@ mod tests {
     }
 
     fn velero(dynamic: Vec<DynamicObject>) -> MemoryCluster {
-        MemoryCluster::new(State {
+        velero_in("velero", dynamic)
+    }
+
+    fn velero_in(namespace: &str, dynamic: Vec<DynamicObject>) -> MemoryCluster {
+        let mut state = State {
             served: served(),
             dynamic,
             ..State::default()
-        })
+        };
+        run_velero(&mut state, namespace);
+        MemoryCluster::new(state)
     }
 
     async fn plan(app: &Router, request: &Value) -> (StatusCode, Value) {
         send(app, "POST", "/api/v1/cluster/backups/plan", Some(request)).await
     }
 
-    async fn apply(app: &Router, planned: &Value) -> (StatusCode, Value) {
+    async fn apply(app: &Router, request: &Value, planned: &Value) -> (StatusCode, Value) {
         send(
             app,
             "POST",
             "/api/v1/cluster/backups/apply",
-            Some(&json!({"token": planned["token"]})),
+            Some(&json!({"request": request, "writes": planned["writes"]})),
         )
         .await
+    }
+
+    /// The YAML a plan shows, which never holds a key.
+    fn shown(planned: &Value) -> String {
+        planned["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|w| [&w["beforeYaml"], &w["afterYaml"]])
+            .filter_map(Value::as_str)
+            .collect()
     }
 
     async fn applied(app: &Router, request: &Value) -> (Value, Value) {
         let (status, planned) = plan(app, request).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
-        let (status, done) = apply(app, &planned).await;
+        let (status, done) = apply(app, request, &planned).await;
         assert_eq!(status, StatusCode::OK, "{done}");
         (planned, done)
     }
@@ -110,9 +128,143 @@ mod tests {
         let app = app(&cluster);
         let (status, found) = send(&app, "GET", "/api/v1/cluster/backups", None).await;
         assert_eq!(status, StatusCode::OK, "{found}");
-        assert_eq!(found["state"], "not-installed");
+        assert_eq!(crate::read_error(&found), "NotFound");
+        assert_eq!(
+            found["verdict"],
+            json!({"state": "notInstalled", "health": "idle"})
+        );
         let (status, _) = plan(&app, &json!({"op": "backupNow"})).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn each_backup_tool_says_whether_it_is_installed_and_which_component_installs_it() {
+        let k8up = || ServedResource::readable("k8up.io", "v1", "schedules", "Schedule", true);
+        for (served, forbidden, k8up_state, velero_state) in [
+            (vec![], None, "NotFound", "NotFound"),
+            ([served(), vec![k8up()]].concat(), None, "", ""),
+            (
+                vec![k8up()],
+                Some("schedules.k8up.io"),
+                "Forbidden",
+                "NotFound",
+            ),
+        ] {
+            let cluster = MemoryCluster::new(State {
+                served,
+                forbidden_resources: forbidden.into_iter().map(str::to_owned).collect(),
+                ..State::default()
+            });
+            cluster.update(|s| run_velero(s, "velero"));
+            let (status, found) =
+                send(&app(&cluster), "GET", "/api/v1/cluster/backups", None).await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(crate::read_error(&found), velero_state);
+            let providers: Vec<(&str, &str, &Value)> = found["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    (
+                        p["module"].as_str().unwrap(),
+                        crate::read_error(p),
+                        &p["component"],
+                    )
+                })
+                .collect();
+            assert_eq!(
+                providers,
+                [
+                    ("k8up", k8up_state, &json!({"id": "k8up", "name": "K8up"})),
+                    (
+                        "velero",
+                        velero_state,
+                        &json!({"id": "velero", "name": "Velero"})
+                    ),
+                ],
+                "{found}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_verdict_says_what_stops_backups_first_then_how_the_newest_went() {
+        let paused = || {
+            let mut paused = schedule();
+            paused.data["spec"]["paused"] = json!(true);
+            paused
+        };
+        let named = |name: &str, default: bool| {
+            let mut location = location();
+            location.metadata.name = Some(name.to_owned());
+            location.data["spec"]["default"] = json!(default);
+            location
+        };
+        let unavailable = || {
+            let mut location = location();
+            location.data["status"]["phase"] = json!("Unavailable");
+            location
+        };
+        for (objects, state, health, about) in [
+            (vec![schedule()], "noLocation", "warn", None),
+            (
+                vec![unavailable(), schedule()],
+                "locationUnavailable",
+                "fail",
+                None,
+            ),
+            (vec![location()], "noSchedule", "warn", None),
+            (
+                vec![named("default", false), schedule()],
+                "waiting",
+                "progress",
+                None,
+            ),
+            (
+                vec![named("other", false), schedule()],
+                "noLocation",
+                "warn",
+                None,
+            ),
+            (vec![location(), paused()], "paused", "idle", None),
+            (vec![location(), schedule()], "waiting", "progress", None),
+            (
+                vec![location(), schedule(), backup("b1", "Failed")],
+                "failed",
+                "fail",
+                Some("b1"),
+            ),
+            (
+                vec![location(), schedule(), backup("b1", "PartiallyFailed")],
+                "failed",
+                "fail",
+                Some("b1"),
+            ),
+            (
+                vec![location(), paused(), backup("b1", "InProgress")],
+                "running",
+                "progress",
+                Some("b1"),
+            ),
+            (
+                vec![location(), schedule(), backup("b1", "Completed")],
+                "ok",
+                "ok",
+                Some("b1"),
+            ),
+        ] {
+            let (status, found) = send(
+                &app(&velero(objects)),
+                "GET",
+                "/api/v1/cluster/backups",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{found}");
+            assert_eq!(found["verdict"]["state"], state);
+            assert_eq!(found["verdict"]["health"], health, "{state}");
+            assert_eq!(found["verdict"]["backup"].as_str(), about, "{state}");
+        }
     }
 
     #[tokio::test]
@@ -123,13 +275,18 @@ mod tests {
             "endpoint": "https://r2.example.com", "region": "auto",
             "accessKeyId": "AKIA1", "secretAccessKey": SECRET_KEY});
         let (planned, done) = applied(&app, &request).await;
-        assert!(!planned.to_string().contains(SECRET_KEY), "{planned}");
+        assert!(!shown(&planned).contains(SECRET_KEY), "{planned}");
         assert!(!done.to_string().contains(SECRET_KEY), "{done}");
         let kinds: Vec<(&str, &str)> = planned["writes"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|w| (w["action"].as_str().unwrap(), w["kind"].as_str().unwrap()))
+            .map(|w| {
+                (
+                    w["write"]["type"].as_str().unwrap(),
+                    w["target"]["kind"].as_str().unwrap(),
+                )
+            })
             .collect();
         assert_eq!(
             kinds,
@@ -172,10 +329,10 @@ mod tests {
 
         let (status, found) = send(&app, "GET", "/api/v1/cluster/backups", None).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(found["state"], "installed");
+        assert_eq!(crate::read_error(&found), "");
         assert_eq!(found["namespace"], "velero");
         assert_eq!(found["locations"][0]["bucket"], "cluster-backups");
-        assert_eq!(found["locations"][0]["phase"], "unknown");
+        assert!(found["locations"][0].get("phase").is_none());
     }
 
     #[tokio::test]
@@ -194,7 +351,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|w| w["name"].as_str().unwrap())
+            .map(|w| w["target"]["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["zeabur-backup-credentials", "default"]);
     }
@@ -217,7 +374,7 @@ mod tests {
         )
         .await;
         assert_eq!(planned["writes"].as_array().unwrap().len(), 1);
-        assert_eq!(planned["writes"][0]["action"], "patch");
+        assert_eq!(planned["writes"][0]["write"]["type"], "patch");
         let written = stored(&cluster, "BackupStorageLocation", "default").unwrap();
         assert_eq!(written["spec"]["objectStorage"]["bucket"], "other");
         assert!(written["spec"].get("credential").is_none());
@@ -231,14 +388,7 @@ mod tests {
         }))
         .unwrap();
         cluster.update(|s| {
-            s.objects.insert(
-                "velero".to_owned(),
-                NamespaceObjects {
-                    namespace: "velero".to_owned(),
-                    daemon_sets: vec![agent],
-                    ..NamespaceObjects::default()
-                },
-            );
+            s.objects.get_mut("velero").unwrap().daemon_sets.push(agent);
         });
         let app = app(&cluster);
         applied(
@@ -291,7 +441,8 @@ mod tests {
     async fn a_plan_the_schedule_moved_past_is_refused() {
         let cluster = velero(vec![location(), schedule()]);
         let app = app(&cluster);
-        let (status, planned) = plan(&app, &json!({"op": "pause", "paused": true})).await;
+        let pause = json!({"op": "pause", "paused": true});
+        let (status, planned) = plan(&app, &pause).await;
         assert_eq!(status, StatusCode::OK, "{planned}");
         cluster.update(|s| {
             let schedule = s
@@ -301,7 +452,7 @@ mod tests {
                 .unwrap();
             schedule.metadata.resource_version = Some("9".to_owned());
         });
-        let (status, problem) = apply(&app, &planned).await;
+        let (status, problem) = apply(&app, &pause, &planned).await;
         assert_eq!(status, StatusCode::CONFLICT, "{problem}");
         assert_eq!(
             stored(&cluster, "Schedule", "zeabur").unwrap()["spec"].get("paused"),
@@ -316,8 +467,9 @@ mod tests {
             s.forbidden_writes.insert("Schedule/zeabur".to_owned());
         });
         let app = app(&cluster);
-        let (_, planned) = plan(&app, &json!({"op": "pause", "paused": true})).await;
-        let (status, problem) = apply(&app, &planned).await;
+        let pause = json!({"op": "pause", "paused": true});
+        let (_, planned) = plan(&app, &pause).await;
+        let (status, problem) = apply(&app, &pause, &planned).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
         assert_eq!(
             problem["denied"],
@@ -356,6 +508,8 @@ mod tests {
                 "apiVersion": "velero.io/v1", "kind": "PodVolumeBackup",
                 "metadata": {"name": "pvb-1", "namespace": "velero",
                              "labels": {"velero.io/backup-name": "zeabur-20261022030000"}},
+                "spec": {"backupStorageLocation": "default", "node": "node-1", "volume": "data",
+                         "pod": {"name": "api-0", "namespace": "shop"}, "repoIdentifier": ""},
                 "status": {"progress": {"bytesDone": 2048}}
             })),
         ]);
@@ -369,11 +523,15 @@ mod tests {
             .map(|b| b["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["zeabur-20261023030000", "zeabur-20261022030000"]);
-        assert_eq!(found["backups"][0]["failure"], "locationUnavailable");
+        assert_eq!(found["backups"][0]["failure"], "other");
+        assert_eq!(
+            found["backups"][0]["reason"],
+            "backup storage location default is unavailable"
+        );
         assert_eq!(found["backups"][1]["bytes"], 2048);
         assert_eq!(found["totalBackups"], 2);
-        assert_eq!(found["canChange"], "allowed");
-        assert_eq!(found["canRestore"], "allowed");
+        assert_eq!(found["canChange"], json!({"allowed": true}));
+        assert_eq!(found["canRestore"], json!({"allowed": true}));
     }
 
     #[tokio::test]
@@ -384,10 +542,102 @@ mod tests {
             refused_rights: ["create restores".to_owned()].into(),
             ..State::default()
         });
+        cluster.update(|s| run_velero(s, "velero"));
         let (status, found) = send(&app(&cluster), "GET", "/api/v1/cluster/backups", None).await;
         assert_eq!(status, StatusCode::OK, "{found}");
-        assert_eq!(found["canChange"], "allowed");
-        assert_eq!(found["canRestore"], "denied");
+        assert_eq!(found["canChange"], json!({"allowed": true}));
+        assert_eq!(
+            found["canRestore"],
+            json!({"allowed": false, "denied": true})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_object_that_does_not_match_its_definition_is_a_marked_row_that_counts_for_nothing()
+    {
+        let mut broken = backup("bad", "Failed");
+        broken.data["spec"]["includedNamespaces"] = json!("shop");
+        let (status, found) = send(
+            &app(&velero(vec![
+                location(),
+                schedule(),
+                backup("good", "Completed"),
+                broken,
+            ])),
+            "GET",
+            "/api/v1/cluster/backups",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let rows = found["backups"].as_array().unwrap();
+        let row = |name: &str| rows.iter().find(|b| b["name"] == name).unwrap();
+        assert_eq!(row("bad")["error"]["reason"], "Invalid");
+        assert_eq!(
+            row("bad")["error"]["details"]["causes"][0]["reason"],
+            "FieldValueInvalid"
+        );
+        assert_eq!(row("bad")["outcome"], "unknown");
+        assert!(row("good").get("error").is_none());
+        assert_eq!(found["totalBackups"], 1);
+        assert_eq!(found["verdict"]["state"], "unknown");
+        assert_eq!(found["verdict"]["error"]["reason"], "Invalid");
+        assert!(found["verdict"].get("backup").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_size_with_an_unreadable_volume_backup_is_unknown_not_the_readable_half() {
+        let volume = |name: &str, bytes: i64| {
+            object(json!({
+                "apiVersion": "velero.io/v1", "kind": "PodVolumeBackup",
+                "metadata": {"name": name, "namespace": "velero",
+                    "labels": {"velero.io/backup-name": "good"}},
+                "spec": {"node": "n", "pod": {"name": "p", "namespace": "shop"},
+                    "volume": "data", "backupStorageLocation": "default",
+                    "repoIdentifier": "r", "tags": {}},
+                "status": {"progress": {"bytesDone": bytes, "totalBytes": bytes}}
+            }))
+        };
+        let mut broken = volume("pvb-2", 7);
+        broken.data["status"]["progress"]["bytesDone"] = json!("seven");
+        let cluster = velero(vec![
+            location(),
+            schedule(),
+            backup("good", "Completed"),
+            volume("pvb-1", 5),
+            broken,
+        ]);
+        let (status, found) = send(&app(&cluster), "GET", "/api/v1/cluster/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let row = &found["backups"][0];
+        assert_eq!(row["name"], "good");
+        assert!(row.get("bytes").is_none(), "{row}");
+        assert_eq!(row["bytesErrors"][0]["reason"], "Invalid");
+        assert_eq!(row["bytesErrors"][0]["details"]["name"], "pvb-2");
+    }
+
+    #[tokio::test]
+    async fn velero_in_another_namespace_is_found_even_when_its_objects_do_not_read() {
+        let mut location = location();
+        location.metadata.namespace = Some("backup-tools".to_owned());
+        location.data["spec"]["objectStorage"] = json!("bucket");
+        let mut schedule = schedule();
+        schedule.metadata.namespace = Some("backup-tools".to_owned());
+        schedule.data["spec"]["schedule"] = json!(5);
+        let (status, found) = send(
+            &app(&velero_in("backup-tools", vec![location, schedule])),
+            "GET",
+            "/api/v1/cluster/backups",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["namespace"], "backup-tools");
+        assert_eq!(
+            found["schedules"][0]["error"]["reason"], "Invalid",
+            "{found}"
+        );
+        assert_eq!(found["schedules"][0]["zeabur"], true);
     }
 
     fn backup(name: &str, phase: &str) -> DynamicObject {
@@ -561,7 +811,7 @@ mod tests {
         let cluster = with_shop();
         let _velero = backup_store(&cluster).await;
         let app = app(&cluster);
-        let request = json!({"op": "restore", "backup": "zeabur-1", "namespace": "shop", "into": "shop-copy"});
+        let request = json!({"op": "restore", "backup": "zeabur-1", "namespace": "shop", "into": " shop-copy "});
         let (planned, done) = applied(&app, &request).await;
         let copy = &planned["copy"];
         assert_eq!(copy["sameName"], false);
@@ -621,6 +871,7 @@ mod tests {
             .expect("the new project");
         assert_eq!(labels["zeabur.com/project"], "true");
         assert_eq!(labels["pod-security.kubernetes.io/enforce"], "baseline");
+        assert_eq!(labels["pod-security.kubernetes.io/warn"], "restricted");
         let (_, found) = send(&app, "GET", "/api/v1/cluster/backups", None).await;
         assert_eq!(found["restores"][0]["into"], "shop-copy");
 
@@ -676,7 +927,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter_map(|w| w["kind"].as_str())
+            .filter_map(|w| w["target"]["kind"].as_str())
             .collect();
         assert_eq!(kinds, ["Restore"]);
         let made = stored(&cluster, "Restore", done["restore"].as_str().unwrap()).unwrap();
@@ -689,7 +940,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_whole_cluster_backup_offers_the_projects_it_holds_that_are_gone() {
+    async fn a_whole_cluster_backup_offers_the_projects_it_holds_that_are_gone_until_one_is_made() {
         let cluster = with_shop();
         cluster.update(|s| {
             s.dynamic.push(object(json!({
@@ -710,6 +961,13 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{gone}");
         assert_eq!(gone["items"], json!(["blog", "wiki"]));
 
+        let blog = json!({"op": "restore", "backup": "zeabur-all", "namespace": "blog"});
+        let (status, planned) = plan(&app, &blog).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        cluster.update(|s| s.namespaces.push(namespace("blog", &json!({}))));
+        let (status, problem) = apply(&app, &blog, &planned).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+
         let (planned, _) = applied(
             &app,
             &json!({"op": "restore", "backup": "zeabur-all", "namespace": "wiki"}),
@@ -719,7 +977,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn domains_come_back_from_the_backup_unless_another_project_serves_them() {
+    async fn domains_come_back_from_the_backup_unless_another_project_serves_them_at_plan_or_apply()
+    {
         let cluster = with_shop();
         cluster.update(|s| {
             s.namespaces.push(namespace("shop-copy", &json!({})));
@@ -738,8 +997,10 @@ mod tests {
         );
         assert_eq!(planned["writes"], json!([]));
         assert_eq!(planned.get("restore"), None);
-        let (status, problem) = apply(&app, &planned).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        let (status, done) = apply(&app, &into_copy, &planned).await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["written"], json!([]));
+        assert_eq!(done.get("restore"), None);
 
         let home = json!({"op": "attachDomains", "backup": "zeabur-1", "namespace": "blog",
                           "to": "blog"});
@@ -761,6 +1022,23 @@ mod tests {
             .find(|r| r["name"] == done["restore"])
             .unwrap();
         assert_eq!(listed["resources"][0], "ingresses.networking.k8s.io");
+
+        let (status, planned) = plan(&app, &home).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        cluster.update(|s| {
+            let shop = s.objects.get_mut("shop").unwrap();
+            shop.ingresses
+                .push(ingress("taken", "shop", "blog.example.com", &json!({})));
+        });
+        let (status, problem) = apply(&app, &home, &planned).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .unwrap()
+                .contains("shop serves blog.example.com"),
+            "{problem}"
+        );
 
         let (status, problem) = plan(
             &app,
@@ -953,6 +1231,34 @@ mod tests {
         );
     }
 
+    /// A person who may create a `DownloadRequest` but not read it back is told the `list` they
+    /// miss, the request the watch starts with.
+    #[tokio::test]
+    async fn a_download_request_that_cannot_be_read_names_the_list_it_needs() {
+        let cluster = velero(vec![
+            location(),
+            schedule(),
+            backup("zeabur-1", "Completed"),
+        ]);
+        cluster.update(|s| {
+            s.forbidden_in_namespaces
+                .insert("downloadrequests.velero.io".to_owned());
+        });
+        let (status, problem) = send(
+            &app(&cluster),
+            "GET",
+            "/api/v1/cluster/backups/zeabur-1/download",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+        assert_eq!(problem["denied"]["verb"], "list", "{problem}");
+        assert_eq!(
+            problem["denied"]["resource"], "downloadrequests",
+            "{problem}"
+        );
+    }
+
     #[tokio::test]
     async fn a_refused_read_is_not_velero_missing() {
         let cluster = velero(vec![location(), schedule()]);
@@ -960,11 +1266,341 @@ mod tests {
             for resource in ["schedules", "backupstoragelocations", "backups"] {
                 s.forbidden_resources
                     .insert(format!("{resource}.velero.io"));
+                s.forbidden_in_namespaces
+                    .insert(format!("{resource}.velero.io"));
             }
         });
         let app = app(&cluster);
         let (status, found) = send(&app, "GET", "/api/v1/cluster/backups", None).await;
         assert_eq!(status, StatusCode::OK, "{found}");
-        assert_eq!(found["state"], "refused");
+        assert_eq!(crate::read_error(&found), "Forbidden");
+        assert_eq!(found["verdict"]["state"], "unknown");
+        assert_eq!(found["verdict"]["error"]["reason"], "Forbidden");
+    }
+
+    #[tokio::test]
+    async fn setting_or_resuming_the_schedule_is_sent_and_a_pause_or_refused_apply_is_not() {
+        let cluster = velero(vec![location()]);
+        let (used, seen) = crate::support::recorder();
+        let app = crate::support::TestApi::new(&cluster)
+            .with_used(used)
+            .router();
+        applied(
+            &app,
+            &json!({"op": "schedule", "cron": "0 3 * * *", "keepDays": 7, "namespaces": []}),
+        )
+        .await;
+        applied(&app, &json!({"op": "pause", "paused": true})).await;
+        applied(&app, &json!({"op": "backupNow"})).await;
+        let resume = json!({"op": "pause", "paused": false});
+        let (status, planned) = plan(&app, &resume).await;
+        assert_eq!(status, StatusCode::OK, "{planned}");
+        cluster.update(|s| {
+            let schedule = s
+                .dynamic
+                .iter_mut()
+                .find(|o| o.metadata.name.as_deref() == Some("zeabur"))
+                .unwrap();
+            schedule.metadata.resource_version = Some("99".to_owned());
+        });
+        assert_eq!(apply(&app, &resume, &planned).await.0, StatusCode::CONFLICT);
+        assert_eq!(
+            crate::support::taken(&seen),
+            [zeabur_telemetry::Feature::BackupEnabled]
+        );
+        applied(&app, &json!({"op": "pause", "paused": false})).await;
+        assert_eq!(
+            crate::support::taken(&seen),
+            [
+                zeabur_telemetry::Feature::BackupEnabled,
+                zeabur_telemetry::Feature::BackupEnabled
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_schedule_that_does_not_match_velero_s_crd_plans_no_write_from_it() {
+        let mut broken = schedule();
+        broken.data["spec"]["template"]["ttl"] = json!(7);
+        let cluster = velero(vec![location(), broken]);
+        let app = app(&cluster);
+        for request in [
+            json!({"op": "pause", "paused": true}),
+            json!({"op": "backupNow"}),
+            json!({"op": "schedule", "cron": "0 3 * * *", "keepDays": 7, "namespaces": []}),
+        ] {
+            let (status, planned) = plan(&app, &request).await;
+            assert_eq!(
+                status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{request}: {planned}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_location_and_its_project_agree_on_a_failed_backup() {
+        let failed = object(json!({
+            "apiVersion": "velero.io/v1", "kind": "Backup",
+            "metadata": {"name": "zeabur-1", "namespace": "velero", "resourceVersion": "4"},
+            "spec": {"includedNamespaces": ["shop"]},
+            "status": {"phase": "Failed", "startTimestamp": "2026-12-02T03:00:00Z",
+                       "failureReason": "AccessDenied"}
+        }));
+        let cluster = velero(vec![location(), schedule(), failed]);
+        cluster.update(|s| {
+            s.namespaces.push(namespace(
+                "shop",
+                &json!({zeabur_core::names::LABEL_PROJECT: "shop"}),
+            ));
+            s.namespaces.push(namespace("blog", &json!({})));
+        });
+        let app = app(&cluster);
+        let (status, found) = send(&app, "GET", "/api/v1/cluster/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["locations"][0]["phase"], "Available");
+        assert_eq!(found["locations"][0]["state"], "failing");
+        assert_eq!(found["backups"][0]["location"], "default");
+        let (status, project) = send(&app, "GET", "/api/v1/projects/shop/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        let (status, targets) = send(&app, "GET", "/api/v1/cluster/backups/targets", None).await;
+        assert_eq!(status, StatusCode::OK, "{targets}");
+        assert_eq!(targets["read"], 1);
+        assert_eq!(targets["projects"][0]["project"], "shop");
+        let row = &targets["projects"][0]["targets"][0];
+        assert_eq!(row["target"]["kind"], "namespace");
+        assert_eq!(row["state"], "failing");
+        assert!(
+            project["coverage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c == row),
+            "{project}"
+        );
+    }
+
+    /// Velero is read where its server works: an install of its own in another namespace
+    /// counts, and objects in a namespace no server works in do not.
+    #[tokio::test]
+    async fn velero_is_read_where_its_server_works() {
+        let run = |namespace: &str, phase: &str, started: &str| {
+            object(json!({
+                "apiVersion": "velero.io/v1", "kind": "Backup",
+                "metadata": {"name": "zeabur-1", "namespace": namespace, "resourceVersion": "4"},
+                "spec": {"includedNamespaces": ["*"]},
+                "status": {"phase": phase, "startTimestamp": started}
+            }))
+        };
+        let mut other = location();
+        other.metadata.namespace = Some("velero-2".to_owned());
+        let cluster = velero_in(
+            "velero-2",
+            vec![
+                location(),
+                other,
+                run("velero", "Completed", "2026-12-02T01:00:00Z"),
+                run("velero-2", "Failed", "2026-12-02T02:00:00Z"),
+            ],
+        );
+        let (status, found) = send(&app(&cluster), "GET", "/api/v1/cluster/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["namespace"], "velero-2", "{found}");
+        assert_eq!(found["locations"].as_array().unwrap().len(), 1, "{found}");
+        assert_eq!(found["totalBackups"], 1, "{found}");
+    }
+
+    /// Two Velero servers in different namespaces: the page says it cannot tell which is
+    /// Zeabur's instead of picking one.
+    #[tokio::test]
+    async fn two_velero_servers_are_a_conflict() {
+        let cluster = velero(vec![location()]);
+        cluster.update(|s| run_velero(s, "velero-2"));
+        let (status, found) = send(&app(&cluster), "GET", "/api/v1/cluster/backups", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{found}");
+        assert!(
+            found["detail"].as_str().unwrap().contains("velero-2"),
+            "{found}"
+        );
+    }
+
+    /// Two Velero servers still leave a project's pages readable: its backups are those of
+    /// every server.
+    #[tokio::test]
+    async fn two_velero_servers_leave_a_project_readable() {
+        let mut elsewhere = schedule();
+        elsewhere.metadata.namespace = Some("velero-2".to_owned());
+        let cluster = velero(vec![location(), elsewhere]);
+        cluster.update(|s| {
+            run_velero(s, "velero-2");
+            s.namespaces.push(namespace(
+                "shop",
+                &json!({zeabur_core::names::LABEL_PROJECT: "shop"}),
+            ));
+        });
+        let app = app(&cluster);
+        let (status, project) = send(&app, "GET", "/api/v1/projects/shop/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        assert_eq!(
+            project["schedules"][0]["name"], "velero-2/zeabur",
+            "{project}"
+        );
+        let (status, gaps) = send(&app, "GET", "/api/v1/projects/shop/gaps", None).await;
+        assert_eq!(status, StatusCode::OK, "{gaps}");
+    }
+
+    /// Velero's resources without its server: Velero is not installed.
+    #[tokio::test]
+    async fn velero_without_its_server_is_not_installed() {
+        let cluster = MemoryCluster::new(State {
+            served: served(),
+            dynamic: vec![location()],
+            ..State::default()
+        });
+        let (status, found) = send(&app(&cluster), "GET", "/api/v1/cluster/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["namespace"], "velero", "{found}");
+        assert!(found["locations"].as_array().unwrap().is_empty(), "{found}");
+    }
+
+    /// The newest backup is the one that started last, on both pages, even when an older one
+    /// finishes later.
+    #[tokio::test]
+    async fn a_location_and_its_project_take_the_backup_that_started_last() {
+        let run = |name: &str, phase: &str, started: &str, finished: &str| {
+            object(json!({
+                "apiVersion": "velero.io/v1", "kind": "Backup",
+                "metadata": {"name": name, "namespace": "velero", "resourceVersion": "4"},
+                "spec": {"includedNamespaces": ["shop"]},
+                "status": {"phase": phase, "startTimestamp": started,
+                           "completionTimestamp": finished}
+            }))
+        };
+        let cluster = velero(vec![
+            location(),
+            schedule(),
+            run(
+                "zeabur-1",
+                "Failed",
+                "2026-12-02T01:00:00Z",
+                "2026-12-02T03:00:00Z",
+            ),
+            run(
+                "zeabur-2",
+                "Completed",
+                "2026-12-02T02:00:00Z",
+                "2026-12-02T02:30:00Z",
+            ),
+        ]);
+        cluster.update(|s| {
+            s.namespaces.push(namespace(
+                "shop",
+                &json!({zeabur_core::names::LABEL_PROJECT: "shop"}),
+            ));
+        });
+        let app = app(&cluster);
+        let (status, found) = send(&app, "GET", "/api/v1/cluster/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["locations"][0]["state"], "ok", "{found}");
+        let (status, project) = send(&app, "GET", "/api/v1/projects/shop/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        let row = project["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["target"]["kind"] == "namespace")
+            .unwrap();
+        assert_eq!(row["state"], "ok", "{project}");
+    }
+
+    #[tokio::test]
+    async fn a_location_whose_backups_are_refused_is_unknown_not_waiting() {
+        let cluster = velero(vec![location(), schedule()]);
+        cluster.update(|s| {
+            s.forbidden_in_namespaces
+                .insert("backups.velero.io".to_owned());
+        });
+        let (status, found) = send(&app(&cluster), "GET", "/api/v1/cluster/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["locations"][0]["state"], "unknown", "{found}");
+        assert_eq!(found["verdict"]["state"], "unknown", "{found}");
+        assert_eq!(found["verdict"]["error"]["reason"], "Forbidden", "{found}");
+    }
+
+    #[tokio::test]
+    async fn a_project_whose_backups_are_refused_is_unread_on_the_cluster() {
+        let cluster = velero(vec![location(), schedule()]);
+        cluster.update(|s| {
+            s.namespaces.push(namespace(
+                "shop",
+                &json!({zeabur_core::names::LABEL_PROJECT: "shop"}),
+            ));
+            s.forbidden_in_namespaces
+                .insert("backups.velero.io".to_owned());
+        });
+        let app = app(&cluster);
+        let (status, project) = send(&app, "GET", "/api/v1/projects/shop/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        assert_eq!(project["errors"][0]["reason"], "Forbidden", "{project}");
+        let shop = project["coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["target"]["kind"] == "namespace")
+            .unwrap();
+        assert_eq!(shop["state"], "unknown", "{project}");
+        assert_eq!(shop["errors"][0]["reason"], "Forbidden", "{project}");
+        let (status, targets) = send(&app, "GET", "/api/v1/cluster/backups/targets", None).await;
+        assert_eq!(status, StatusCode::OK, "{targets}");
+        let shop = &targets["projects"][0];
+        assert_eq!(shop["project"], "shop", "{targets}");
+        assert_eq!(shop["errors"][0]["reason"], "Forbidden", "{targets}");
+    }
+
+    #[tokio::test]
+    async fn without_velero_s_api_a_person_who_cannot_list_deployments_sees_it_not_installed() {
+        let cluster = MemoryCluster::new(State::default());
+        cluster.update(|s| {
+            s.namespaces.push(namespace(
+                "shop",
+                &json!({zeabur_core::names::LABEL_PROJECT: "shop"}),
+            ));
+            s.forbidden_resources.insert("deployments.apps".to_owned());
+        });
+        let app = app(&cluster);
+        let (status, project) = send(&app, "GET", "/api/v1/projects/shop/backups", None).await;
+        assert_eq!(status, StatusCode::OK, "{project}");
+        let velero = project["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["module"] == "velero")
+            .unwrap();
+        assert_eq!(crate::read_error(velero), "NotFound", "{project}");
+    }
+
+    #[tokio::test]
+    async fn a_project_restore_is_sent_after_it_is_written() {
+        let cluster = velero(vec![
+            location(),
+            schedule(),
+            backup("zeabur-1", "Completed"),
+        ]);
+        let _velero = backup_store(&cluster).await;
+        let (used, seen) = crate::support::recorder();
+        let app = crate::support::TestApi::new(&cluster)
+            .with_used(used)
+            .router();
+        applied(
+            &app,
+            &json!({"op": "restore", "backup": "zeabur-1", "namespace": "blog"}),
+        )
+        .await;
+        assert_eq!(
+            crate::support::taken(&seen),
+            [zeabur_telemetry::Feature::DataRestored(
+                zeabur_telemetry::RestoreKind::Project
+            )]
+        );
     }
 }

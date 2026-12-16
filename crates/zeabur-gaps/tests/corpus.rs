@@ -4,6 +4,12 @@
 //! Autoscaler's recommender, Falco, Velero's node agent: metrics and health ports read on the
 //! pod); a declared port alone is no sign one is wanted.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "tests build JSON fixtures"
+)]
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -13,6 +19,7 @@ mod tests {
     use zeabur_gaps::diagnose;
     use zeabur_graph::{Snapshot, Workload, project, workloads};
     use zeabur_model::WorkloadKind;
+    use zeabur_model::http_route::HttpRoute;
 
     fn snapshot(namespace: &str, objects: &[Value]) -> Snapshot {
         let mut snapshot = Snapshot {
@@ -62,10 +69,10 @@ mod tests {
             }
             for (namespace, objects) in by_namespace {
                 let snapshot = snapshot(&namespace, &objects);
-                let http_routes: Vec<Value> = objects
+                let http_routes: Vec<HttpRoute> = objects
                     .iter()
                     .filter(|o| o["kind"] == "HTTPRoute")
-                    .cloned()
+                    .filter_map(|o| from_value(o.clone()).ok())
                     .collect();
                 for service in &project(&snapshot).services {
                     services += 1;

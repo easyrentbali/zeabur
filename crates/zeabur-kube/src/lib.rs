@@ -6,9 +6,10 @@
 //! type has no field for a credential, and [`ClusterEndpoint::in_cluster`] reads only the
 //! address and the CA bundle of the pod's service account, never its token. So the only identity
 //! a request from this crate can carry is the one the person brought, and kube-apiserver
-//! authorises it with that person's own RBAC rights [k8s-authn] [k8s-authz]. The one exception
+//! authorises it with that person's own RBAC rights [k8s-authn] [k8s-authz]. The exception
 //! is [`UserClient::with_token_file`]: Zeabur's own service account, which the chart lets into
-//! the terminal namespace only (see `zeabur_api::tools`). Zeabur does not
+//! the terminal namespace only (see `zeabur_api::tools`), and the service account of the chart's
+//! hook Job, which is the person `zeabur components install` acts as. Zeabur does not
 //! impersonate: impersonation would need `impersonate` rights on Zeabur's service account, which
 //! would then be able to do anything any user can [k8s-impersonation].
 //!
@@ -24,43 +25,66 @@
 //! [k8s-authz]: https://kubernetes.io/docs/reference/access-authn-authz/rbac/
 //! [k8s-impersonation]: https://kubernetes.io/docs/reference/access-authn-authz/authentication/#user-impersonation
 
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "tests build JSON fixtures; the non-test build checks production code"
+    )
+)]
+
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 mod adapter;
 pub mod files;
+pub mod forward;
+pub mod gateway_class;
+pub mod helm_controller;
 mod logs;
 #[cfg(feature = "memory")]
 pub mod memory;
 mod names;
 pub mod objects;
 pub mod port;
+#[cfg(feature = "memory")]
+pub mod recording;
+mod request;
+mod secrets;
+pub mod timing;
+mod watch;
 mod wide;
 mod write;
 
 /// The Kubernetes object types, for the Kubernetes version Zeabur supports at minimum (1.34).
 pub use k8s_openapi;
+/// An object of a kind Zeabur has no struct for, as the cluster port answers it.
+///
+/// Edge: the generic read and write paths carry objects of any kind.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the generic read and write paths carry objects of any kind"
+)]
 pub use kube::api::DynamicObject;
 pub use logs::unavailable_log;
-pub use objects::{Access, AccessRule, AccessRules, ResourceRef, ServedResource};
+pub use objects::{AccessRule, AccessRules, ResourceRef, ServedResource};
 pub use port::{
     Answer, Cluster, ClusterError, ClusterEvents, ClusterExt, ClusterFacts, ClusterPod,
     ClusterPods, ContainerResources, ExecRequest, ExecSession, ExecStream, ExitStatus,
-    FIELD_MANAGER, GatewayRef, Identity, LogLines, LogOptions, NamespaceObjects, ObjectTarget,
-    Preconditions, Resize, SecretSummary, ServicePort, TerminalSize, Unreadable, WriteBody,
-    WriteRequest, Written,
+    FIELD_MANAGER, GatewayRef, Identity, IssuedToken, LogLines, LogOptions, NamespaceObjects,
+    ObjectStates, ObjectTarget, Preconditions, RawList, Resize, SecretSummary, ServicePort,
+    TerminalSize, Unreadable, WorkloadImages, WriteBody, WriteRequest, Written,
 };
 use secrecy::{ExposeSecret as _, SecretString};
 
 /// Where kube-apiserver is and how to verify it. Holds no credential.
 ///
-/// Its clones share one pool of connections, which every [`UserClient::with_token`] client of
-/// the endpoint sends through, so the connections open at once follow the requests in flight,
-/// not the number of signed-in people. A connection carries no identity: each request carries
-/// its person's bearer token, and kube-apiserver authenticates every request on its own
-/// [k8s-authn]. The pool's TLS has no client certificate, and its verifier re-reads the CA
-/// bundle, so a rotated bundle is still picked up.
+/// Its clones share one pool of connections, so the connections open at once follow the requests in
+/// flight, not the number of signed-in people. Each request carries its person's bearer token,
+/// which kube-apiserver authenticates on its own [k8s-authn]. The CA bundle is re-read, so a
+/// rotated bundle is picked up.
 ///
 /// [k8s-authn]: https://kubernetes.io/docs/reference/access-authn-authz/authentication/
 #[derive(Clone)]
@@ -175,56 +199,6 @@ impl UserToken {
         })))
     }
 
-    /// The bearer token the kubeconfig signs `context` (the current one when `None`) in with,
-    /// as the kubeconfig's own token, token file or credential plugin gives it now.
-    ///
-    /// # Errors
-    ///
-    /// When the kubeconfig cannot be used, or signs in without a bearer token (a client
-    /// certificate, a password).
-    pub async fn from_kubeconfig(context: Option<&str>) -> Result<Self, ConnectError> {
-        let options = kube::config::KubeConfigOptions {
-            context: context.map(str::to_owned),
-            ..kube::config::KubeConfigOptions::default()
-        };
-        let config = kube::Config::from_kubeconfig(&options)
-            .await
-            .map_err(|e| ConnectError::Kubeconfig(e.to_string()))?;
-        Self::signed_in_by(config).await
-    }
-
-    async fn signed_in_by(config: kube::Config) -> Result<Self, ConnectError> {
-        use kube::client::ConfigExt as _;
-        let seen = Arc::new(Mutex::new(None::<http::HeaderValue>));
-        let sink = Arc::clone(&seen);
-        let capture = tower::service_fn(move |request: http::Request<kube::client::Body>| {
-            let header = request.headers().get(http::header::AUTHORIZATION).cloned();
-            *sink.lock().unwrap_or_else(PoisonError::into_inner) = header;
-            std::future::ready(Ok::<_, std::convert::Infallible>(http::Response::new(
-                kube::client::Body::empty(),
-            )))
-        });
-        let service = tower::ServiceBuilder::new()
-            .option_layer(config.auth_layer().map_err(|e| refused(&e))?)
-            .map_err(tower::BoxError::from)
-            .service(capture);
-        let probe = kube::Client::new(service, config.default_namespace);
-        // The answer is empty on purpose; only the header the auth layer adds matters.
-        drop(probe.apiserver_version().await);
-        let header = seen
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .and_then(|value| value.to_str().ok().map(str::to_owned));
-        let token = header
-            .as_deref()
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .ok_or_else(|| {
-                ConnectError::Kubeconfig("it does not sign in with a bearer token".to_owned())
-            })?;
-        Self::new(SecretString::from(token.to_owned()))
-    }
-
     /// The token.
     #[must_use]
     pub fn secret(&self) -> &SecretString {
@@ -244,11 +218,18 @@ impl fmt::Debug for UserToken {
     }
 }
 
+/// How long one [`Cluster`] call may take, all its requests together. kube-apiserver's own limit
+/// is 60 seconds, and kube-rs waits 295 seconds for the next byte of an answer. Calls that open a
+/// session or run a command (`exec`, `stream`, `run`, `follow_pod_logs`) are bound by their own
+/// lifetime instead.
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A connection to kube-apiserver that acts as one person.
 #[derive(Clone)]
 pub struct UserClient {
     client: kube::Client,
     name: Option<String>,
+    deadline: std::time::Duration,
 }
 
 impl fmt::Debug for UserClient {
@@ -268,11 +249,13 @@ impl UserClient {
         Ok(Self {
             client: client(endpoint.config(), endpoint.pool()?, Some(authorization))?,
             name: None,
+            deadline: DEADLINE,
         })
     }
 
     /// Acts as the holder of the token in `path`, which is read again as it rotates. Only for
-    /// Zeabur's own service account in the terminal namespace (see `zeabur_api::tools`).
+    /// Zeabur's own service account in the terminal namespace (see `zeabur_api::tools`), and for
+    /// the service account `zeabur components install` acts as.
     ///
     /// # Errors
     ///
@@ -286,6 +269,7 @@ impl UserClient {
         Ok(Self {
             client: client(config, endpoint.pool()?, None)?,
             name: None,
+            deadline: DEADLINE,
         })
     }
 
@@ -306,11 +290,36 @@ impl UserClient {
         Self::from_kube_config(config, kubeconfig_cluster(context))
     }
 
+    /// Acts as the person at this machine, with the context `context` of `kubeconfig`, already
+    /// read (the desktop app reads each file on its own instead of merging `KUBECONFIG`).
+    ///
+    /// # Errors
+    ///
+    /// When the kubeconfig names no usable context.
+    pub async fn from_kubeconfig_with(
+        kubeconfig: kube::config::Kubeconfig,
+        context: &str,
+    ) -> Result<Self, ConnectError> {
+        let options = kube::config::KubeConfigOptions {
+            context: Some(context.to_owned()),
+            ..kube::config::KubeConfigOptions::default()
+        };
+        let name = cluster_of(kubeconfig.clone(), Some(context));
+        let config = kube::Config::from_custom_kubeconfig(kubeconfig, &options)
+            .await
+            .map_err(|e| ConnectError::Kubeconfig(e.to_string()))?;
+        Self::from_kube_config(config, name)
+    }
+
     /// A kubeconfig may name a client certificate, which binds a connection itself to the
     /// person, so this client keeps a pool of its own.
     fn from_kube_config(config: kube::Config, name: Option<String>) -> Result<Self, ConnectError> {
         let pool = pool(&config, POOL_IDLE)?;
-        client(config, pool, None).map(|client| Self { client, name })
+        client(config, pool, None).map(|client| Self {
+            client,
+            name,
+            deadline: DEADLINE,
+        })
     }
 
     /// What Zeabur publishes about itself in the ConfigMap [`INFO_CONFIG_MAP`] in
@@ -342,14 +351,8 @@ impl UserClient {
 /// The data of the ConfigMap [`INFO_CONFIG_MAP`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ZeaburInfo {
-    /// Where Zeabur is.
-    pub url: Option<String>,
-    /// The Zeabur Identity issuer whose tokens Zeabur accepts.
-    pub issuer: Option<String>,
     /// The registry Zeabur Builder pushes to, such as `zot.zot.svc:5000`.
     pub registry: Option<String>,
-    /// The CA of the registry's certificate, as `<namespace>/<ConfigMap>/<key>`.
-    pub registry_ca: Option<String>,
 }
 
 fn info_of(map: k8s_openapi::api::core::v1::ConfigMap) -> ZeaburInfo {
@@ -360,36 +363,13 @@ fn info_of(map: k8s_openapi::api::core::v1::ConfigMap) -> ZeaburInfo {
         (!value.is_empty()).then(|| value.to_owned())
     };
     ZeaburInfo {
-        url: take("url"),
-        issuer: take("issuer"),
         registry: take("registry"),
-        registry_ca: take("registryCa"),
     }
-}
-
-/// Whether `token` is a JWT whose `iss` is `issuer`. The signature is not checked here;
-/// kube-apiserver checks it.
-#[must_use]
-pub fn issued_by(token: &str, issuer: &str) -> bool {
-    use base64::Engine as _;
-    let mut parts = token.split('.');
-    let (Some(_header), Some(payload), Some(_signature), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let Ok(payload) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload) else {
-        return false;
-    };
-    serde_json::from_slice::<serde_json::Value>(&payload)
-        .ok()
-        .and_then(|claims| claims.get("iss")?.as_str().map(str::to_owned))
-        .is_some_and(|iss| iss.trim_end_matches('/') == issuer.trim_end_matches('/'))
 }
 
 /// The namespace every signed-in person may read, as kubeadm's cluster-info lives in.
 pub const INFO_NAMESPACE: &str = "kube-public";
-/// The ConfigMap whose `url` is where Zeabur is and whose `issuer` signs its people in.
+/// The ConfigMap whose `registry` is where Zeabur Builder pushes to.
 pub const INFO_CONFIG_MAP: &str = "zeabur-info";
 
 /// How long a connection to kube-apiserver stays open unused.
@@ -509,6 +489,13 @@ fn client(
                 ),
         )
         .map_err(tower::BoxError::from)
+        .map_future(|response| {
+            let start = std::time::Instant::now();
+            async move {
+                let _request = timing::Request(start);
+                response.await
+            }
+        })
         .service(pool);
     Ok(kube::Client::new(service, config.default_namespace))
 }
@@ -520,14 +507,34 @@ fn kubeconfig_cluster(context: Option<&str>) -> Option<String> {
 }
 
 fn cluster_of(kubeconfig: kube::config::Kubeconfig, context: Option<&str>) -> Option<String> {
+    context_of(kubeconfig, context)
+        .map(|c| c.cluster)
+        .filter(|cluster| !cluster.is_empty())
+}
+
+/// The namespace that the kubeconfig's context `context` (the current one when `None`) sets.
+/// `None` when the context sets none: [`kube::Config`] puts `default` in its place.
+#[must_use]
+pub fn kubeconfig_namespace(context: Option<&str>) -> Option<String> {
+    namespace_of(kube::config::Kubeconfig::read().ok()?, context)
+}
+
+fn namespace_of(kubeconfig: kube::config::Kubeconfig, context: Option<&str>) -> Option<String> {
+    context_of(kubeconfig, context)?
+        .namespace
+        .filter(|namespace| !namespace.is_empty())
+}
+
+fn context_of(
+    kubeconfig: kube::config::Kubeconfig,
+    context: Option<&str>,
+) -> Option<kube::config::Context> {
     let context = context.map(str::to_owned).or(kubeconfig.current_context)?;
     kubeconfig
         .contexts
         .into_iter()
         .find(|named| named.name == context)?
         .context
-        .map(|c| c.cluster)
-        .filter(|cluster| !cluster.is_empty())
 }
 
 /// Why a [`UserClient`] could not be built.
@@ -564,36 +571,17 @@ mod tests {
         };
         assert_eq!(
             info_of(map(serde_json::json!({
-                "url": " https://zeabur.example.com\n",
-                "issuer": "https://identity.example.com",
-                "registry": "zot.zot.svc:5000",
-                "registryCa": "zeabur/zeabur-registry-ca/ca.crt",
+                "registry": " zot.zot.svc:5000\n",
+                "url": "https://zeabur.example.com",
             }))),
             ZeaburInfo {
-                url: Some("https://zeabur.example.com".to_owned()),
-                issuer: Some("https://identity.example.com".to_owned()),
                 registry: Some("zot.zot.svc:5000".to_owned()),
-                registry_ca: Some("zeabur/zeabur-registry-ca/ca.crt".to_owned()),
             }
         );
         assert_eq!(
-            info_of(map(serde_json::json!({"url": ""}))),
+            info_of(map(serde_json::json!({"registry": ""}))),
             ZeaburInfo::default()
         );
-    }
-
-    #[tokio::test]
-    async fn a_kubeconfig_token_is_the_bearer_token_and_a_certificate_is_none() {
-        let mut config = kube::Config::new(http::Uri::from_static("https://10.0.0.1:6443"));
-        config.auth_info.token = Some(SecretString::from("person-token"));
-        let token = UserToken::signed_in_by(config.clone()).await.unwrap();
-        assert_eq!(token.secret().expose_secret(), "person-token");
-        config.auth_info.token = None;
-        config.auth_info.client_certificate = Some("/cert".to_owned());
-        assert!(matches!(
-            UserToken::signed_in_by(config).await,
-            Err(ConnectError::Kubeconfig(_))
-        ));
     }
 
     #[test]
@@ -638,6 +626,27 @@ contexts:
             Some("prod-eu")
         );
         assert_eq!(cluster_of(kubeconfig, Some("gone")), None);
+    }
+
+    #[test]
+    fn only_a_namespace_the_context_sets_is_its_namespace() {
+        let kubeconfig = kube::config::Kubeconfig::from_yaml(
+            "apiVersion: v1
+kind: Config
+current-context: shop
+contexts:
+- name: shop
+  context: {cluster: k3d-dev, user: ci, namespace: shop}
+- name: unset
+  context: {cluster: k3d-dev, user: ci}
+",
+        )
+        .unwrap();
+        assert_eq!(
+            namespace_of(kubeconfig.clone(), None).as_deref(),
+            Some("shop")
+        );
+        assert_eq!(namespace_of(kubeconfig, Some("unset")), None);
     }
 
     #[tokio::test]
@@ -688,6 +697,7 @@ contexts:
         UserClient {
             client: client(config, pool, None).unwrap(),
             name: None,
+            deadline: DEADLINE,
         }
     }
 
@@ -737,7 +747,7 @@ contexts:
         while request(&mut socket).await.is_some() {
             seen += 1;
             let reply = if seen == 1 {
-                let status = r#"{"kind":"Status","apiVersion":"v1","status":"Failure","code":429,"reason":"TooManyRequests"}"#;
+                let status = serde_json::json!({"kind":"Status","apiVersion":"v1","status":"Failure","code":429,"reason":"TooManyRequests"}).to_string();
                 format!(
                     "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-length: {}\r\n\r\n{status}",
                     status.len()
@@ -804,6 +814,79 @@ contexts:
             .await
             .expect("the request did not time out");
         assert!(answered.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_cluster_call_past_its_deadline_reports_the_error_and_wait() {
+        use crate::port::Cluster as _;
+        let (listener, url) = listen().await;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request(&mut socket).await;
+            std::future::pending::<()>().await;
+        });
+        let mut client = own_pool(kube::Config::new(url), POOL_IDLE);
+        client.deadline = std::time::Duration::from_millis(100);
+        let (result, calls) = tokio::time::timeout(PATIENCE, timing::measured(client.version()))
+            .await
+            .expect("the call outlived its deadline");
+        let problem = result.unwrap_err().into_problem("the cluster");
+        assert_eq!(problem.kind, zeabur_core::problem::Kind::Unavailable);
+        assert!(
+            problem
+                .detail
+                .contains("kube-apiserver did not answer within 100ms")
+        );
+        server.abort();
+        assert!(
+            calls.open >= client.deadline / 2,
+            "the cancelled request reported only {:?} of the wait",
+            calls.open
+        );
+    }
+
+    #[tokio::test]
+    async fn a_list_is_bound_per_page_not_in_total() {
+        use tokio::io::AsyncWriteExt as _;
+
+        use crate::port::Cluster as _;
+        let (listener, url) = listen().await;
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    while let Some(request) = request(&mut socket).await {
+                        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                        let token = if request.contains("continue=b") {
+                            ""
+                        } else if request.contains("continue=a") {
+                            "b"
+                        } else {
+                            "a"
+                        };
+                        let body = format!(r#"{{"metadata":{{"continue":"{token}"}},"items":[]}}"#);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        let mut client = own_pool(kube::Config::new(url), POOL_IDLE);
+        client.deadline = std::time::Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let pods = tokio::time::timeout(PATIENCE, client.cluster_pods(100))
+            .await
+            .expect("the list hung")
+            .unwrap();
+        assert!(!pods.truncated);
+        assert!(
+            started.elapsed() > client.deadline,
+            "the pages were not slow"
+        );
         server.abort();
     }
 

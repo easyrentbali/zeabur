@@ -1,3 +1,4 @@
+import { nodeLabel } from "@/model/node-health"
 import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import CaretDownIcon from "~icons/ph/caret-down"
@@ -10,34 +11,44 @@ import { LoadingRows } from "@/components/page"
 import { Problem } from "@/components/problem"
 import { StatusDot, StatusPill } from "@/components/status"
 import { NotRead } from "@/components/unreachable"
-import { NodeShells } from "@/components/node-shell"
+import { NodeShellPods, NodeShells } from "@/components/node-shell"
 import { Button } from "@zeabur-oss/design-system/components/button"
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@zeabur-oss/design-system/components/popover"
 import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
 import { useT } from "@/i18n"
 import { useQuantityFormat } from "@/lib/quantity"
 import { cn } from "@/lib/utils"
 import {
-  byNodeSeverity,
-  DISK,
   diskShare,
   fillHealth,
-  MEMORY,
+  MEMORY_PARTS,
+  memoryParts,
+  memoryPressure,
   memoryUsed,
-  nodeIssues,
   share,
-  TIGHT,
-  worstNode,
-  type IssueKind,
 } from "@/model/node-health"
 import type { Health } from "@/model/service"
 import { useIssueText } from "@/routes/cluster/attention"
-import { Forbidden, overviewRole } from "@/routes/cluster/forbidden"
-import { NodeDialog, NodeMenu } from "@/routes/cluster/node-maintenance"
+import { Forbidden } from "@/routes/cluster/forbidden"
+import { NodeDialog, NodeMenu, type NodeOpen } from "@/routes/cluster/node-maintenance"
 import { Section } from "@/routes/cluster/section"
-import { Meter } from "@zeabur-oss/design-system/components/meter"
+import { Meter, MeterStack, meterPartTone } from "@zeabur-oss/design-system/components/meter"
+import { memoryOf, millicoresOf, podsOf } from "@/lib/amount"
 
-type Resources = Schemas.Resources
 type NodeView = Schemas.NodeView
+
+/** What a node or the cluster can hold, 0 where the list leaves an amount out. */
+const room = (list: Schemas.ResourceList) => ({
+  cpu: millicoresOf(list) ?? 0,
+  memory: memoryOf(list) ?? 0,
+  pods: podsOf(list) ?? 0,
+})
+type Thresholds = Schemas.NodeThresholds
+type IssueKind = Schemas.NodeIssueKind
 
 /** Above this many nodes the list gets a filter, a sort and a bound. */
 const LIST_AT = 7
@@ -54,26 +65,31 @@ function fill({
   requests,
   usage,
   limits,
+  tight,
 }: {
   allocatable: number
   requests?: number
   usage?: number
   limits?: { warn: number; fail: number }
+  tight: number
 }) {
   const used = share(usage, allocatable)
   const reserved = share(requests, allocatable)
+  const full = (reserved ?? 0) >= tight
   if (used !== undefined)
     return {
       lead: used,
       mark: reserved,
       reserved,
+      tight: full,
       health: limits ? fillHealth(used, limits) : ("ok" as Health),
     }
   return {
     lead: reserved,
     mark: undefined,
     reserved: undefined,
-    health: (reserved ?? 0) >= TIGHT ? ("warn" as Health) : ("ok" as Health),
+    tight: full,
+    health: full ? ("warn" as Health) : ("ok" as Health),
   }
 }
 
@@ -85,6 +101,7 @@ function Total({
   usage,
   format,
   thresholds,
+  tight,
   describe,
 }: {
   title: string
@@ -94,20 +111,19 @@ function Total({
   usage?: number
   format: (value: number) => string
   thresholds?: { warn: number; fail: number }
+  tight: number
   describe?: (requests: string, allocatable: string) => string
 }) {
   const t = useT()
   const { percent } = useQuantityFormat()
   const say = describe ?? ((r: string, a: string) => t("cluster.requestedOf", r, a))
-  const bar = fill({ allocatable, requests, usage, limits: thresholds })
-  const label = [
-    title,
-    usage !== undefined ? t("cluster.usedOf", format(usage), format(allocatable)) : "",
-    requests !== undefined ? say(format(requests), format(allocatable)) : "",
-    limits ? t("cluster.limits", format(limits)) : "",
-  ]
+  const bar = fill({ allocatable, requests, usage, limits: thresholds, tight })
+  const used = usage !== undefined ? t("cluster.usedOf", format(usage), format(allocatable)) : ""
+  const reserved = requests !== undefined ? say(format(requests), format(allocatable)) : ""
+  const label = [title, used, reserved, limits ? t("cluster.limits", format(limits)) : ""]
     .filter(Boolean)
     .join(", ")
+  const caption = used || reserved || t("cluster.allocatable", format(allocatable))
   return (
     <div className="flex min-w-0 flex-1 basis-44 flex-col gap-2">
       <div className="flex items-baseline justify-between gap-2">
@@ -118,15 +134,11 @@ function Total({
       </div>
       <Meter value={bar.lead} mark={bar.mark} tone={meterTone[bar.health]} label={label} />
       <span className="type-meta text-muted-foreground">
-        {usage !== undefined
-          ? t("cluster.usedOf", format(usage), format(allocatable))
-          : requests !== undefined
-            ? say(format(requests), format(allocatable))
-            : t("cluster.allocatable", format(allocatable))}
+        {caption}
         {bar.reserved !== undefined ? (
           <>
             {t("common.sep")}
-            <span className={cn(bar.reserved >= TIGHT && "text-warn-strong")}>
+            <span className={cn(bar.tight && "text-warn-strong")}>
               {t("cluster.reservedShare", percent(bar.reserved))}
             </span>
           </>
@@ -159,7 +171,7 @@ export function NodesSection() {
             error={nodes.error}
             what={t("cluster.whatNodes")}
             missing={[{ group: "", resources: ["nodes"] }]}
-            role={overviewRole}
+            role="overview"
           />
         ) : (
           <Problem error={nodes.error} />
@@ -170,20 +182,22 @@ export function NodesSection() {
             <div className="flex flex-wrap gap-x-8 gap-y-5">
               <Total
                 title={t("cluster.cpu")}
-                allocatable={data.totals.allocatable.cpuMillicores}
-                requests={data.totals.requests?.cpuMillicores}
-                limits={data.totals.limits?.cpuMillicores}
-                usage={data.totals.usage?.cpuMillicores}
+                tight={data.thresholds.tight}
+                allocatable={room(data.totals.allocatable).cpu}
+                requests={millicoresOf(data.totals.requests)}
+                limits={millicoresOf(data.totals.limits)}
+                usage={millicoresOf(data.totals.usage)}
                 format={(m) => t("cluster.cores", cores(m))}
               />
               <Total
                 title={t("cluster.memory")}
-                allocatable={data.totals.allocatable.memoryBytes}
-                requests={data.totals.requests?.memoryBytes}
-                limits={data.totals.limits?.memoryBytes}
-                usage={data.totals.usage?.memoryBytes}
+                allocatable={room(data.totals.allocatable).memory}
+                requests={memoryOf(data.totals.requests)}
+                limits={memoryOf(data.totals.limits)}
+                usage={memoryOf(data.totals.usage)}
                 format={memory}
-                thresholds={MEMORY}
+                thresholds={data.thresholds.memory}
+                tight={data.thresholds.tight}
               />
               {data.totals.disk ? (
                 <Total
@@ -191,21 +205,23 @@ export function NodesSection() {
                   allocatable={data.totals.disk.capacityBytes}
                   usage={data.totals.disk.capacityBytes - data.totals.disk.availableBytes}
                   format={memory}
-                  thresholds={DISK}
+                  thresholds={data.thresholds.disk}
+                  tight={data.thresholds.tight}
                 />
               ) : null}
               <Total
                 title={t("cluster.pods")}
-                allocatable={data.totals.allocatable.pods ?? 0}
-                requests={data.totals.requests?.pods ?? undefined}
+                tight={data.thresholds.tight}
+                allocatable={room(data.totals.allocatable).pods}
+                requests={podsOf(data.totals.requests)}
                 format={plain}
                 describe={(placed, room) => t("cluster.podsOf", placed, room)}
               />
             </div>
-            <Worst nodes={data.items} />
+            <Worst data={data} />
+            <Notes data={data} />
           </div>
-          <Notes data={data} />
-          <NodeList nodes={data.items} skew={skew} metrics={data.metrics} />
+          <NodeList data={data} skew={skew} />
         </div>
       ) : null}
     </Section>
@@ -213,21 +229,23 @@ export function NodesSection() {
 }
 
 /** The totals average the nodes; the one that is in trouble is named under them. */
-function Worst({ nodes }: { nodes: readonly NodeView[] }) {
+function Worst({ data }: { data: Schemas.NodeList }) {
   const issueText = useIssueText()
-  const worst = worstNode(nodes)
-  if (!worst) return null
+  const node = data.items.find((n) => n.name === data.worst)
+  const issue = node?.issues[0]
+  if (!node || !issue) return null
   const { text } = issueText({
-    kind: worst.issue.kind,
-    health: worst.issue.health,
-    issues: [worst.issue],
+    kind: issue.kind,
+    health: issue.health,
+    problem: true,
+    issues: [{ node: node.name, health: issue.health, share: issue.share }],
   })
   return (
     <a
-      href={`#node-${worst.node.name}`}
+      href={`#node-${node.name}`}
       className="flex items-center gap-2 border-t border-rule pt-3 type-meta hover:underline"
     >
-      <StatusDot health={worst.issue.health} />
+      <StatusDot health={issue.health} />
       {text}
     </a>
   )
@@ -235,24 +253,19 @@ function Worst({ nodes }: { nodes: readonly NodeView[] }) {
 
 type Sort = "worst" | "name" | "memory" | "disk"
 
-const sorters: Record<Sort, (a: NodeView, b: NodeView) => number> = {
-  worst: byNodeSeverity,
+const sorters = (
+  worstFirst: readonly string[],
+): Record<Sort, (a: NodeView, b: NodeView) => number> => ({
+  worst: (a, b) => worstFirst.indexOf(a.name) - worstFirst.indexOf(b.name),
   name: (a, b) => a.name.localeCompare(b.name),
   memory: (a, b) => (memoryUsed(b) ?? -1) - (memoryUsed(a) ?? -1) || a.name.localeCompare(b.name),
   disk: (a, b) =>
     (diskShare(b.disk) ?? -1) - (diskShare(a.disk) ?? -1) || a.name.localeCompare(b.name),
-}
+})
 
-function NodeList({
-  nodes,
-  skew,
-  metrics,
-}: {
-  nodes: readonly NodeView[]
-  skew: readonly Schemas.NodeSkew[]
-  metrics: Schemas.MetricsState
-}) {
+function NodeList({ data, skew }: { data: Schemas.NodeList; skew: readonly Schemas.NodeSkew[] }) {
   const t = useT()
+  const nodes = data.items
   const [query, setQuery] = useState("")
   const [sort, setSort] = useState<Sort>("worst")
   const [all, setAll] = useState(false)
@@ -262,10 +275,11 @@ function NodeList({
     ? nodes.filter(
         (node) =>
           node.name.toLowerCase().includes(needle) ||
+          nodeLabel(node).toLowerCase().includes(needle) ||
           node.roles.some((role) => role.toLowerCase().includes(needle)),
       )
     : nodes
-  const sorted = matching.toSorted(sorters[sort])
+  const sorted = matching.toSorted(sorters(data.worstFirst)[sort])
   const shown = large && !all ? sorted.slice(0, ROWS_SHOWN) : sorted
   return (
     <div className="flex flex-col gap-3">
@@ -297,13 +311,14 @@ function NodeList({
       {needle && matching.length === 0 ? (
         <p className="type-meta text-muted-foreground">{t("cluster.noNodeMatch", query.trim())}</p>
       ) : (
-        <ul aria-label={t("cluster.nodes")} className="flex flex-col">
+        <ul aria-label={t("cluster.nodes")} className="grid grid-cols-node-cards gap-3">
           {shown.map((node) => (
             <NodeRow
               key={node.id}
               node={node}
               skew={skew.find((s) => s.node === node.name)}
-              metrics={metrics}
+              metrics={data.metrics}
+              thresholds={data.thresholds}
             />
           ))}
         </ul>
@@ -346,7 +361,7 @@ function Notes({ data }: { data: Schemas.NodeList }) {
             ...(podsRefused ? [{ group: "", resources: ["pods"] }] : []),
             ...(metricsRefused ? [{ group: "metrics.k8s.io", resources: ["nodes"] }] : []),
           ]}
-          role={overviewRole}
+          role="overview"
         />
       ) : null}
     </>
@@ -358,7 +373,7 @@ const quiet = new Set<IssueKind>(["reservedMemory", "reservedCpu"])
 /** What is wrong with a node; the reservations show in the bars. */
 function NodePills({ node }: { node: NodeView }) {
   const t = useT()
-  const issues = nodeIssues(node).filter((issue) => !quiet.has(issue.kind))
+  const issues = node.issues.filter((issue) => !quiet.has(issue.kind))
   const taints = node.taints.map((taint) => `${taint.key}:${taint.effect}`).join("\n")
   const pills =
     issues.length === 0 ? (
@@ -368,7 +383,8 @@ function NodePills({ node }: { node: NodeView }) {
     ) : (
       issues.map((issue) => (
         <StatusPill key={issue.kind} health={issue.health} size="sm">
-          {issue.kind === "notReady" && node.ready === "Unknown"
+          {issue.kind === "notReady" &&
+          node.conditions.some((c) => c.type === "Ready" && c.status === "Unknown")
             ? t("status.unknown")
             : issue.kind === "draining"
               ? t("node.drainingLeft", node.movablePods ?? 0)
@@ -385,174 +401,300 @@ function NodePills({ node }: { node: NodeView }) {
   )
 }
 
+/** The memory bar's parts, with a colour key, for its tooltip. */
+function MemoryParts({ parts }: { parts: number[] }) {
+  const t = useT()
+  const { memory } = useQuantityFormat()
+  return (
+    <ul className="flex flex-col gap-0.5">
+      {MEMORY_PARTS.map((part, i) => (
+        <li key={part} className="flex justify-between gap-4">
+          <span className="flex items-center gap-1.5">
+            <span aria-hidden className={cn("size-2 shrink-0 rounded-full", meterPartTone(i))} />
+            {t(`node.part.${part}`)}
+          </span>
+          <span className="tabular-nums">{memory(parts[i] ?? 0)}</span>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+/** A node's name, state, roles, versions and the notes that belong to it. */
+function NodeName({ node, skew }: { node: NodeView; skew?: Schemas.NodeSkew }) {
+  const t = useT()
+  return (
+    <div className="flex min-w-0 flex-col gap-0.5">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span className="font-semibold" translate="no">
+          {nodeLabel(node)}
+        </span>
+        <NodePills node={node} />
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2 type-meta text-muted-foreground">
+        <span>{node.roles.length > 0 ? node.roles.join(", ") : t("cluster.worker")}</span>
+        <KubeletVersion version={node.kubeletVersion} skew={skew} />
+        <Tooltip
+          content={[node.osImage, node.kernelVersion, node.containerRuntime].join(t("common.sep"))}
+        >
+          <span translate="no">{node.architecture}</span>
+        </Tooltip>
+      </div>
+      {node.cordoned && (node.pinnedPods ?? 0) > 0 ? (
+        <p className="type-meta text-muted-foreground">
+          {t("node.pinnedLeft", node.pinnedPods ?? 0)}
+        </p>
+      ) : null}
+      {memoryPressure(node) ? (
+        <p className="type-meta text-fail-strong">{t("node.memory.pressure")}</p>
+      ) : null}
+    </div>
+  )
+}
+
+/** The kubelet's version, coloured when the nodes' versions differ or one is unsupported. */
+function KubeletVersion({ version, skew }: { version: string; skew?: Schemas.NodeSkew }) {
+  const t = useT()
+  const tone = skew && (skew.unsupported ? "text-fail-strong" : "text-warn-strong")
+  const why = !skew
+    ? t("cluster.kubelet")
+    : skew.unsupported
+      ? t("cluster.skewUnsupported")
+      : t("cluster.skewMixed")
+  return (
+    <Tooltip content={why}>
+      <span className={cn("type-mono", tone)} translate="no">
+        {version}
+      </span>
+    </Tooltip>
+  )
+}
+
 function NodeRow({
   node,
   skew,
   metrics,
+  thresholds,
 }: {
   node: NodeView
   skew?: Schemas.NodeSkew
   metrics: Schemas.MetricsState
+  thresholds: Thresholds
 }) {
   const t = useT()
-  const { cores, memory, percent } = useQuantityFormat()
-  const [action, setAction] = useState<Schemas.NodeAction>()
-  const gauge = (
-    title: string,
-    allocatable: number,
-    format: (n: number) => string,
-    numbers: {
-      requests?: number
-      usage?: number
-      maximum?: number
-      thresholds?: { warn: number; fail: number }
-    },
-  ) => {
-    const bar = fill({
-      allocatable,
-      requests: numbers.requests,
-      usage: numbers.usage,
-      limits: numbers.thresholds,
-    })
-    return (
-      <div className="flex min-w-0 flex-col gap-1 sm:w-36">
-        <div className="flex items-baseline justify-between gap-2 type-meta">
-          <span className="text-muted-foreground">{title}</span>
-          <span className={figureTone(bar.health)}>
-            {bar.lead !== undefined ? (
-              percent(bar.lead)
-            ) : (
-              <span className="text-muted-foreground">—</span>
-            )}
-          </span>
+  const { cores, memory } = useQuantityFormat()
+  const [action, setAction] = useState<NodeOpen>()
+  return (
+    <li
+      id={`node-${node.name}`}
+      className="@container flex scroll-mt-20 flex-col gap-3 rounded-lg border border-rule p-4"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <NodeName node={node} skew={skew} />
+        <div className="-my-1 flex shrink-0 items-center">
+          <NodeShells node={node.name} />
+          <NodeMenu node={node} onOpen={setAction} />
         </div>
+      </div>
+      <div className="grid gap-x-8 gap-y-2.5 @2xl:grid-cols-4">
+        <Gauge
+          title={t("cluster.cpu")}
+          allocatable={room(node.allocatable).cpu}
+          format={(m) => t("cluster.cores", cores(m))}
+          thresholds={thresholds}
+          numbers={{
+            requests: millicoresOf(node.requests),
+            usage: millicoresOf(node.usage),
+            maximum: millicoresOf(node.limits),
+          }}
+        />
+        <Gauge
+          title={t("cluster.memory")}
+          allocatable={room(node.allocatable).memory}
+          format={memory}
+          thresholds={thresholds}
+          numbers={{
+            requests: memoryOf(node.requests),
+            usage: memoryOf(node.usage),
+            maximum: memoryOf(node.limits),
+            limits: thresholds.memory,
+          }}
+          parts={memoryParts(node)}
+        />
+        {node.disk ? (
+          <Gauge
+            title={t("cluster.disk")}
+            allocatable={node.disk.capacityBytes}
+            format={memory}
+            thresholds={thresholds}
+            numbers={{
+              usage: node.disk.capacityBytes - node.disk.availableBytes,
+              limits: thresholds.disk,
+            }}
+          />
+        ) : null}
+        <Gauge
+          title={t("pod.pods")}
+          allocatable={podsOf(node.allocatable) ?? 0}
+          format={(n) => String(n)}
+          thresholds={thresholds}
+          numbers={{ requests: podsOf(node.requests) }}
+          count
+        />
+      </div>
+      <NodeShellPods node={node.name} />
+      <NodeDialog node={node.name} action={action} onClose={() => setAction(undefined)} />
+      {metrics === "available" && !node.usage ? (
+        <span className="sr-only">{t("cluster.noUsageYet")}</span>
+      ) : null}
+    </li>
+  )
+}
+
+/** One resource of a node: its share, what pods reserve, and a bar. Memory with `parts` draws
+ * the system, Zeabur's components, the services and what is free, all over what is allocatable,
+ * so the bar fills as far as the share says. */
+function Gauge({
+  title,
+  allocatable,
+  format,
+  thresholds,
+  numbers,
+  parts,
+  count,
+}: {
+  title: string
+  allocatable: number
+  format: (n: number) => string
+  thresholds: Thresholds
+  numbers: {
+    requests?: number
+    usage?: number
+    maximum?: number
+    limits?: { warn: number; fail: number }
+  }
+  parts?: number[]
+  /** Show `requests/allocatable` in place of a share, as for pods. */
+  count?: boolean
+}) {
+  const t = useT()
+  const bar = fill({
+    allocatable,
+    requests: numbers.requests,
+    usage: numbers.usage,
+    limits: numbers.limits,
+    tight: thresholds.tight,
+  })
+  const label = [
+    title,
+    numbers.usage !== undefined
+      ? t("cluster.usedOf", format(numbers.usage), format(allocatable))
+      : "",
+    numbers.requests !== undefined
+      ? t("cluster.requestedOf", format(numbers.requests), format(allocatable))
+      : "",
+    numbers.maximum ? t("cluster.limits", format(numbers.maximum)) : "",
+  ]
+    .filter(Boolean)
+    .join(", ")
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      <div className="flex items-baseline justify-between gap-2 type-meta">
+        <span className="text-muted-foreground">{title}</span>
+        <GaugeFigure
+          bar={bar}
+          tight={thresholds.tight}
+          count={count ? [numbers.requests, allocatable] : undefined}
+        />
+      </div>
+      {parts ? (
+        <MemoryBar parts={parts} allocatable={allocatable} mark={bar.mark} label={label} />
+      ) : (
         <Meter
           size="sm"
           value={bar.lead}
           mark={bar.mark}
           tone={meterTone[bar.health]}
-          label={[
-            title,
-            numbers.usage !== undefined
-              ? t("cluster.usedOf", format(numbers.usage), format(allocatable))
-              : "",
-            numbers.requests !== undefined
-              ? t("cluster.requestedOf", format(numbers.requests), format(allocatable))
-              : "",
-            numbers.maximum ? t("cluster.limits", format(numbers.maximum)) : "",
-          ]
-            .filter(Boolean)
-            .join(", ")}
+          label={label}
         />
-        {bar.reserved !== undefined ? (
-          <span
-            className={cn(
-              "type-meta text-muted-foreground",
-              bar.reserved >= TIGHT && "text-warn-strong",
-            )}
-          >
-            {t("cluster.reservedShare", percent(bar.reserved))}
-          </span>
-        ) : null}
-      </div>
-    )
-  }
-  const pick = (r: Resources | null | undefined, of: (r: Resources) => number) =>
-    r ? of(r) : undefined
-  const cpu = (r: Resources) => r.cpuMillicores
-  const mem = (r: Resources) => r.memoryBytes
+      )}
+    </div>
+  )
+}
+
+/** The share on the right of a gauge's title, or `requests/allocatable` for a count. */
+function GaugeFigure({
+  bar,
+  tight,
+  count,
+}: {
+  bar: ReturnType<typeof fill>
+  tight: number
+  count?: [number | undefined, number]
+}) {
+  const t = useT()
+  const { percent } = useQuantityFormat()
   return (
-    <li
-      id={`node-${node.name}`}
-      className="flex scroll-mt-20 flex-wrap items-center gap-x-6 gap-y-3 border-t border-rule py-3"
-    >
-      <div className="flex min-w-56 flex-1 flex-col gap-1">
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-          <span className="font-semibold" translate="no">
-            {node.name}
-          </span>
-          <NodePills node={node} />
-          <span className="type-meta text-muted-foreground">
-            {node.roles.length > 0 ? node.roles.join(", ") : t("cluster.worker")}
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-x-2 type-meta text-muted-foreground">
-          <Tooltip
-            content={
-              skew
-                ? skew.unsupported
-                  ? t("cluster.skewUnsupported")
-                  : t("cluster.skewMixed")
-                : t("cluster.kubelet")
-            }
-          >
-            <span
-              className={cn(
-                "type-mono",
-                skew && (skew.unsupported ? "text-fail-strong" : "text-warn-strong"),
-              )}
-              translate="no"
-            >
-              {node.kubeletVersion}
-            </span>
-          </Tooltip>
-          <Tooltip
-            content={[node.osImage, node.kernelVersion, node.containerRuntime].join(
-              t("common.sep"),
-            )}
-          >
-            <span translate="no">{node.architecture}</span>
-          </Tooltip>
-        </div>
-        {node.cordoned && (node.pinnedPods ?? 0) > 0 ? (
-          <p className="type-meta text-muted-foreground">
-            {t("node.pinnedLeft", node.pinnedPods ?? 0)}
-          </p>
-        ) : null}
-      </div>
-      <NodeMenu
-        node={node}
-        className="-my-1 self-start sm:order-last sm:self-center"
-        onOpen={setAction}
-      />
-      <NodeDialog node={node.name} action={action} onClose={() => setAction(undefined)} />
-      <div className="grid w-full grid-cols-2 items-start gap-x-4 gap-y-3 sm:flex sm:w-auto sm:gap-x-6">
-        {gauge(
-          t("cluster.cpu"),
-          node.allocatable.cpuMillicores,
-          (m) => t("cluster.cores", cores(m)),
-          {
-            requests: pick(node.requests, cpu),
-            usage: pick(node.usage, cpu),
-            maximum: pick(node.limits, cpu),
-          },
-        )}
-        {gauge(t("cluster.memory"), node.allocatable.memoryBytes, memory, {
-          requests: pick(node.requests, mem),
-          usage: pick(node.usage, mem),
-          maximum: pick(node.limits, mem),
-          thresholds: MEMORY,
-        })}
-        {node.disk ? (
-          gauge(t("cluster.disk"), node.disk.capacityBytes, memory, {
-            usage: node.disk.capacityBytes - node.disk.availableBytes,
-            thresholds: DISK,
-          })
-        ) : (
-          <div aria-hidden className="hidden sm:block sm:w-36" />
-        )}
-        <div className="flex flex-col gap-1 type-meta sm:w-16">
-          <span className="text-muted-foreground">{t("pod.pods")}</span>
-          <span>
-            {node.requests?.pods ?? <span className="text-muted-foreground">—</span>}
-            <span className="text-muted-foreground">/{node.allocatable.pods ?? "—"}</span>
-          </span>
-        </div>
-      </div>
-      <NodeShells node={node.name} />
-      {metrics === "available" && !node.usage ? (
-        <span className="sr-only">{t("cluster.noUsageYet")}</span>
+    <span className="flex items-baseline gap-2 tabular-nums">
+      {bar.reserved !== undefined && bar.reserved >= tight ? (
+        <span className="text-warn-strong">
+          {t("cluster.reservedShare", percent(bar.reserved))}
+        </span>
       ) : null}
-    </li>
+      {count ? (
+        <span>
+          {count[0] ?? <span className="text-muted-foreground">—</span>}
+          <span className="text-muted-foreground">/{count[1] || "—"}</span>
+        </span>
+      ) : bar.lead !== undefined ? (
+        <span className={figureTone(bar.health)}>{percent(bar.lead)}</span>
+      ) : (
+        <span className="text-muted-foreground">—</span>
+      )}
+    </span>
+  )
+}
+
+/** Memory split into system, Zeabur's components, services and free, over what is allocatable;
+ * the key opens on hover or tap. */
+function MemoryBar({
+  parts,
+  allocatable,
+  mark,
+  label,
+}: {
+  parts: number[]
+  allocatable: number
+  mark?: number
+  label: string
+}) {
+  const t = useT()
+  const { memory } = useQuantityFormat()
+  const used = parts.slice(0, 3).reduce((sum, part) => sum + part, 0)
+  const shown = [...parts.slice(0, 3), Math.max(allocatable - used, 0)]
+  const said = MEMORY_PARTS.map((part, i) => t(`node.memory.${part}`, memory(shown[i] ?? 0)))
+  return (
+    <Popover>
+      <PopoverTrigger
+        openOnHover
+        delay={150}
+        aria-label={t("node.memory.parts")}
+        className="relative block w-full cursor-help"
+      >
+        <MeterStack size="sm" parts={shown} label={[label, ...said].join(t("common.sep"))} />
+        {mark ? (
+          <div
+            aria-hidden
+            className="absolute -inset-y-px left-(--mark) w-0.5 bg-foreground"
+            style={{ "--mark": `${Math.min(mark, 1) * 100}%` } as React.CSSProperties}
+          />
+        ) : null}
+      </PopoverTrigger>
+      <PopoverContent side="top" align="center" className="w-auto">
+        <div className="px-2 py-1.5 type-meta">
+          <MemoryParts parts={shown} />
+        </div>
+      </PopoverContent>
+    </Popover>
   )
 }

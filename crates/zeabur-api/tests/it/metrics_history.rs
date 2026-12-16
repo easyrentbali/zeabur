@@ -10,17 +10,15 @@ mod tests {
 
     use axum::Router;
     use axum::http::StatusCode;
-    use axum::http::request::Parts;
-    use secrecy::{ExposeSecret as _, SecretString};
+    use secrecy::ExposeSecret as _;
     use serde_json::{Value, json};
-    use zeabur_api::access::{ClusterAccess, Handoff};
     use zeabur_api::services::proxy::{ProxyAnswer, ZeaburProxy};
-    use zeabur_core::problem::{KubernetesStatus, Problem};
-    use zeabur_kube::Cluster;
-    use zeabur_kube::k8s_openapi::jiff::{SignedDuration, Timestamp};
+    use zeabur_core::problem::Status;
+    use zeabur_kube::k8s_openapi::jiff::Timestamp;
     use zeabur_kube::memory::{MemoryCluster, State};
 
     use crate::common::send;
+    use crate::support::TestApi;
 
     const TOKEN: &str = "eyJhbGciOi.token-of-dana.sig";
     const NOW: i64 = 1_800_000_000;
@@ -48,21 +46,6 @@ mod tests {
                 .unwrap()
                 .push((token.secret().expose_secret().to_owned(), path_and_query));
             Box::pin(std::future::ready(Ok(answer)))
-        }
-    }
-
-    struct Signed(Arc<dyn Cluster>);
-
-    impl ClusterAccess for Signed {
-        fn for_request(&self, _parts: &Parts) -> Result<Arc<dyn Cluster>, Box<Problem>> {
-            Ok(Arc::clone(&self.0))
-        }
-
-        fn handoff(&self, _parts: &Parts) -> Option<Handoff> {
-            Some(Handoff {
-                token: zeabur_kube::UserToken::new(SecretString::from(TOKEN)).unwrap(),
-                expires_at: now() + SignedDuration::from_mins(10),
-            })
         }
     }
 
@@ -119,8 +102,8 @@ mod tests {
         )
     }
 
-    fn store_missing(_: &str) -> Result<Value, KubernetesStatus> {
-        Err(KubernetesStatus::new(
+    fn store_missing(_: &str) -> Result<Value, Status> {
+        Err(Status::new(
             404,
             "NotFound",
             "services \"vmsingle-vm-victoria-metrics-k8s-stack\" not found",
@@ -128,8 +111,8 @@ mod tests {
     }
 
     /// The store itself refuses Dana, who may not use `services/proxy`.
-    fn store_refuses(_: &str) -> Result<Value, KubernetesStatus> {
-        Err(KubernetesStatus::new(
+    fn store_refuses(_: &str) -> Result<Value, Status> {
+        Err(Status::new(
             403,
             "Forbidden",
             "User \"dana\" cannot get resource \"services/proxy\"",
@@ -145,17 +128,16 @@ mod tests {
         memory.update(|s| {
             s.proxied.insert(STORE.to_owned(), store_refuses);
         });
-        let cluster: Arc<dyn Cluster> = Arc::new(memory.clone());
-        let proxy: Arc<dyn ZeaburProxy> = Arc::<Fake>::clone(&fake);
-        (
-            zeabur_api::router_with_zeabur_proxy(Arc::new(Signed(cluster)), now, proxy),
-            fake,
-            memory,
-        )
+        let app = TestApi::new(&memory)
+            .signed_in(TOKEN)
+            .with_clock(now)
+            .with_zeabur_proxy(Arc::<Fake>::clone(&fake))
+            .router();
+        (app, fake, memory)
     }
 
     fn history(project: &str) -> String {
-        format!("/api/v1/projects/{project}/services/deployment/web/history")
+        format!("/api/v1/projects/{project}/services/deployment/web/metrics")
     }
 
     #[tokio::test]
@@ -165,8 +147,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["state"], "available", "{body}");
         assert_eq!(body["source"]["via"], "zeabur-proxy");
-        assert_eq!(body["cpu"][0]["pod"], "web-7c9d8-abcde");
-        assert_eq!(body["cpu"][0]["values"][0], 250.0);
+        assert_eq!(body["items"][0]["metadata"]["name"], "web-7c9d8-abcde");
+        assert_eq!(body["items"][0]["usage"]["cpu"], "250000000n");
         assert!(body.get("restarts").is_none(), "{body}");
         let asked = fake.asked.lock().unwrap().clone();
         for (token, path) in &asked {
@@ -192,11 +174,10 @@ mod tests {
         assert_eq!(body["state"], "unreadable", "{body}");
         assert_eq!(body["source"]["via"], "zeabur-proxy");
         assert_eq!(
-            body["unreadable"][0]["resource"],
-            "metrics.proxy.zeabur.com (bank)"
+            body["errors"][0]["details"]["kind"],
+            "metrics.proxy.zeabur.com"
         );
-        assert_eq!(body["cpu"], json!([]));
-        assert_eq!(body["memory"], json!([]));
+        assert_eq!(body["items"], json!([]));
         assert_eq!(store.inspect(|s| s.proxy_requests.len()), Some(0));
     }
 
@@ -207,10 +188,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["state"], "unreadable", "{body}");
         assert_eq!(body["source"]["via"], "service-proxy");
-        assert_eq!(
-            body["unreadable"][0]["resource"],
-            "services/proxy (observability/vmsingle-vm-victoria-metrics-k8s-stack)"
-        );
+        assert_eq!(body["errors"][0]["details"]["kind"], "services/proxy");
         assert!(store.inspect(|s| s.proxy_requests.len()) > Some(0));
     }
 
@@ -221,7 +199,7 @@ mod tests {
         assert_eq!(body["state"], "unavailable", "{body}");
         assert_eq!(body["source"]["via"], "zeabur-proxy");
         assert_eq!(body["message"], "the backend did not answer");
-        assert_eq!(body["unreadable"], json!([]));
+        assert_eq!(body["errors"], json!([]));
 
         store.update(|s| {
             s.proxied.insert(STORE.to_owned(), store_missing);

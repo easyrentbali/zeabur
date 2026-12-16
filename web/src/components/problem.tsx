@@ -70,7 +70,7 @@ function Failure({
   // The problem's type names a page that explains its rule (RFC 9457, section 3.1.1).
   const page = isKind(body.kind) && body.type.startsWith("/problems/") ? body.type : undefined
   return (
-    <Alert variant="problem">
+    <Alert variant="problem" role="alert">
       <WarningCircleIcon aria-hidden="true" />
       <AlertTitle>{text.headline}</AlertTitle>
       <AlertDescription>
@@ -127,8 +127,8 @@ export function Layers({
   /** Who must act, when it is not the reader, in place of "What to do". */
   fixLead?: string
   action?: ReactNode
-  evidence?: Schemas.Origin[]
-  fields?: Schemas.FieldCause[]
+  evidence?: Schemas.Evidence[]
+  fields?: Schemas.StatusCause[]
   lastSeen?: string | null
   children?: ReactNode
 }) {
@@ -196,7 +196,7 @@ function Fold({
   )
 }
 
-function origin(o: Schemas.Origin): string {
+function origin(o: Schemas.ObjectReference): string {
   return [`${o.kind}/${o.name}`, o.fieldPath].filter(Boolean).join(" ")
 }
 
@@ -204,8 +204,8 @@ function Evidence({
   evidence,
   fields,
 }: {
-  evidence: Schemas.Origin[]
-  fields: Schemas.FieldCause[]
+  evidence: Schemas.Evidence[]
+  fields: Schemas.StatusCause[]
 }) {
   return (
     <dl className="grid grid-cols-pairs gap-x-4 gap-y-1 font-mono text-xs">

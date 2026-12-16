@@ -1,6 +1,8 @@
 //! The update check (docs/reference/telemetry.mdx, "Update check"). Each command asks GitHub for
 //! the releases on a thread of its own while it runs, and prints one line when they name a newer
-//! `zeaburctl`. At its end the command waits at most [`GRACE`] for the answer.
+//! `zeaburctl`. At its end the command waits at most [`GRACE`] for the answer. The thread has its
+//! own runtime: on the command's runtime, a stalled DNS lookup on the blocking pool would hold up
+//! the exit.
 //!
 //! Without a token GitHub answers 60 requests an hour from one address [gh-limit]. With a token in
 //! `GH_TOKEN` or `GITHUB_TOKEN`, the variables `gh` reads, the requests count against the token's
@@ -13,9 +15,9 @@ use std::io::IsTerminal as _;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use zeabur_api::images::https::{Https, Reach, tls};
 use zeabur_api::releases::{self, Answer, RELEASES_URL};
 use zeabur_api::views::ZeaburNewer;
+use zeabur_http::{Https, Reach, tls};
 
 use crate::output;
 
@@ -143,14 +145,10 @@ mod tests {
             prerelease: false,
             security,
         };
-        let plain = ZeaburNewer {
-            latest: release(false),
-            security: Vec::new(),
+        let of = |security| {
+            releases::newer(&[release(security)], "0.1.1").expect("0.2.0 is newer than 0.1.1")
         };
-        let security = ZeaburNewer {
-            latest: release(true),
-            security: vec![release(true)],
-        };
+        let (plain, security) = (of(false), of(true));
         for notice in [notice(&plain, "0.1.1"), notice(&security, "0.1.1")] {
             assert!(!notice.contains('\n'));
             assert!(
@@ -185,9 +183,10 @@ mod tests {
     fn github(
         status: &'static str,
         headers: &'static str,
-        body: &'static str,
+        body: &str,
         delay: Duration,
     ) -> (String, Receiver<String>) {
+        let body = body.to_owned();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let (seen, requests) = mpsc::channel();
@@ -195,6 +194,7 @@ mod tests {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
                 let seen = seen.clone();
+                let body = body.clone();
                 std::thread::spawn(move || {
                     let mut buffer = [0; 4096];
                     let read = stream.read(&mut buffer).unwrap_or(0);
@@ -211,12 +211,14 @@ mod tests {
         (format!("http://{address}/releases"), requests)
     }
 
-    const RELEASES_JSON: &str = r####"[{"tag_name":"v99.0.0","html_url":"https://example.test/99","body":"### Security\n- x"}]"####;
+    fn releases_json() -> String {
+        serde_json::json!([{"tag_name":"v99.0.0","html_url":"https://example.test/99","body":"### Security\n- x"}]).to_string()
+    }
     const WAIT: Duration = Duration::from_secs(10);
 
     #[test]
     fn a_slow_answer_holds_the_command_up_no_longer_than_the_grace() {
-        let (url, _) = github("200 OK", "", RELEASES_JSON, Duration::from_secs(30));
+        let (url, _) = github("200 OK", "", &releases_json(), Duration::from_secs(30));
         let started = Instant::now();
         assert_eq!(
             Check::start_at(&url, None).notice(Duration::from_millis(200)),
@@ -227,7 +229,7 @@ mod tests {
 
     #[test]
     fn every_command_asks_and_names_a_newer_release() {
-        let (url, requests) = github("200 OK", "", RELEASES_JSON, Duration::ZERO);
+        let (url, requests) = github("200 OK", "", &releases_json(), Duration::ZERO);
         for _ in 0..2 {
             let notice = Check::start_at(&url, None).notice(WAIT).unwrap();
             assert!(notice.contains("99.0.0"), "{notice}");

@@ -1,8 +1,9 @@
 //! New objects, from a ready-made object or from a person's own YAML.
 //!
 //! - **Kinds.** Any namespaced kind the cluster serves, built in or custom, as discovery names it
-//!   ([`crate::Input::kinds`]); without discovery, the kinds [`crate::CREATABLE`] lists. A
-//!   cluster-scoped kind is refused: a project holds only what is in its namespace.
+//!   ([`crate::ClusterFacts::kinds`]). Without discovery every create is refused: the planner does
+//!   not guess a kind's plural or scope. A cluster-scoped kind is refused: a project holds only
+//!   what is in its namespace.
 //! - **Namespace.** The object goes in the project's namespace. A `metadata.namespace` that names
 //!   another is refused, not rewritten.
 //! - **Never an update.** The write is a `POST` of the whole object, which kube-apiserver refuses
@@ -14,11 +15,15 @@
 //!
 //! [k8s-create]: https://kubernetes.io/docs/reference/using-api/api-concepts/#api-verbs
 
-use serde_json::{Map, Value, json};
-use zeabur_graph::manifest::HIDDEN;
+use std::collections::BTreeMap;
 
-use crate::change::{Change, Plan, Target, Write};
-use crate::plan::{CREATABLE, ErrorKind, PlanError, Planner, Working, error};
+use serde_json::{Map, Value, json};
+use zeabur_model::kernel::dns::is_rfc1035_label;
+use zeabur_model::kernel::names::{DATABASE_NAME_MAX, LABEL_DATABASE};
+
+use crate::change::{Change, FILLED_AT_APPLY, Fill, Random, Target};
+use crate::json::meta_of;
+use crate::plan::{ErrorKind, PlanError, Planner, Working, error};
 
 /// A kind the cluster serves, from discovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,8 +44,12 @@ pub struct ServedKind {
 ///
 /// When the YAML does not read, or holds no object or more than one.
 #[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub fn created_object(change: &Change) -> Option<Result<Value, PlanError>> {
-    let Change::Create { object, yaml } = change else {
+    let Change::Create { object, yaml, .. } = change else {
         return None;
     };
     Some(
@@ -49,6 +58,10 @@ pub fn created_object(change: &Change) -> Option<Result<Value, PlanError>> {
     )
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn read_yaml(yaml: &str) -> Result<Value, PlanError> {
     let objects: Vec<Value> = serde_saphyr::from_multiple(yaml).map_err(|e| {
         let mut refused = error(
@@ -77,17 +90,11 @@ fn read_yaml(yaml: &str) -> Result<Value, PlanError> {
 
 /// `(plural, namespaced)` of `kind` in the API group of `api_version`.
 ///
-/// As discovery names it, or as [`CREATABLE`] does when discovery named nothing. The version is
-/// the object's own: the plural is the same in every version of a group.
+/// As discovery names it. The version is the object's own: the plural is the same in every
+/// version of a group.
 #[must_use]
 pub fn resolve(kinds: &[ServedKind], api_version: &str, kind: &str) -> Option<(String, bool)> {
     let group = api_version.rsplit_once('/').map_or("", |(group, _)| group);
-    if kinds.is_empty() {
-        return CREATABLE
-            .iter()
-            .find(|(v, k, _)| *v == api_version && *k == kind)
-            .map(|(_, _, plural)| ((*plural).to_owned(), true));
-    }
     kinds
         .iter()
         .find(|k| k.group == group && k.kind == kind)
@@ -107,8 +114,28 @@ fn rank(api_version: &str, kind: &str) -> u8 {
     }
 }
 
+/// The indices of objects, each `(apiVersion, kind)`, in the order they are created.
+///
+/// The same rank as a plan's: ConfigMaps and the like first, then Services, workloads and the
+/// rest, each rank in the order written. A client shows the order before it plans.
+#[must_use]
+pub fn create_order(objects: &[(&str, &str)]) -> Vec<usize> {
+    let mut keyed: Vec<(u8, usize)> = objects
+        .iter()
+        .enumerate()
+        .map(|(index, (api_version, kind))| (rank(api_version, kind), index))
+        .collect();
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(_, index)| index).collect()
+}
+
 /// The indices of `changes` in the order they are planned: every other change as asked, then
 /// the creations in dependency order, each rank in the order written.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub(crate) fn order(changes: &[Change]) -> Vec<usize> {
     let mut keyed: Vec<(u8, usize)> = changes
         .iter()
@@ -158,29 +185,78 @@ impl Planner<'_> {
         let Some(object) = created_object(change) else {
             return Ok(());
         };
-        self.create_object(&object?, index)
+        self.create_object(&object?, index)?;
+        let Change::Create { generate, .. } = change else {
+            return Ok(());
+        };
+        if generate.is_empty() {
+            return Ok(());
+        }
+        self.generate(generate)
+    }
+
+    /// Puts a stand-in under each key of `generate` in the Secret just created, and leaves the
+    /// values to the apply.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
+    fn generate(&mut self, generate: &BTreeMap<String, Random>) -> Result<(), PlanError> {
+        let at = self.objects.len().saturating_sub(1);
+        let Some(working) = self.objects.get_mut(at) else {
+            return Ok(());
+        };
+        if working.target.api_version != "v1" || working.target.kind != "Secret" {
+            return Err(error(
+                ErrorKind::BadRequest,
+                "generate_not_secret",
+                "Only a Secret holds generated values.",
+            ));
+        }
+        let Some(fields) = working.current.as_object_mut() else {
+            return Ok(());
+        };
+        let string_data = fields.entry("stringData").or_insert_with(|| json!({}));
+        if let Some(data) = string_data.as_object_mut() {
+            data.extend(
+                generate
+                    .keys()
+                    .map(|key| (key.clone(), json!(FILLED_AT_APPLY))),
+            );
+        }
+        self.fills.entry(at).or_default().push(Fill::Random {
+            values: generate.clone(),
+        });
+        Ok(())
     }
 
     /// The same for an object the planner made itself.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn create_object(&mut self, object: &Value, index: usize) -> Result<(), PlanError> {
         let target = self.created_target(object)?;
         let namespace = self.input.snapshot.namespace.clone();
         let mut metadata = Map::new();
         metadata.insert("name".to_owned(), json!(target.name));
         metadata.insert("namespace".to_owned(), json!(namespace));
-        for key in KEPT_METADATA {
-            if let Some(value) = object.pointer(&format!("/metadata/{key}")) {
-                metadata.insert(key.to_owned(), value.clone());
-            }
-        }
+        metadata.extend(KEPT_METADATA.iter().filter_map(|key| {
+            let value = object.pointer(&format!("/metadata/{key}"))?;
+            Some(((*key).to_owned(), value.clone()))
+        }));
         let mut body =
             json!({"apiVersion": target.api_version, "kind": target.kind, "metadata": metadata});
         if let (Some(fields), Some(out)) = (object.as_object(), body.as_object_mut()) {
-            for (key, value) in fields {
-                if !matches!(key.as_str(), "apiVersion" | "kind" | "metadata" | "status") {
-                    out.insert(key.clone(), value.clone());
-                }
-            }
+            out.extend(
+                fields
+                    .iter()
+                    .filter(|(key, _)| {
+                        !matches!(key.as_str(), "apiVersion" | "kind" | "metadata" | "status")
+                    })
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
         }
         self.created.push((target.clone(), index));
         self.objects.push(Working {
@@ -188,13 +264,18 @@ impl Planner<'_> {
             original: None,
             current: body,
             operations: Vec::new(),
-            owners: Vec::new(),
             deleted: false,
+            foreground: false,
         });
         Ok(())
     }
 
     /// The object a create makes, once it is known to be one the project may hold.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     fn created_target(&self, object: &Value) -> Result<Target, PlanError> {
         if !object.is_object() {
             return Err(error(
@@ -218,7 +299,15 @@ impl Planner<'_> {
         let api_version = required("/apiVersion", "apiVersion")?;
         let kind = required("/kind", "kind")?;
         let name = required("/metadata/name", "metadata.name")?;
-        let Some((plural, namespaced)) = resolve(self.input.kinds, api_version, kind) else {
+        if self.input.cluster.kinds.is_empty() {
+            return Err(error(
+                ErrorKind::Unavailable,
+                "kinds_unread",
+                "Zeabur could not read which kinds the cluster serves, so it cannot create objects.",
+            ));
+        }
+        let Some((plural, namespaced)) = resolve(self.input.cluster.kinds, api_version, kind)
+        else {
             let mut refused = error(
                 ErrorKind::Invalid,
                 "not_creatable",
@@ -247,6 +336,7 @@ impl Planner<'_> {
             refused.field = Some("metadata.name".to_owned());
             return Err(refused);
         }
+        check_database_label(object)?;
         let namespace = &self.input.snapshot.namespace;
         if let Some(other) = text("/metadata/namespace").filter(|n| n != namespace) {
             let mut refused = error(
@@ -280,54 +370,36 @@ impl Planner<'_> {
     }
 }
 
+/// Refuses an object whose `zeabur.com/database` label is not a database name: the operators
+/// derive longer names from it.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
+fn check_database_label(object: &Value) -> Result<(), PlanError> {
+    let label = meta_of(object)
+        .labels
+        .and_then(|l| l.get("zeabur.com/database").cloned());
+    let Some(database) = label
+        .as_deref()
+        .filter(|d| !is_rfc1035_label(d, DATABASE_NAME_MAX))
+    else {
+        return Ok(());
+    };
+    let mut refused = error(
+        ErrorKind::BadRequest,
+        "invalid_database_name",
+        format!(
+            "{database:?} is not a database name: use up to {DATABASE_NAME_MAX} lower-case \
+             letters, digits and hyphens, starting with a letter."
+        ),
+    );
+    refused.field = Some(format!("metadata.labels[{LABEL_DATABASE}]"));
+    Err(refused)
+}
+
 fn group_of(api_version: &str) -> &str {
     api_version.rsplit_once('/').map_or("", |(group, _)| group)
-}
-
-impl Plan {
-    /// The plan as a person may see it: the values a write puts in a Secret are hidden, as the
-    /// objects before and after already show them. The writes themselves are made again from the
-    /// request when the plan is applied.
-    #[must_use]
-    pub fn without_secret_values(mut self) -> Self {
-        for object in &mut self.objects {
-            if !(object.target.api_version == "v1" && object.target.kind == "Secret") {
-                continue;
-            }
-            match &mut object.write {
-                Write::Create { body } => *body = zeabur_graph::manifest::clean(body),
-                Write::Patch { operations } => {
-                    for operation in operations {
-                        let secret =
-                            operation
-                                .get("path")
-                                .and_then(Value::as_str)
-                                .is_some_and(|path| {
-                                    ["/data", "/stringData"].iter().any(|field| {
-                                        path.strip_prefix(field).is_some_and(|rest| {
-                                            rest.is_empty() || rest.starts_with('/')
-                                        })
-                                    })
-                                });
-                        if let (true, Some(value)) = (secret, operation.get_mut("value")) {
-                            hide(value);
-                        }
-                    }
-                }
-                Write::Delete { .. } | Write::EphemeralContainers { .. } => {}
-            }
-        }
-        self
-    }
-}
-
-fn hide(value: &mut Value) {
-    match value {
-        Value::Object(map) => map.values_mut().for_each(hide),
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
-            *value = json!(HIDDEN);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -335,10 +407,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn objects_are_ordered_by_what_they_need() {
+        let objects = [
+            ("apps/v1", "Deployment"),
+            ("v1", "Service"),
+            ("", ""),
+            ("v1", "Secret"),
+            ("apps/v1", "ReplicaSet"),
+        ];
+        assert_eq!(create_order(&objects), vec![3, 1, 0, 4, 2]);
+    }
+
+    #[test]
     fn creations_follow_what_they_need() {
         let create = |api_version: &str, kind: &str| Change::Create {
             object: json!({"apiVersion": api_version, "kind": kind, "metadata": {"name": "a"}}),
             yaml: None,
+            generate: BTreeMap::new(),
         };
         let changes = [
             create("gateway.networking.k8s.io/v1", "HTTPRoute"),

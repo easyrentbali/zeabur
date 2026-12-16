@@ -20,6 +20,7 @@ import { Amount, AmountInput } from "@/components/amount-input"
 import { FormField } from "@/components/form-field"
 import {
   kindWord,
+  newDiskSize,
   placementWords,
   reclaimWords,
   StorageClassField,
@@ -58,6 +59,7 @@ import {
   chosenClass,
   claimStorage,
   classNamed,
+  copiesOf,
   placementOf,
   type ProjectStorage,
 } from "@/model/storage"
@@ -111,7 +113,7 @@ export function StorageTab({ project, service }: { project: string; service: Ser
     id: `new-${nextId.current++}`,
     container: multi ? containers[0]?.name : undefined,
     mountPath: "",
-    size: "1Gi",
+    size: newDiskSize(storage),
     readOnly: false,
     removed: false,
     name: null,
@@ -471,11 +473,14 @@ function StorageLine({
 }) {
   const t = useT()
   const storageClass = classNamed(storage, mount.storageClass)
-  const placement = placementOf(claimStorage(storage, claimOf(mount)), storageClass, podNode)
+  const claim = claimStorage(storage, claimOf(mount))
+  const placement = placementOf(claim, storageClass, podNode)
+  const copies = copiesOf(claim)
   const parts = [
     storageClass
       ? t("storage.option", kindWord(t, storageClass), storageClass.name, false)
       : (mount.storageClass ?? undefined),
+    copies && t("storage.copies", copies.ready, copies.wanted),
     placement ? placementWords(t, placement) : undefined,
     storageClass
       ? t(storageClass.allowExpansion ? "storage.canGrow" : "storage.cannotGrow")

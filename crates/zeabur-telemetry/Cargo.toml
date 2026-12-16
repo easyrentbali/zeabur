@@ -1,6 +1,6 @@
 [package]
 name = "zeabur-telemetry"
-description = "zeabur: the usage data Zeabur and its installer may send, and the one sender"
+description = "zeabur: the usage data Zeabur may send, and the one sender"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,11 @@ readme = "README.md"
 workspace = true
 
 [dependencies]
-rustls.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 tracing.workspace = true
-ureq.workspace = true
+zeabur-http.workspace = true

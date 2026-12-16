@@ -1,17 +1,18 @@
 //! Zeabur's releases on GitHub and which of them is newer than a running version: the update
 //! check of the server and of `zeaburctl` (docs/reference/telemetry.mdx, "Update check").
 //!
-//! [`ask`] makes one request. The server keeps its answer for an hour (`cluster::update`), and
+//! [`ask`] makes one request. The server keeps its answer for an hour (`cluster::upgrade`), and
 //! `zeaburctl` asks on each command.
 
-use std::cmp::Ordering;
 use std::time::{Duration, SystemTime};
 
 use axum::http::{self, HeaderMap, HeaderValue, Request};
+use semver::Version;
 use serde::Deserialize;
+use zeabur_http::Https;
+use zeabur_model::Health;
 
-use crate::images::https::Https;
-use crate::views::{ZeaburNewer, ZeaburRelease};
+use crate::views::{InstallMethod, ZeaburNewer, ZeaburRelease};
 
 /// Zeabur's releases, newest first. One page is enough.
 pub const RELEASES_URL: &str = "https://api.github.com/repos/zeabur-oss/zeabur/releases";
@@ -153,94 +154,59 @@ pub fn parse(body: &[u8]) -> Result<Vec<ZeaburRelease>, String> {
 /// normal releases that fix vulnerabilities come with it. `None` when `running` is not a version.
 #[must_use]
 pub fn newer(releases: &[ZeaburRelease], running: &str) -> Option<ZeaburNewer> {
-    let running = Version::parse(running)?;
+    let running = version(running)?;
     let mut newer: Vec<(Version, &ZeaburRelease)> = releases
         .iter()
         .filter(|r| !r.prerelease || !running.pre.is_empty())
-        .filter_map(|r| Some((Version::parse(&r.version)?, r)))
-        .filter(|(v, _)| *v > running)
+        .filter_map(|r| Some((version(&r.version)?, r)))
+        .filter(|(v, _)| v.cmp_precedence(&running).is_gt())
         .collect();
-    newer.sort_by(|a, b| b.0.cmp(&a.0));
+    newer.sort_by(|a, b| b.0.cmp_precedence(&a.0));
     let (_, latest) = newer.first()?;
+    let security: Vec<ZeaburRelease> = newer
+        .iter()
+        .filter(|(_, r)| r.security && !r.prerelease)
+        .map(|(_, r)| (*r).clone())
+        .collect();
     Some(ZeaburNewer {
         latest: (*latest).clone(),
-        security: newer
-            .iter()
-            .filter(|(_, r)| r.security && !r.prerelease)
-            .map(|(_, r)| (*r).clone())
-            .collect(),
+        health: if security.is_empty() {
+            Health::Warn
+        } else {
+            Health::Fail
+        },
+        security,
+        upgrade: Vec::new(),
     })
 }
 
-/// A Semantic Versioning 2.0.0 version. Build metadata is dropped, as it takes no part in
-/// precedence.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Version {
-    core: [u64; 3],
-    pre: Vec<String>,
-}
-
-impl Version {
-    /// `1.2.3`, `v1.2.3-beta.1` or `1.2.3+build`.
-    fn parse(tag: &str) -> Option<Self> {
-        let text = tag.strip_prefix('v').unwrap_or(tag);
-        let text = text.split_once('+').map_or(text, |(version, _)| version);
-        let (core, pre) = text
-            .split_once('-')
-            .map_or((text, None), |(core, pre)| (core, Some(pre)));
-        let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
-        let core = [parts.next()??, parts.next()??, parts.next()??];
-        if parts.next().is_some() {
-            return None;
-        }
-        let pre: Vec<String> =
-            pre.map_or_else(Vec::new, |pre| pre.split('.').map(str::to_owned).collect());
-        if pre.iter().any(String::is_empty) {
-            return None;
-        }
-        Some(Self { core, pre })
+/// The commands that upgrade to `version`, where the way Zeabur was installed has them.
+pub(crate) fn upgrade_commands(by: Option<InstallMethod>, version: &str) -> Vec<String> {
+    match by {
+        Some(InstallMethod::Helm) => vec![format!(
+            "helm upgrade zeabur oci://ghcr.io/zeabur-oss/charts/zeabur \\\n  --version {version} \\\n  --namespace zeabur --reset-then-reuse-values"
+        )],
+        _ => Vec::new(),
     }
 }
 
-impl Ord for Version {
-    /// [SemVer 2.0.0, section 11]: a pre-release comes before its normal version. Identifiers
-    /// compare numerically when both are numbers, else as ASCII, and numbers come first.
-    ///
-    /// [SemVer 2.0.0, section 11]: https://semver.org/spec/v2.0.0.html#spec-item-11
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.core
-            .cmp(&other.core)
-            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => {
-                    for (a, b) in self.pre.iter().zip(&other.pre) {
-                        let order = match (a.parse::<u64>(), b.parse::<u64>()) {
-                            (Ok(a), Ok(b)) => a.cmp(&b),
-                            (Ok(_), Err(_)) => Ordering::Less,
-                            (Err(_), Ok(_)) => Ordering::Greater,
-                            (Err(_), Err(_)) => a.cmp(b),
-                        };
-                        if order != Ordering::Equal {
-                            return order;
-                        }
-                    }
-                    self.pre.len().cmp(&other.pre.len())
-                }
-            })
-    }
-}
-
-impl PartialOrd for Version {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
+/// `1.2.3`, `v1.2.3-beta.1` or `1.2.3+build`.
+fn version(tag: &str) -> Option<Version> {
+    Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_helm_release_has_an_upgrade_command() {
+        let helm = upgrade_commands(Some(InstallMethod::Helm), "0.2.0");
+        assert!(helm[0].contains("--version 0.2.0"), "{helm:?}");
+        for by in [None, Some(InstallMethod::ArgoCd), Some(InstallMethod::Flux)] {
+            assert_eq!(upgrade_commands(by, "0.2.0").len(), 0);
+        }
+    }
 
     fn release(version: &str, security: bool) -> ZeaburRelease {
         ZeaburRelease {
@@ -256,7 +222,7 @@ mod tests {
     }
 
     fn v(text: &str) -> Version {
-        Version::parse(text).unwrap()
+        version(text).unwrap()
     }
 
     #[test]
@@ -276,22 +242,29 @@ mod tests {
             "2.0.0",
         ];
         for pair in ordered.windows(2) {
-            assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
+            assert!(
+                v(pair[0]).cmp_precedence(&v(pair[1])).is_lt(),
+                "{} < {}",
+                pair[0],
+                pair[1]
+            );
         }
-        assert_eq!(v("v1.2.3").cmp(&v("1.2.3+build.5")), Ordering::Equal);
+        assert!(v("v1.2.3").cmp_precedence(&v("1.2.3+build.5")).is_eq());
         for bad in ["1.2", "1.2.3.4", "x.1.2", "1.2.3-", "1.2.3-a..b", ""] {
-            assert!(Version::parse(bad).is_none(), "{bad}");
+            assert!(version(bad).is_none(), "{bad}");
         }
     }
 
     #[test]
     fn drafts_are_left_out_and_security_notes_are_marked() {
         let list = parse(
-            br#####"[
+            serde_json::json!([
                 {"tag_name":"v0.1.2","html_url":"https://example.test/0.1.2","body":"## 0.1.2\n\n### Security\n- x"},
                 {"tag_name":"v0.1.3","html_url":"https://example.test/0.1.3","draft":true},
                 {"tag_name":"v0.1.2-beta.0","html_url":"https://example.test/b0","prerelease":true,"body":"#### Security"}
-            ]"#####,
+            ])
+            .to_string()
+            .as_bytes(),
         )
         .unwrap();
         let versions: Vec<_> = list.iter().map(|r| r.version.as_str()).collect();

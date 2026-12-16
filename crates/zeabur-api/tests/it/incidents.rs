@@ -121,17 +121,14 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            [
-                "incidents/component/ingress-controller",
-                "incidents/node/node-b"
-            ]
+            ["incidents/component/ingress", "incidents/node/node-b"]
         );
 
         let controller = &list["items"][0];
         assert_eq!(controller["kind"], "componentDown");
         assert_eq!(
             controller["fault"],
-            json!({"origin": "component", "component": "ingress-controller", "fixer": "componentOwner"})
+            json!({"layer": "component", "component": "ingress", "fixer": "componentOwner"})
         );
         assert_eq!(controller["domains"], json!(["shop.example.test"]));
         assert_eq!(controller["projects"], json!(["shop"]));
@@ -139,7 +136,7 @@ mod tests {
             controller["services"][0]["id"],
             "projects/shop/services/deployment/web"
         );
-        assert_eq!(controller["since"], "2026-10-20T08:00:00Z");
+        assert_eq!(controller["startedAt"], "2026-10-20T08:00:00Z");
         assert_eq!(
             controller["cause"]["key"],
             "incident.componentDown.cause.ingressController"
@@ -150,7 +147,7 @@ mod tests {
         let node = &list["items"][1];
         assert_eq!(
             node["fault"],
-            json!({"origin": "cluster", "component": "node/node-b", "fixer": "clusterAdmin"})
+            json!({"layer": "cluster", "component": "node/node-b", "fixer": "clusterAdmin"})
         );
         assert_eq!(node["services"][0]["name"], "web");
         assert_eq!(node["cause"]["params"]["status"], "Unknown");
@@ -182,7 +179,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{list}");
         assert_eq!(list["items"].as_array().unwrap().len(), 1);
-        assert_eq!(list["unreadable"][0]["resource"], "nodes");
+        assert_eq!(list["errors"][0]["details"]["kind"], "nodes");
     }
 
     #[tokio::test]
@@ -201,6 +198,6 @@ mod tests {
         let (status, list) = send(&app(&cluster), "GET", "/api/v1/cluster/incidents", None).await;
         assert_eq!(status, StatusCode::OK, "{list}");
         assert_eq!(list["items"], json!([]));
-        assert_eq!(list["unreadable"], json!([]));
+        assert_eq!(list["errors"], json!([]));
     }
 }

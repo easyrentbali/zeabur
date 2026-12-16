@@ -7,11 +7,17 @@ import ArrowSquareOutIcon from "~icons/ph/arrow-square-out"
 import GithubLogoIcon from "~icons/ph/github-logo"
 import WarningIcon from "~icons/ph/warning"
 
-import type { Schemas } from "@/api/client"
-import { convertCode, gitHubAppQuery, planGrant, startManifest } from "@/api/github-app"
+import { ApiError, type Schemas } from "@/api/client"
+import {
+  conversionPlanQuery,
+  gitHubAppQuery,
+  grantPlanQuery,
+  manifestFormQuery,
+  startManifest,
+} from "@/api/github-app"
 import { clusterQuery, projectsQuery } from "@/api/queries"
 import { FormField } from "@/components/form-field"
-import { GateTip, useHintGate } from "@/components/gate"
+import { GateTip, gateOf } from "@/components/gate"
 import { GitHubAppPlanDialog } from "@/components/github-app-plan"
 import { Problem } from "@/components/problem"
 import { permission, Refused } from "@/components/refused"
@@ -24,7 +30,7 @@ import {
   nameProblem,
   webhookProblem,
 } from "@/model/github-app"
-import type { Gate } from "@/model/rights"
+import type { Gate } from "@/components/gate"
 import { ClusterFrame } from "@/routes/cluster/frame"
 import { FormButtons, Section } from "@/routes/cluster/section"
 import { Alert, AlertDescription } from "@zeabur-oss/design-system/components/alert"
@@ -32,6 +38,7 @@ import { Button, buttonVariants } from "@zeabur-oss/design-system/components/but
 import { Checkbox } from "@zeabur-oss/design-system/components/checkbox"
 import { Input } from "@zeabur-oss/design-system/components/input"
 import { Label } from "@zeabur-oss/design-system/components/label"
+import { resourceOf } from "@/lib/status"
 
 type Installation = Schemas.GitHubInstallation
 
@@ -55,7 +62,7 @@ function GitHubAppSection({ project }: { project?: string }) {
   const t = useT()
   // Back from installing on GitHub in another tab, the installation shows at once.
   const data = useQuery({ ...gitHubAppQuery, refetchOnWindowFocus: true }).data
-  const gate = useHintGate("changeGitHubApp", data?.canChange)
+  const gate = gateOf("changeGitHubApp", data?.canChange, "cluster")
   if (!data) return null
   return (
     <Section
@@ -80,7 +87,7 @@ function GitHubAppSection({ project }: { project?: string }) {
 function NoApp({ data, gate, project }: { data: Schemas.GitHubApp; gate: Gate; project?: string }) {
   const t = useT()
   const [creating, setCreating] = useState(gate.open && project !== undefined)
-  if (data.unreadable.some((u) => u.resource === "secrets"))
+  if (data.errors.some((e) => resourceOf(e) === "secrets"))
     return (
       <Refused
         refusal="unreadable"
@@ -233,13 +240,10 @@ function AppDetails({ data, gate }: { data: Schemas.GitHubApp; gate: Gate }) {
         <GitHubAppPlanDialog
           title={t("githubApp.plan.grant", grant.installation.account)}
           action={t("plan.apply")}
-          queryKey={["github-app-grant", grant.installation.id, grant.namespaces]}
-          plan={(signal) =>
-            planGrant(
-              { installationId: grant.installation.id, namespaces: grant.namespaces },
-              signal,
-            )
-          }
+          plan={grantPlanQuery({
+            installationId: grant.installation.id,
+            namespaces: grant.namespaces,
+          })}
           onDone={() => setGrant(undefined)}
           onClose={() => setGrant(undefined)}
         />
@@ -438,8 +442,7 @@ function Callback({ code, state, project }: { code?: string; state?: string; pro
     <GitHubAppPlanDialog
       title={t("githubApp.plan.save")}
       action={t("githubApp.plan.save")}
-      queryKey={["github-app-conversion", code]}
-      plan={(signal) => convertCode({ code, state }, signal)}
+      plan={conversionPlanQuery({ code, state })}
       onDone={back}
       onClose={back}
     />
@@ -465,6 +468,67 @@ function BackToProject({ project }: { project: string }) {
       >
         {t("githubApp.return.action")}
       </Button>
+    </div>
+  )
+}
+
+const continueRoute = getRouteApi("/cluster/github-app/continue")
+
+/** Cluster → GitHub, between the form and GitHub: sends the manifest to GitHub. Only this page
+ * may post forms to GitHub, so the way here loads a new page. */
+export function GitHubAppContinuePage() {
+  const t = useT()
+  const { state = "" } = continueRoute.useSearch()
+  const form = useQuery({ ...manifestFormQuery(state), enabled: state !== "" })
+  const expired = state === "" || (form.error instanceof ApiError && form.error.status === 400)
+  return (
+    <ClusterFrame tab="github">
+      <Section id="github-app" title={t("githubApp.title")}>
+        {expired ? (
+          <Expired />
+        ) : form.error ? (
+          <Problem error={form.error} />
+        ) : form.data ? (
+          <ManifestForm form={form.data} />
+        ) : null}
+      </Section>
+    </ClusterFrame>
+  )
+}
+
+function ManifestForm({ form }: { form: Schemas.GitHubManifestForm }) {
+  const t = useT()
+  return (
+    <form method="post" action={form.action} className={formBox}>
+      <p className="type-body">{t("githubApp.handoff.body")}</p>
+      <dl className="grid grid-cols-pairs gap-x-6 gap-y-1.5 type-body">
+        <dt className="text-muted-foreground">{t("githubApp.field.name")}</dt>
+        <dd className="truncate">{form.name}</dd>
+        <dt className="text-muted-foreground">{t("githubApp.handoff.account")}</dt>
+        <dd className="truncate">{form.organization || t("githubApp.handoff.personal")}</dd>
+      </dl>
+      <input type="hidden" name="manifest" value={form.manifest} />
+      <div className="flex justify-end gap-2">
+        <a href={CALLBACK_PATH} className={buttonVariants({ size: "sm", variant: "ghost" })}>
+          {t("clusterBackups.cancel")}
+        </a>
+        <Button size="sm" type="submit">
+          <GithubLogoIcon aria-hidden="true" data-icon="inline-start" />
+          {t("githubApp.continue")}
+        </Button>
+      </div>
+    </form>
+  )
+}
+
+function Expired() {
+  const t = useT()
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <p className="type-body">{t("githubApp.handoff.expired")}</p>
+      <a href={CALLBACK_PATH} className={buttonVariants({ size: "sm", variant: "outline" })}>
+        {t("githubApp.create")}
+      </a>
     </div>
   )
 }

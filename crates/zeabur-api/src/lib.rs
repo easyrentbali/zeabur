@@ -2,100 +2,15 @@
 //! # Paths
 //!
 //! Paths follow the resource hierarchy [aip-121], with lower-case kinds (any case is accepted)
-//! and two segments for kind and name, which keep names with dots unambiguous:
-//!
-//! | Method and path | Returns |
-//! |---|---|
-//! | `GET /api/v1/whoami` | who the cluster says you are |
-//! | `GET /api/v1/session` | how you are signed in to Zeabur, and whether you can sign out |
-//! | `GET /api/v1/cluster` | the cluster: its Kubernetes version and distribution |
-//! | `GET /api/v1/cluster/upgrades` | end of life, version skew and newer versions from Plans |
-//! | `GET /api/v1/cluster/nodes` | nodes, with requests against allocatable |
-//! | `GET /api/v1/cluster/usage` | what each namespace's pods reserve, may use at most and use now |
-//! | `GET /api/v1/cluster/events` | events of every namespace, newest first, `limit` of them |
-//! | `GET /api/v1/cluster/gaps` | what the cluster itself is missing, with fixes |
-//! | `GET /api/v1/cluster/incidents` | components down and nodes not ready, with the domains and projects they reach |
-//! | `GET /api/v1/cluster/node-shells` | the node shell pods (cluster administrators only) |
-//! | `GET /api/v1/cluster/node-shells/{pod}/terminal` | a root shell on the node, over a WebSocket, for whoever opened it |
-//! | `GET /api/v1/cluster/tools` | your cluster tools pods, for administrators; deletes those that have stopped (see `cluster::tools`) |
-//! | `GET /api/v1/cluster/tools/{name}/terminal` | a terminal in it, `kubectl` and `helm` acting as you, over a WebSocket |
-//! | `GET /api/v1/cluster/backups` | Velero's backup locations (and whether Velero reaches them), schedules and newest backups, or that Velero is not installed |
-//! | `GET /api/v1/cluster/capabilities` | what is installed (with versions), and what to install |
-//! | `GET /api/v1/cluster/templates` | the catalogue's templates: what each asks for and requests, and whether its components are there |
-//! | `GET /api/v1/cluster/templates/{template}` | one of them, with what its pods use when idle |
-//! | `GET /api/v1/settings/metrics-store` | the metrics store history is read from, whether it answers, who may change it |
-//! | `PUT /api/v1/settings/metrics-store` | changes it, or goes back to the default |
-//! | `GET /api/v1/settings/sign-in` | how admin accounts sign in (Zeabur Identity's teams and AAL3 settings), who may change it |
-//! | `PUT /api/v1/settings/sign-in` | changes it |
-//! | `GET /api/v1/projects` | the projects, with the health of adopted ones |
-//! | `GET /api/v1/projects/{p}` | the project document |
-//! | `GET /api/v1/projects/{p}/namespace` | its Namespace: adopted or not, its details, whether you may change them |
-//! | `GET /api/v1/projects/{p}/services/{kind}/{name}` | one service, cut from the document |
-//! | `GET /api/v1/projects/{p}/services/{kind}/{name}/releases` | its releases, newest first |
-//! | `GET /api/v1/projects/{p}/services/{kind}/{name}/trace` | every way to it, hop by hop from DNS to a ready pod, and where each stops |
-//! | `GET /api/v1/projects/{p}/services/{kind}/{name}/rollout` | how far its rollout has come: new and old pods, done, progressing or stuck and why, with the plan that rolls back |
-//! | `GET /api/v1/projects/{p}/services/cronjob/{name}/runs` | a CronJob's runs, newest first, with their pods |
-//! | `GET /api/v1/projects/{p}/services/{kind}/{name}/evidence` | its problems, trace, events, previous logs and objects as Markdown to copy; never a Secret or a variable's value |
-//! | `GET /api/v1/projects/{p}/services/{kind}/{name}/timeline` | what changed in it and what went wrong, newest first, with the plan that reverts its running release |
-//! | `GET /api/v1/projects/{p}/services/{kind}/{name}/history` | its pods' CPU, memory and restarts over a range, from the metrics store |
-//! | `GET /api/v1/projects/{p}/usage` | what each pod uses now, from metrics-server |
-//! | `GET /api/v1/projects/{p}/volumes` | how full each claim's volume is, from the kubelets |
-//! | `GET /api/v1/projects/{p}/builds` | its Zeabur Builder builds and their runs, with each run's pod |
-//! | `POST /api/v1/projects/{p}/builds/{b}/source` | pushes an uploaded folder (a gzip tar, up to 256 MiB) to the registry for a Build that builds one, and answers the digest to name in it; the plan (`uploadToken`, then `archiveDigest`) is the write |
-//! | `GET /api/v1/projects/{p}/notifications` | where the project's alerts go: its channels and the events each receives, or that alerting is not installed |
-//! | `POST /api/v1/projects/{p}/notifications/plan` | what adding, changing, testing or removing a channel writes, and a token; writes nothing and never shows a secret |
-//! | `POST /api/v1/projects/{p}/notifications/apply` | carries out that plan by its token |
-//! | `GET /api/v1/projects/{p}/gaps` | what the project is missing, with citations and fixes |
-//! | `GET /api/v1/projects/{p}/timeline` | the same for every service of the project |
-//! | `GET /api/v1/projects/{p}/incidents` | the cluster incidents that reach the project, with the services they break |
-//! | `GET /api/v1/projects/{p}/objects` | every object of every namespaced kind, by kind |
-//! | `GET /api/v1/projects/{p}/objects/{group}/{version}/{resource}/{name}` | one object as YAML (`core` for the empty group) |
-//! | `GET /api/v1/projects/{p}/configmaps` | the ConfigMaps, in full |
-//! | `POST /api/v1/projects/{p}/secrets/{name}/reveal` | a Secret's values |
-//! | `GET /api/v1/projects/{p}/databases/{engine}/{name}/export` | a database's dump, streamed from its own dump tool through your `pods/exec` |
-//! | `GET /api/v1/projects/{p}/events` | events, newest first, `limit` of them |
-//! | `GET /api/v1/projects/{p}/pods/{pod}/logs` | a log snapshot |
-//! | `GET /api/v1/projects/{p}/pods/{pod}/logs/follow` | a log as Server-Sent Events |
-//! | `GET /api/v1/projects/{p}/pods/{pod}/exec` | a terminal in a container, over a WebSocket (see the `pods::exec` module) |
-//! | `GET /api/v1/projects/{p}/pods/{pod}/files` | a container's mounts, and whether its files are read in it or through a debug container (see the `pods::files` module) |
-//! | `GET`, `DELETE /api/v1/projects/{p}/pods/{pod}/files/entries` | a folder's first 1,000 entries; deletes a file or folder |
-//! | `GET`, `PUT /api/v1/projects/{p}/pods/{pod}/files/content` | downloads or uploads a file, up to 100 MB; never a Secret's |
-//! | `GET /api/v1/projects/{p}/pods/{pod}/files/preview` | a file as text, up to 1 MB |
-//! | `POST /api/v1/projects/{p}/pods/{pod}/files/folders` | makes a folder |
-//! | `POST /api/v1/projects/{p}/pods/{pod}/files/moves` | renames a file or folder |
-//! | `GET /api/v1/projects/{p}/pods/{pod}/debug` | its debug container for a container (the `debugContainer` change adds one) and why it does not start |
-//! | `GET /api/v1/projects/{p}/tools` | your tools pods (the `clusterTools` change starts one); deletes those that have stopped (see the `tools` module) |
-//! | `GET /api/v1/projects/{p}/tools/{name}/terminal` | a terminal with `kubectl` and `helm` acting as you, over a WebSocket |
-//! | `DELETE /api/v1/projects/{p}/tools/{name}` | deletes your tools pod |
-//! | `GET /api/v1/account` | who you are, your role in each project, and where to manage how you sign in |
-//! | `GET /api/v1/members` | everyone Zeabur Identity signs in, and pending setup links |
-//! | `POST /api/v1/members/plan` | the objects inviting someone, changing a member's access or removing a member writes, and a token; writes nothing |
-//! | `POST /api/v1/members/apply` | carries out a member plan by its token; an invitation's link is made then, shown once |
-//! | `POST /api/v1/cluster/backups/plan` | what setting the backup location or schedule, pausing it or backing up now writes, and a token; writes nothing and never shows the keys |
-//! | `POST /api/v1/cluster/backups/apply` | carries out that plan by its token |
-//! | `GET /api/v1/cluster/notifications` | the cluster's notification channels and whether the alert rules are installed, or that alerting is not installed |
-//! | `POST /api/v1/cluster/notifications/plan` | what adding, changing, testing or removing a cluster channel writes, and a token; writes nothing and never shows a secret |
-//! | `POST /api/v1/cluster/notifications/apply` | carries out that plan by its token |
-//! | `POST /api/v1/cluster/node-shells/plan` | what opening a shell on a node, or removing a shell pod, writes, and a token; writes nothing |
-//! | `POST /api/v1/cluster/node-shells/apply` | carries out that plan by its token |
-//! | `POST /api/v1/cluster/tools/plan` | what starting a kubectl terminal for the whole cluster writes, and a token; writes nothing |
-//! | `POST /api/v1/cluster/tools/apply` | carries out that plan by its token |
-//! | `POST /api/v1/cluster/nodes/{node}/maintenance/plan` | what stopping or resuming scheduling does to a node, and a token; writes nothing |
-//! | `POST /api/v1/cluster/nodes/{node}/maintenance/apply` | carries out that plan by its token: patches the node |
-//! | `DELETE /api/v1/cluster/tools/{name}` | deletes your cluster tools pod |
-//! | `DELETE /api/v1/members/invitations/{name}` | revokes a setup link |
-//! | `POST /api/v1/members/{username}/setup-links` | a new setup link for a member, optionally removing their passkeys first |
-//! | `DELETE /api/v1/members/{username}/credentials/{id}` | removes a member's passkey or linked account |
-//! | `POST /api/v1/projects/{p}/images/inspect` | an image's declared ports and user, read from its registry anonymously or with the project's pull Secret, read as you; `unreadable` when the registry cannot be read |
-//! | `POST /api/v1/projects/{p}/compose` | the services a Docker Compose file makes, with the fields left out and why; reads and writes nothing in the cluster |
-//! | `POST /api/v1/projects/{p}/plan` | the writes a change needs, what they do (pods replaced, fit, data and fields removed), and a token; writes nothing |
-//! | `POST /api/v1/projects/{p}/apply` | carries out a plan by its token |
+//! and two segments for kind and name, which keep names with dots unambiguous. The routes are
+//! listed in `openapi.yaml`, which is generated from the handlers.
 //!
 //! There are no `/connections`, `/relations`, `/pods` or `/containers` collections: they only
 //! mean something inside the project graph, which the document holds whole.
 //!
 //! Every write to a project goes through `plan` and `apply` (see the `projects::writes` module):
-//! the plan token is the precondition of an apply, so writes need no `If-Match`, `412` or `428`. A
+//! the preconditions of the reviewed writes (`test` operations, uid and `resourceVersion`) are
+//! those of an apply, so writes need no `If-Match`, `412` or `428`. A
 //! rollback is a plan too (the `rollback` change), as are storage, probes, compute and YAML
 //! edits, adopting a namespace, letting it go and a project's details, so there is one write
 //! path. Zeabur's own settings are not a project's: a `PUT` writes their ConfigMap directly, as
@@ -103,10 +18,10 @@
 //!
 //! # Compatibility
 //!
-//! The web interface is embedded in the same binary as the API, so the two always ship together.
-//! Once the API is promised to other clients, it changes only by addition [aip-180]
-//! [k8s-api-changes]; until then a change that breaks a client is marked `BREAKING CHANGE:` in
-//! its commit.
+//! Every client runs the API of its own build: the server embeds the web interface, and Zeabur
+//! Desktop and `zeaburctl` serve the API in their own process. A change to the API therefore
+//! never meets a client of another version. Once the API is promised to other clients, it
+//! changes only by addition [aip-180] [k8s-api-changes].
 //!
 //! # References
 //!
@@ -118,34 +33,53 @@
 //! [aip-180]: https://google.aip.dev/180
 //! [k8s-api-changes]: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api_changes.md
 
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_types,
+        clippy::disallowed_methods,
+        reason = "tests build JSON fixtures; the non-test build checks production code"
+    )
+)]
+
 pub mod access;
 pub mod account;
 pub mod alerts;
 mod cache;
 pub mod cluster;
+mod conflicts;
 mod error;
+pub mod extract;
 pub mod gaps;
+pub mod git;
 mod github;
 mod handlers;
+mod head;
 pub mod identity;
 pub mod images;
 pub mod incidents;
 pub mod local;
+pub mod measure;
 pub mod members;
 pub mod notifications;
 pub mod page;
-pub mod plan_token;
 pub mod pods;
 pub mod projects;
 mod query;
 pub mod releases;
 pub mod resolve;
 pub mod resources;
+mod role_yaml;
+pub mod rules;
+pub mod sealing;
 pub mod services;
 pub mod settings;
 pub mod timeline;
+mod timing;
 pub mod tools;
+pub mod used;
 pub mod views;
+pub mod writes;
 
 use std::sync::Arc;
 
@@ -156,15 +90,18 @@ pub use settings::Settings;
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
+pub use zeabur_catalog::api::DEFAULT_URL as CATALOG_URL;
 
 use crate::access::ClusterAccess;
-use crate::plan_token::PlanKey;
+use crate::sealing::PlanKey;
 
 /// The description of the API that is not attached to a route.
 #[derive(OpenApi)]
 #[openapi(
     info(
         title = "Zeabur API",
+        // The API's own version, not Zeabur's: it changes only with an incompatible change.
+        version = "1",
         description = "Kubernetes made simple and secure by default. Every request acts as the \
 person making it; errors are RFC 9457 problems that keep kube-apiserver's own answer.
 
@@ -200,7 +137,15 @@ promised a stable `/api/v1`.",
         (name = "resources", description = "A project's resources and objects of any kind, as YAML"),
         (name = "settings", description = "Zeabur's own settings"),
     ),
-    components(schemas(pods::exec::ClientFrame, pods::exec::ServerFrame))
+    components(schemas(
+        cluster::admin_asks::ClusterRole,
+        pods::exec::ClientFrame,
+        pods::exec::ServerFrame,
+        rules::DatabaseName,
+        rules::DrainPodSelector,
+        rules::ProjectName,
+        rules::SslipName
+    ))
 )]
 struct ApiDoc;
 
@@ -221,9 +166,15 @@ macro_rules! handlers {
             identity::get,
             cluster::get,
             cluster::zeabur::get,
-            cluster::update::get,
+            cluster::upgrade::get,
             cluster::capabilities,
+            cluster::capabilities_head,
+            cluster::catalog::get,
+            cluster::components::plan,
+            cluster::components::apply,
             cluster::backups::get,
+            cluster::backups::head,
+            cluster::backup_targets::get,
             cluster::backups::plan,
             cluster::backups::apply,
             cluster::backup_download::download,
@@ -233,17 +184,20 @@ macro_rules! handlers {
             cluster::s3_destinations::plan,
             cluster::s3_destinations::apply,
             cluster::github_app::get,
+            cluster::github_app::head,
             cluster::github_app::manifest,
             cluster::github_app::form,
             cluster::github_app::conversion,
             cluster::github_app::plan,
             cluster::github_app::apply,
             notifications::cluster_get,
+            notifications::cluster_head,
             notifications::cluster_plan,
             notifications::cluster_apply,
             cluster::config_reload::get,
             cluster::templates::list,
             cluster::templates::get,
+            cluster::templates::readme,
             cluster::node_shells::list,
             cluster::node_shells::plan,
             cluster::node_shells::apply,
@@ -253,9 +207,14 @@ macro_rules! handlers {
             cluster::tools::apply,
             cluster::tools::delete,
             cluster::tools::terminal,
+            cluster::admin_asks::role,
+            cluster::admin_asks::terminal_access,
             cluster::maintenance::plan,
             cluster::maintenance::apply,
+            cluster::store_fences::plan,
+            cluster::store_fences::apply,
             cluster::nodes,
+            cluster::nodes_head,
             cluster::usage::get,
             cluster::health,
             cluster::upgrades,
@@ -265,6 +224,7 @@ macro_rules! handlers {
             incidents::cluster,
             projects::list,
             projects::get,
+            projects::placement::get,
             projects::namespace::get,
             projects::gateways::list,
             services::service,
@@ -300,6 +260,7 @@ macro_rules! handlers {
             timeline::project,
             projects::writes::plan,
             projects::writes::apply,
+            projects::templates::deployed,
             projects::writes::certificates::get,
             projects::backups::get,
             notifications::project_get,
@@ -308,20 +269,51 @@ macro_rules! handlers {
             alerts::project,
             projects::databases::get,
             projects::object_storage::get,
+            projects::bucket_files::list,
+            projects::bucket_files::count,
+            projects::bucket_files::delete,
+            projects::bucket_files::download,
+            projects::bucket_files::preview,
+            projects::bucket_files::upload,
+            projects::bucket_files::make_folder,
+            projects::bucket_files::rename,
             projects::database_export::export,
+            projects::volume_backups::draft,
+            projects::volume_backups::stop,
+            projects::volume_backups::now,
+            projects::database_changes::backups,
+            projects::database_changes::stop,
+            projects::database_changes::now,
+            projects::database_changes::remove,
+            projects::database_changes::shape,
+            projects::database_changes::per_thread_caches,
+            projects::object_storage_changes::create_bucket,
+            projects::object_storage_changes::delete_bucket,
+            projects::object_storage_changes::storage,
             projects::volume_restores::get,
+            projects::volume_restores::draft,
             projects::builds::get,
+            projects::builds::run_phases,
+            projects::build_options::options,
             projects::source_upload::upload,
-            projects::deploy_keys::create,
+            projects::deploy_keys::host_keys,
+            git::repository,
             cluster::github_app::project,
             images::inspect,
             projects::compose::convert_compose,
+            projects::image_service::yaml,
             projects::deploy_keys::public,
             projects::network_policy::presets,
+            projects::project_isolation::isolate,
+            projects::project_isolation::allow,
+            projects::project_isolation::disallow,
+            projects::private_address::get,
+            projects::namespace_access::get,
             projects::usage::get,
             projects::usage::volumes,
+            projects::recommendations::get,
             projects::storage::get,
-            services::history::get,
+            services::metrics::get,
             services::logs::history,
             settings::store::get_setting,
             settings::store::set,
@@ -329,10 +321,13 @@ macro_rules! handlers {
             settings::cluster_name::set,
             settings::domains::get_setting,
             settings::domains::set,
+            settings::public_addresses::get_setting,
+            settings::public_addresses::set,
             settings::sign_in::get_setting,
             settings::sign_in::set,
             account::get,
             members::handlers::list,
+            members::handlers::head,
             members::plan::plan,
             members::plan::apply,
             members::handlers::revoke_invitation,
@@ -385,268 +380,207 @@ where
 fn openapi_router() -> OpenApiRouter<AppState> {
     macro_rules! describe {
         ($($($segment:ident)::+),+ $(,)?) => {{
-            let router = OpenApiRouter::with_openapi(ApiDoc::openapi());
-            // One closure per handler keeps each description's stack frame apart.
-            $(let router = (|router: OpenApiRouter<AppState>| router.routes(routes!($($segment)::+)))(router);)+
-            router
+            // One function per handler keeps each description's stack frame apart; folding them
+            // keeps one router on this frame, which an unoptimized build would copy per handler.
+            let describe: &[fn(OpenApiRouter<AppState>) -> OpenApiRouter<AppState>] =
+                &[$(|router| router.routes(routes!($($segment)::+))),+];
+            describe
+                .iter()
+                .fold(OpenApiRouter::with_openapi(ApiDoc::openapi()), |router, add| add(router))
         }};
     }
     handlers!(describe)
+}
+
+/// The schema names that two different shapes share.
+///
+/// utoipa names a schema after its type and keeps only one of two types with the same name, so
+/// the other type's fields get the wrong schema without an error. Each clash names the handlers
+/// that reach each shape; rename one type with `#[schema(as = …)]`.
+#[must_use]
+pub fn schema_clashes() -> Vec<String> {
+    macro_rules! collect {
+        ($($($segment:ident)::+),+ $(,)?) => {{
+            let mut found = Vec::new();
+            $({
+                let mut schemas = Vec::new();
+                <described!($($segment)::+) as utoipa::__dev::SchemaReferences>::schemas(
+                    &mut schemas,
+                );
+                let handler = stringify!($($segment)::+);
+                found.extend(schemas.into_iter().map(|(name, schema)| (handler, name, schema)));
+            })+
+            found
+        }};
+    }
+    clashes(handlers!(collect))
+}
+
+/// The names in `found` (handler, schema name, schema) that have more than one shape.
+fn clashes(
+    found: Vec<(
+        &str,
+        String,
+        utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+    )>,
+) -> Vec<String> {
+    let mut shapes: std::collections::BTreeMap<String, Vec<_>> = std::collections::BTreeMap::new();
+    for (handler, name, schema) in found {
+        let seen = shapes.entry(name).or_default();
+        if !seen.iter().any(|(shape, _)| *shape == schema) {
+            seen.push((schema, handler.replace(' ', "")));
+        }
+    }
+    shapes
+        .into_iter()
+        .filter(|(_, seen)| seen.len() > 1)
+        .map(|(name, seen)| {
+            let handlers: Vec<&str> = seen.iter().map(|(_, handler)| handler.as_str()).collect();
+            format!(
+                "`{name}` has {} shapes, reached from {}",
+                seen.len(),
+                handlers.join(" and ")
+            )
+        })
+        .collect()
+}
+
+/// What [`router_with`] builds the API with.
+///
+/// [`Options::default`] is what [`router`] uses: the system clock and resolver, a plan key made at
+/// start, no Zeabur Proxy and no terminal namespace, with registries read at any address.
+pub struct Options {
+    /// Zeabur's settings (see [`settings`]).
+    pub settings: Settings,
+    /// The time now.
+    pub clock: fn() -> zeabur_kube::k8s_openapi::jiff::Timestamp,
+    /// The key values a plan carries are sealed with; a key read from a file outlives a restart.
+    pub plan_key: Option<Arc<PlanKey>>,
+    /// How long a terminal may idle before the server closes it.
+    pub terminal_idle: std::time::Duration,
+    /// How domains are looked up for a route's trace.
+    pub resolver: Arc<dyn resolve::Resolve>,
+    /// Where the issuer lets people manage how they sign in.
+    pub sign_in: Arc<dyn account::SignInPage>,
+    /// Zeabur Proxy, for log and usage history, when it is installed.
+    pub zeabur_proxy: Option<Arc<dyn services::proxy::ZeaburProxy>>,
+    /// Reads the default stores at their Services' addresses: Zeabur runs in the cluster. `None`
+    /// reads them through kube-apiserver's service proxy.
+    pub store_http: Option<Arc<dyn services::direct::ServiceHttp>>,
+    /// Reads images' configurations; `None` connects to registries at `reach`, trusting
+    /// `settings.trusted_ca`.
+    pub images: Option<Arc<images::Inspector>>,
+    /// Which addresses registries, buckets and GitHub may be reached at.
+    pub reach: zeabur_http::Reach,
+    /// Zeabur's own service account in the terminal namespace (see [`tools`]).
+    pub terminals: Option<Arc<dyn zeabur_kube::Cluster>>,
+    /// Receives each feature a successful write used, for the experience program; `None` when
+    /// the program is off, so nothing is classified.
+    pub used: Option<used::Used>,
+    /// Receives the answer to each save, for the experience program; `None` when the program is
+    /// off.
+    pub changes: Option<measure::Changes>,
+    /// Reads Zeabur Catalog's API; `None` reads it over HTTPS at `settings.catalog_url`.
+    pub catalog: Option<Arc<dyn cluster::catalog::Fetch>>,
+    /// Where every object store's S3 gateway is reached instead of its Service; for tests and the
+    /// demo.
+    pub s3_endpoint: Option<String>,
+    /// How object stores' S3 gateways are connected to: [`cluster::s3::Route::PortForward`] where
+    /// the API runs on the person's computer.
+    pub gateway_route: cluster::s3::Route,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            settings: Settings::default(),
+            clock: zeabur_kube::k8s_openapi::jiff::Timestamp::now,
+            plan_key: PlanKey::random().ok().map(Arc::new),
+            terminal_idle: pods::exec::IDLE,
+            resolver: Arc::new(resolve::System),
+            sign_in: Arc::new(account::Fixed(None)),
+            zeabur_proxy: None,
+            store_http: None,
+            images: None,
+            reach: zeabur_http::Reach::Any,
+            terminals: None,
+            used: None,
+            changes: None,
+            catalog: None,
+            s3_endpoint: None,
+            gateway_route: cluster::s3::Route::Direct,
+        }
+    }
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options").finish_non_exhaustive()
+    }
 }
 
 /// The API, for `access`; mount it next to the web interface.
 ///
 /// Every answer carries `Cache-Control: no-store` (see the `cache` module).
 pub fn router(access: Arc<dyn ClusterAccess>) -> Router {
-    router_at(access, zeabur_kube::k8s_openapi::jiff::Timestamp::now)
+    router_with(access, Options::default())
 }
 
-/// [`router`] for the in-cluster server, with its `settings`.
-///
-/// Plan tokens are sealed with `plan_key` instead of a key made at start, so that they outlive a
-/// restart, `sign_in` finds the issuer's page where people manage how they sign in, and
-/// `zeabur_proxy` reaches Zeabur Proxy for log and usage history, when it is installed.
-pub fn router_with_key(
-    access: Arc<dyn ClusterAccess>,
-    plan_key: PlanKey,
-    settings: Settings,
-    sign_in: Arc<dyn account::SignInPage>,
-    zeabur_proxy: Option<Arc<dyn services::proxy::ZeaburProxy>>,
-) -> Router {
-    let terminals = tools::connect(&settings.terminal);
-    build_with(
-        access,
-        zeabur_kube::k8s_openapi::jiff::Timestamp::now,
-        Some(Arc::new(plan_key)),
-        pods::exec::IDLE,
+/// [`router`] with `options`.
+pub fn router_with(access: Arc<dyn ClusterAccess>, options: Options) -> Router {
+    let Options {
         settings,
-        Arc::new(resolve::System),
-        sign_in,
-        zeabur_proxy,
-        |tls| inspector(images::https::Reach::Public, tls),
-        zeabur_catalog::template_idle,
-        images::https::Reach::Public,
-        terminals,
-    )
-}
-
-/// [`router`], reading images' configurations with `images`; for tests.
-pub fn router_with_images(access: Arc<dyn ClusterAccess>, images: images::Inspector) -> Router {
-    build_with(
-        access,
-        zeabur_kube::k8s_openapi::jiff::Timestamp::now,
-        PlanKey::random().ok().map(Arc::new),
-        pods::exec::IDLE,
-        Settings::default(),
-        Arc::new(resolve::System),
-        Arc::new(account::Fixed(None)),
-        None,
-        |_| Arc::new(images),
-        zeabur_catalog::template_idle,
-        images::https::Reach::Any,
-        None,
-    )
-}
-
-fn inspector(reach: images::https::Reach, tls: &images::https::Tls) -> Arc<images::Inspector> {
-    Arc::new(images::Inspector::connected(reach, tls))
-}
-
-/// [`router_at`], reaching Zeabur Proxy through `zeabur_proxy`; for tests.
-pub fn router_with_zeabur_proxy(
-    access: Arc<dyn ClusterAccess>,
-    clock: fn() -> zeabur_kube::k8s_openapi::jiff::Timestamp,
-    zeabur_proxy: Arc<dyn services::proxy::ZeaburProxy>,
-) -> Router {
-    build_with(
-        access,
-        clock,
-        PlanKey::random().ok().map(Arc::new),
-        pods::exec::IDLE,
-        Settings::default(),
-        Arc::new(resolve::System),
-        Arc::new(account::Fixed(None)),
-        Some(zeabur_proxy),
-        |tls| inspector(images::https::Reach::Any, tls),
-        zeabur_catalog::template_idle,
-        images::https::Reach::Any,
-        None,
-    )
-}
-
-/// [`router`] with `settings` other than the defaults.
-pub fn router_with_settings(access: Arc<dyn ClusterAccess>, settings: Settings) -> Router {
-    build(
-        access,
-        zeabur_kube::k8s_openapi::jiff::Timestamp::now,
-        PlanKey::random().ok().map(Arc::new),
-        pods::exec::IDLE,
-        settings,
-    )
-}
-
-/// [`router_with_settings`], with `terminals` as Zeabur's own service account in the terminal
-/// namespace (see [`tools`]); for tests.
-pub fn router_with_terminals(
-    access: Arc<dyn ClusterAccess>,
-    settings: Settings,
-    terminals: Arc<dyn zeabur_kube::Cluster>,
-) -> Router {
-    build_with(
-        access,
-        zeabur_kube::k8s_openapi::jiff::Timestamp::now,
-        PlanKey::random().ok().map(Arc::new),
-        pods::exec::IDLE,
-        settings,
-        Arc::new(resolve::System),
-        Arc::new(account::Fixed(None)),
-        None,
-        |tls| inspector(images::https::Reach::Any, tls),
-        zeabur_catalog::template_idle,
-        images::https::Reach::Any,
-        Some(terminals),
-    )
-}
-
-/// [`router`], reading the time from `clock` instead of the system clock; for tests.
-pub fn router_at(
-    access: Arc<dyn ClusterAccess>,
-    clock: fn() -> zeabur_kube::k8s_openapi::jiff::Timestamp,
-) -> Router {
-    build(
-        access,
-        clock,
-        PlanKey::random().ok().map(Arc::new),
-        pods::exec::IDLE,
-        Settings::default(),
-    )
-}
-
-/// [`router_at`], closing a terminal after `terminal_idle` without a byte instead of after
-/// [`pods::exec::IDLE`]; for tests.
-pub fn router_with_terminal_idle(
-    access: Arc<dyn ClusterAccess>,
-    clock: fn() -> zeabur_kube::k8s_openapi::jiff::Timestamp,
-    terminal_idle: std::time::Duration,
-) -> Router {
-    build(
-        access,
-        clock,
-        PlanKey::random().ok().map(Arc::new),
-        terminal_idle,
-        Settings::default(),
-    )
-}
-
-/// [`router`], looking domains up with `resolver` instead of the system's resolver; for tests.
-pub fn router_with_resolver(
-    access: Arc<dyn ClusterAccess>,
-    resolver: Arc<dyn resolve::Resolve>,
-) -> Router {
-    router_with_settings_and_resolver(access, Settings::default(), resolver)
-}
-
-/// [`router_with_settings`], looking domains up with `resolver`; for tests.
-pub fn router_with_settings_and_resolver(
-    access: Arc<dyn ClusterAccess>,
-    settings: Settings,
-    resolver: Arc<dyn resolve::Resolve>,
-) -> Router {
-    build_with(
-        access,
-        zeabur_kube::k8s_openapi::jiff::Timestamp::now,
-        PlanKey::random().ok().map(Arc::new),
-        pods::exec::IDLE,
-        settings,
-        resolver,
-        Arc::new(account::Fixed(None)),
-        None,
-        |tls| inspector(images::https::Reach::Any, tls),
-        zeabur_catalog::template_idle,
-        images::https::Reach::Any,
-        None,
-    )
-}
-
-/// [`router_with_settings_and_resolver`], reading images' configurations with `images` and
-/// templates' idle use from `template_idle`; for the demo, whose `clock` may be fixed.
-pub fn router_for_demo(
-    access: Arc<dyn ClusterAccess>,
-    clock: fn() -> zeabur_kube::k8s_openapi::jiff::Timestamp,
-    settings: Settings,
-    resolver: Arc<dyn resolve::Resolve>,
-    images: Arc<images::Inspector>,
-    template_idle: fn(&str) -> Option<zeabur_catalog::IdleUse>,
-    terminals: Option<Arc<dyn zeabur_kube::Cluster>>,
-) -> Router {
-    build_with(
-        access,
-        clock,
-        PlanKey::random().ok().map(Arc::new),
-        pods::exec::IDLE,
-        settings,
-        resolver,
-        Arc::new(account::Fixed(None)),
-        None,
-        |_| images,
-        template_idle,
-        images::https::Reach::Any,
-        terminals,
-    )
-}
-
-fn build(
-    access: Arc<dyn ClusterAccess>,
-    clock: fn() -> zeabur_kube::k8s_openapi::jiff::Timestamp,
-    plan_key: Option<Arc<PlanKey>>,
-    terminal_idle: std::time::Duration,
-    settings: Settings,
-) -> Router {
-    build_with(
-        access,
         clock,
         plan_key,
         terminal_idle,
-        settings,
-        Arc::new(resolve::System),
-        Arc::new(account::Fixed(None)),
-        None,
-        |tls| inspector(images::https::Reach::Any, tls),
-        zeabur_catalog::template_idle,
-        images::https::Reach::Any,
-        None,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "every router above passes all of AppState's parts"
-)]
-fn build_with(
-    access: Arc<dyn ClusterAccess>,
-    clock: fn() -> zeabur_kube::k8s_openapi::jiff::Timestamp,
-    plan_key: Option<Arc<PlanKey>>,
-    terminal_idle: std::time::Duration,
-    settings: Settings,
-    resolver: Arc<dyn resolve::Resolve>,
-    sign_in: Arc<dyn account::SignInPage>,
-    zeabur_proxy: Option<Arc<dyn services::proxy::ZeaburProxy>>,
-    images: impl FnOnce(&images::https::Tls) -> Arc<images::Inspector>,
-    template_idle: fn(&str) -> Option<zeabur_catalog::IdleUse>,
-    reach: images::https::Reach,
-    terminals: Option<Arc<dyn zeabur_kube::Cluster>>,
-) -> Router {
-    let catalogue = Arc::new(zeabur_catalog::catalogue().unwrap_or_default());
-    let tls = images::https::tls(settings.trusted_ca.as_deref());
-    let images = images(&tls);
+        resolver,
+        sign_in,
+        zeabur_proxy,
+        store_http,
+        images,
+        reach,
+        terminals,
+        used,
+        changes,
+        catalog,
+        s3_endpoint,
+        gateway_route,
+    } = options;
+    let tls = zeabur_http::tls(settings.trusted_ca.as_deref());
+    let images = images.unwrap_or_else(|| {
+        Arc::new(images::Inspector::connected(
+            reach,
+            &tls,
+            settings.trusted_ca.clone(),
+        ))
+    });
     let github = tls
         .as_ref()
         .ok()
-        .map(|tls| images::https::Https::new(reach, tls));
+        .map(|tls| zeabur_http::Https::new(reach, tls));
+    let catalog = catalog.map_or_else(
+        || {
+            tls.as_ref()
+                .map(|tls| {
+                    let fetch: Arc<dyn cluster::catalog::Fetch> =
+                        Arc::new(cluster::catalog::Https(zeabur_http::Https::new(reach, tls)));
+                    fetch
+                })
+                .map_err(Clone::clone)
+        },
+        Ok,
+    );
+    let cache = terminals.clone().zip(settings.namespace.clone());
+    let catalog = Arc::new(cluster::catalog::Catalog::new(
+        settings.catalog_url.clone(),
+        catalog,
+        cache,
+        settings.template_fetch,
+    ));
+    let trusted_ca = settings.trusted_ca.clone();
     let state = AppState {
         access,
-        catalogue,
-        template_idle,
+        catalog,
         plan_key,
         clock,
         terminal_idle,
@@ -655,16 +589,34 @@ fn build_with(
         tools: Arc::new(tools::Sessions::default()),
         sign_in,
         zeabur_proxy,
-        pusher: Arc::new(projects::oci_push::Pusher::new(reach, &tls)),
+        store_http,
+        pusher: Arc::new(projects::oci_push::Pusher::new(reach, &tls, trusted_ca)),
         store: Arc::new(cluster::object_store::Fetcher::new(images.reach(), &tls)),
+        gateways: Arc::new(cluster::s3::Gateways::new(
+            images.reach(),
+            &tls,
+            s3_endpoint,
+            gateway_route,
+        )),
         images,
         github,
-        releases: Arc::new(cluster::update::Releases::default()),
+        releases: Arc::new(cluster::upgrade::Releases::default()),
         terminals,
+        used,
+        changes,
     };
+    // The in-cluster server reads the catalog now, so the first request does not wait for it.
+    if state.terminals.is_some() && state.settings.namespace.is_some() {
+        let state = state.clone();
+        tokio::spawn(async move { cluster::catalog::current(&state).await });
+    }
     routes()
+        .method_not_allowed_fallback(handlers::method_not_allowed)
+        .route("/api", axum::routing::any(handlers::not_found))
         .route("/api/{*rest}", axum::routing::any(handlers::not_found))
-        .layer(axum::middleware::from_fn(cache::no_store))
+        .layer(axum::middleware::from_fn(cache::answer_headers))
+        .layer(axum::middleware::from_fn(timing::server_timing))
+        .layer(handlers::catch_panic())
         .with_state(state)
 }
 
@@ -673,4 +625,27 @@ fn build_with(
 #[must_use]
 pub fn openapi() -> utoipa::openapi::OpenApi {
     openapi_router().split_for_parts().1
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use utoipa::openapi::schema::{ObjectBuilder, Type};
+
+    use super::clashes;
+
+    #[test]
+    fn two_shapes_under_one_name_clash_and_one_shape_twice_does_not() {
+        let text = ObjectBuilder::new().schema_type(Type::String).build();
+        let number = ObjectBuilder::new().schema_type(Type::Number).build();
+        let found = vec![
+            ("a :: get", "Fit".to_owned(), text.clone().into()),
+            ("b :: plan", "Fit".to_owned(), number.into()),
+            ("a :: get", "Tool".to_owned(), text.clone().into()),
+            ("c :: get", "Tool".to_owned(), text.into()),
+        ];
+        assert_eq!(
+            clashes(found),
+            ["`Fit` has 2 shapes, reached from a::get and b::plan"]
+        );
+    }
 }

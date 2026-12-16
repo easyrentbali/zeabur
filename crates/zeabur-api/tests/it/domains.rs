@@ -1,23 +1,22 @@
 //! The domains new URLs are suggested under: the install's, a list chosen on the cluster page,
-//! and whether a wildcard record sends each to the cluster.
+//! and whether a wildcard record sends each to the cluster; and the records and kube-apiserver
+//! address the cluster's admin sets.
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::Arc;
 
     use axum::Router;
     use axum::http::StatusCode;
     use serde_json::{Value, json};
     use zeabur_api::Settings;
-    use zeabur_api::access::SingleCluster;
-    use zeabur_api::resolve::Fixed;
     use zeabur_api::settings::DomainSettings;
     use zeabur_kube::k8s_openapi::api::networking::v1::Ingress;
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{Identity, NamespaceObjects};
 
     use crate::common::send;
+    use crate::support::TestApi;
 
     fn cluster() -> MemoryCluster {
         let ingress: Ingress = serde_json::from_value(json!({
@@ -30,6 +29,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: vec![],
+                ..Identity::default()
             },
             objects: BTreeMap::from([(
                 "zeabur".to_owned(),
@@ -65,12 +65,15 @@ mod tests {
                 "*.198-51-100-9.sslip.io".to_owned(),
                 vec!["198.51.100.9".to_owned()],
             ),
+            (
+                "edge.example.net".to_owned(),
+                vec!["198.51.100.1".to_owned()],
+            ),
         ]);
-        zeabur_api::router_with_settings_and_resolver(
-            Arc::new(SingleCluster(Arc::new(cluster.clone()))),
-            settings,
-            Arc::new(Fixed(answers)),
-        )
+        TestApi::new(cluster)
+            .with_settings(settings)
+            .with_dns(answers)
+            .router()
     }
 
     async fn call(cluster: &MemoryCluster, method: &str, uri: &str, body: Option<&Value>) -> Value {
@@ -98,7 +101,10 @@ mod tests {
         let cluster = cluster();
         let setting = call(&cluster, "GET", "/api/v1/settings/domains", None).await;
         assert_eq!(setting["source"], "default");
-        assert_eq!(setting["target"], json!(["203.0.113.7"]));
+        assert_eq!(
+            setting["records"],
+            json!([{"type": "A", "value": "203.0.113.7"}])
+        );
         assert_eq!(
             states(&setting),
             [("apps.example.com".to_owned(), "pointsHere".to_owned())]
@@ -142,5 +148,89 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn records_the_admin_sets_replace_the_ingress_status_until_cleared() {
+        let cluster = cluster();
+        let records = json!([{"type": " cname ", "value": "edge.example.net"},
+                             {"type": "TXT", "value": "hello there"}]);
+        let setting = call(
+            &cluster,
+            "PUT",
+            "/api/v1/settings/public-addresses",
+            Some(&json!({"records": records, "apiServer": "https://k8s.example.com:6443"})),
+        )
+        .await;
+        assert_eq!(
+            setting["records"],
+            json!([{"type": "CNAME", "value": "edge.example.net"},
+                   {"type": "TXT", "value": "hello there"}])
+        );
+        assert_eq!(setting["apiServer"], "https://k8s.example.com:6443");
+        assert_eq!(setting["storedIn"]["name"], "zeabur-settings");
+
+        let domains = call(
+            &cluster,
+            "PUT",
+            "/api/v1/settings/domains",
+            Some(&json!({"suffixes": ["apps.example.com", "shop.example.com"]})),
+        )
+        .await;
+        assert_eq!(domains["records"], setting["records"]);
+        assert_eq!(
+            states(&domains),
+            [
+                ("apps.example.com".to_owned(), "elsewhere".to_owned()),
+                ("shop.example.com".to_owned(), "pointsHere".to_owned()),
+            ]
+        );
+
+        let cleared = call(
+            &cluster,
+            "PUT",
+            "/api/v1/settings/public-addresses",
+            Some(&json!({"records": [], "apiServer": null})),
+        )
+        .await;
+        assert_eq!(cleared["records"], json!([]));
+        assert!(cleared.get("apiServer").is_none());
+        let domains = call(&cluster, "GET", "/api/v1/settings/domains", None).await;
+        assert_eq!(
+            domains["records"],
+            json!([{"type": "A", "value": "203.0.113.7"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_values_and_people_without_rights_are_refused() {
+        let cluster = cluster();
+        for body in [
+            json!({"records": [{"type": "A", "value": "lb.example.com"}]}),
+            json!({"records": [{"type": "CNAME", "value": "203.0.113.7"}]}),
+            json!({"apiServer": "http://k8s.example.com:6443"}),
+        ] {
+            let (status, problem) = send(
+                &app(&cluster),
+                "PUT",
+                "/api/v1/settings/public-addresses",
+                Some(&body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {problem}");
+        }
+        cluster.update(|s| {
+            s.forbidden_namespaces.insert("zeabur".to_owned());
+        });
+        let setting = call(&cluster, "GET", "/api/v1/settings/public-addresses", None).await;
+        assert_eq!(setting["canChange"]["allowed"], false, "{setting}");
+        let (status, _) = send(
+            &app(&cluster),
+            "PUT",
+            "/api/v1/settings/public-addresses",
+            Some(&json!({"apiServer": "https://k8s.example.com:6443"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 }

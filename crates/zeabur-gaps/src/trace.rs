@@ -7,8 +7,10 @@
 //!    there is unknown, not failed: split-horizon DNS and resolvers that cannot reach the public
 //!    internet answer differently from the browsers that use the domain.
 //! 2. **Address.** One of those addresses is the route's: an Ingress's `status.loadBalancer`, where
-//!    its controller writes the address it serves on [k8s-ingress]. Other addresses are not a
-//!    failure: a CDN or proxy in front of the cluster answers with its own, so that is unknown.
+//!    its controller writes the address it serves on [k8s-ingress], or, when the cluster's admin
+//!    set the records a domain should have, one of theirs (an A or AAAA value, or an address a host
+//!    name value resolves to). Other addresses are not a failure: a CDN or proxy in front of the
+//!    cluster answers with its own, so that is unknown.
 //! 3. **Controller.** The controller of the Ingress's class has a ready replica (see
 //!    [`crate::incidents`]); an `ingressClassName` no IngressClass has fails.
 //! 4. **Certificate.** For a host listed under `spec.tls`: cert-manager's `Certificate` for its
@@ -39,17 +41,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use k8s_openapi::api::core::v1::Service as KubeService;
+use k8s_openapi::api::core::v1::{Service as KubeService, ServicePort};
 use k8s_openapi::api::networking::v1::{Ingress, IngressServiceBackend};
-use serde_json::Value;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::jiff::Timestamp;
+use serde::Deserialize;
 use zeabur_graph::Snapshot;
+use zeabur_model::http_route::{ConditionStatus, HttpRoute};
+use zeabur_model::readiness::{self, Condition, GenericStatus};
 use zeabur_model::{
-    AddressKind, CertificateCheck, CertificateState, Diagnosis, DiagnosisKind, DnsState,
-    DomainCheck, Health, Hop, HopStatus, HopStep, HttpRoute, Message, Origin, RouteTrace, Service,
+    AddressKind, CertificateCheck, Diagnosis, DiagnosisGroup, DiagnosisKind, DnsRecord, DnsState,
+    DomainCheck, DomainSetup, Evidence, Health, Hop, HopStatus, HopStep, HttpRouteExt, Message,
+    ObjectReference, RouteTrace, Service, is_sslip, reads_as_address,
 };
 
-use crate::diagnose::fault::fault;
-use crate::diagnose::traffic::{declared, describe, target_matches, target_of};
+use crate::diagnose::fault::{consequence, fault, remedy};
+use crate::diagnose::traffic::{declared, describe, sidecar_port, target_matches, target_of};
 use crate::{Component, ComponentKind, IngressClassFact};
 
 /// What looking up a name gave.
@@ -67,7 +74,7 @@ pub enum Resolved {
 #[derive(Debug, Clone, Copy)]
 pub enum Certificates<'a> {
     /// Listed.
-    Listed(&'a [Value]),
+    Listed(&'a [Certificate]),
     /// cert-manager is not installed.
     NotInstalled,
     /// The person may not list them.
@@ -80,7 +87,7 @@ pub struct TraceInput<'a> {
     /// The namespace as read.
     pub snapshot: &'a Snapshot,
     /// Its `HTTPRoutes`.
-    pub http_routes: &'a [Value],
+    pub http_routes: &'a [HttpRoute],
     /// The `IngressClasses`; `None` when they could not be listed.
     pub classes: Option<&'a [IngressClassFact]>,
     /// The cluster's components; `None` when their workloads could not be listed.
@@ -88,21 +95,28 @@ pub struct TraceInput<'a> {
     /// The namespace's Certificates.
     pub certificates: Certificates<'a>,
     /// The namespace's ACME `Challenges`; empty when none is under way or they were not read.
-    pub challenges: &'a [Value],
+    pub challenges: &'a [Challenge],
     /// The names looked up, by name.
     pub resolved: &'a BTreeMap<String, Resolved>,
+    /// The records the cluster's admin set for every domain; empty: they come from the Ingresses'
+    /// status.
+    pub public_records: &'a [DnsRecord],
     /// Whether the Services could be listed.
     pub services_readable: bool,
     /// Whether the Secrets could be listed.
     pub secrets_readable: bool,
 }
 
-/// The names a trace of `service` looks up: its domains, and the hostnames its Ingresses' status
-/// names as their address.
+/// The names a trace of `service` looks up: its domains, and the host names its records point
+/// to (the admin's, else its Ingresses' status).
 #[must_use]
 pub fn names_to_resolve(input: &TraceInput<'_>, service: &Service) -> Vec<String> {
     let targets = targets(service);
-    let mut out = BTreeSet::new();
+    let mut out: BTreeSet<String> = input
+        .public_records
+        .iter()
+        .filter_map(DnsRecord::host)
+        .collect();
     for ingress in &input.snapshot.ingresses {
         let routes = ingress_routes(ingress, &targets);
         if routes.is_empty() {
@@ -114,19 +128,22 @@ pub fn names_to_resolve(input: &TraceInput<'_>, service: &Service) -> Vec<String
                 .filter_map(|r| r.host)
                 .filter(|h| !h.contains('*')),
         );
-        out.extend(
-            entry(input, ingress)
-                .into_iter()
-                .filter(|a| a.parse::<std::net::IpAddr>().is_err()),
-        );
+        if input.public_records.is_empty() {
+            out.extend(
+                entry(input, ingress)
+                    .into_iter()
+                    .filter(|a| a.parse::<std::net::IpAddr>().is_err()),
+            );
+        }
     }
-    for route in http_routes(input.http_routes) {
+    for route in input.http_routes {
         if route.local_services().any(|s| targets.contains(s)) {
             out.extend(
                 route
                     .spec
                     .hostnames
                     .iter()
+                    .flatten()
                     .filter(|h| !h.contains('*'))
                     .cloned(),
             );
@@ -143,13 +160,6 @@ fn targets(service: &Service) -> BTreeSet<&str> {
         .iter()
         .map(String::as_str)
         .chain([service.workload.name.as_str()])
-        .collect()
-}
-
-fn http_routes(values: &[Value]) -> Vec<HttpRoute> {
-    values
-        .iter()
-        .filter_map(|v| serde_json::from_value(v.clone()).ok())
         .collect()
 }
 
@@ -233,25 +243,67 @@ fn entry(input: &TraceInput<'_>, ingress: &Ingress) -> Vec<String> {
         return own;
     }
     let class = class_of(ingress);
-    let mut out = BTreeSet::new();
-    for other in &input.snapshot.ingresses {
-        if class_of(other) == class {
-            out.extend(load_balancer(other));
-        }
-    }
+    let out: BTreeSet<String> = input
+        .snapshot
+        .ingresses
+        .iter()
+        .filter(|other| class_of(other) == class)
+        .flat_map(load_balancer)
+        .collect();
     out.into_iter().collect()
 }
 
-/// The addresses the namespace's Ingresses are served on, for a domain not added yet.
+/// The records a domain not added yet should have: `public` when the cluster's admin set them,
+/// else made from the addresses the namespace's Ingresses are served on.
 #[must_use]
-pub fn ingress_addresses(snapshot: &Snapshot) -> Vec<String> {
-    snapshot
+pub fn ingress_records(snapshot: &Snapshot, public: &[DnsRecord]) -> Vec<DnsRecord> {
+    if !public.is_empty() {
+        return public.to_vec();
+    }
+    let addresses: Vec<String> = snapshot
         .ingresses
         .iter()
         .flat_map(load_balancer)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .collect()
+        .collect();
+    DnsRecord::for_addresses(&addresses)
+}
+
+/// The addresses that are the cluster's for a domain of `ingress`, and the values they come
+/// from: the admin's records when set, else the Ingress's status ([`entry`]).
+fn expected(input: &TraceInput<'_>, ingress: &Ingress) -> (BTreeSet<String>, Vec<String>) {
+    if input.public_records.is_empty() {
+        let values = entry(input, ingress);
+        (wanted(input, &values), values)
+    } else {
+        let values: Vec<String> = input
+            .public_records
+            .iter()
+            .map(|r| r.value.clone())
+            .collect();
+        (
+            public_addresses(input.public_records, input.resolved),
+            values,
+        )
+    }
+}
+
+/// The addresses of `records`: their A and AAAA values, and the addresses their host name
+/// values resolved to.
+#[must_use]
+pub fn public_addresses(
+    records: &[DnsRecord],
+    resolved: &BTreeMap<String, Resolved>,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for record in records {
+        out.extend(record.address());
+        if let Some(Resolved::Addresses(more)) = record.host().and_then(|h| resolved.get(&h)) {
+            out.extend(more.iter().cloned());
+        }
+    }
+    out
 }
 
 /// `target` and the addresses its hostnames resolved to: any of them is the cluster's.
@@ -276,20 +328,31 @@ fn domain_check(
     if host.contains('*') {
         return None;
     }
-    let target = entry(input, ingress);
-    let (dns, resolved) = dns_state(input, host, &target);
+    let records = if input.public_records.is_empty() {
+        DnsRecord::for_addresses(&entry(input, ingress))
+    } else {
+        input.public_records.to_vec()
+    };
+    let (wanted, _) = expected(input, ingress);
+    let (dns, resolved) = dns_state(input, host, &wanted);
     Some(DomainCheck {
-        target,
+        records,
         dns,
         resolved,
         certificate: certificate.cloned(),
+        setup: DomainSetup::of(dns, certificate.map(|c| c.health)),
+        shared: is_sslip(host),
+        read_as_address: reads_as_address(host),
     })
 }
 
-fn dns_state(input: &TraceInput<'_>, host: &str, target: &[String]) -> (DnsState, Vec<String>) {
+fn dns_state(
+    input: &TraceInput<'_>,
+    host: &str,
+    wanted: &BTreeSet<String>,
+) -> (DnsState, Vec<String>) {
     match input.resolved.get(host) {
         Some(Resolved::Addresses(addresses)) if !addresses.is_empty() => {
-            let wanted = wanted(input, target);
             let state = if wanted.is_empty() {
                 DnsState::Unknown
             } else if addresses.iter().any(|a| wanted.contains(a)) {
@@ -332,7 +395,7 @@ trait HopExt {
     fn with(self, name: &str, value: impl Into<String>) -> Self;
     fn expected(self, value: impl Into<String>) -> Self;
     fn saw(self, value: impl Into<String>) -> Self;
-    fn evidence(self, origin: Origin) -> Self;
+    fn evidence(self, origin: impl Into<Evidence>) -> Self;
 }
 
 impl HopExt for Hop {
@@ -348,8 +411,8 @@ impl HopExt for Hop {
         self.saw = Some(value.into());
         self
     }
-    fn evidence(mut self, origin: Origin) -> Self {
-        self.evidence.push(origin);
+    fn evidence(mut self, origin: impl Into<Evidence>) -> Self {
+        self.evidence.push(origin.into());
         self
     }
 }
@@ -380,7 +443,7 @@ pub fn trace(input: &TraceInput<'_>, service: &Service) -> Vec<RouteTrace> {
                     .with("route", name)
                     .saw(lb.join(", "))
             });
-            let origin = Origin::field("Ingress", name, route.field.clone());
+            let origin = ObjectReference::field("Ingress", name, route.field.clone());
             let port = route.backend.port.as_ref().map(|p| {
                 p.number
                     .map_or_else(|| p.name.clone().unwrap_or_default(), |n| n.to_string())
@@ -396,14 +459,14 @@ pub fn trace(input: &TraceInput<'_>, service: &Service) -> Vec<RouteTrace> {
             let mut trace = finish(
                 AddressKind::Domain,
                 host.unwrap_or_else(|| "*".to_owned()),
-                Origin::object("Ingress", name),
+                ObjectReference::object("Ingress", name),
                 hops,
             );
             trace.domain = domain;
             out.push(trace);
         }
     }
-    for route in http_routes(input.http_routes) {
+    for route in input.http_routes {
         let backends: BTreeSet<&str> = route
             .local_services()
             .filter(|s| targets.contains(s))
@@ -411,11 +474,12 @@ pub fn trace(input: &TraceInput<'_>, service: &Service) -> Vec<RouteTrace> {
         if backends.is_empty() {
             continue;
         }
-        let name = route.name().to_owned();
-        let hosts: Vec<Option<String>> = if route.spec.hostnames.is_empty() {
+        let name = route.route_name().to_owned();
+        let hostnames = route.spec.hostnames.as_deref().unwrap_or_default();
+        let hosts: Vec<Option<String>> = if hostnames.is_empty() {
             vec![None]
         } else {
-            route.spec.hostnames.iter().cloned().map(Some).collect()
+            hostnames.iter().cloned().map(Some).collect()
         };
         for host in hosts {
             for backend in &backends {
@@ -423,13 +487,13 @@ pub fn trace(input: &TraceInput<'_>, service: &Service) -> Vec<RouteTrace> {
                 if let Some(h) = host.as_deref() {
                     dns(input, h, &mut hops);
                 }
-                hops.push(accepted(&route));
-                let origin = Origin::field("HTTPRoute", &name, "spec.rules".to_owned());
+                hops.push(accepted(route));
+                let origin = ObjectReference::field("HTTPRoute", &name, "spec.rules".to_owned());
                 backend_hops(input, service, backend, None, &origin, &mut hops);
                 out.push(finish(
                     AddressKind::Domain,
                     host.clone().unwrap_or_else(|| "*".to_owned()),
-                    Origin::object("HTTPRoute", &name),
+                    ObjectReference::object("HTTPRoute", &name),
                     hops,
                 ));
             }
@@ -437,7 +501,7 @@ pub fn trace(input: &TraceInput<'_>, service: &Service) -> Vec<RouteTrace> {
     }
     for endpoint in &service.endpoint_names {
         let mut hops = Vec::new();
-        let origin = Origin::object("Service", endpoint);
+        let origin = ObjectReference::object("Service", endpoint);
         backend_hops(input, service, endpoint, None, &origin, &mut hops);
         out.push(finish(
             AddressKind::Private,
@@ -449,7 +513,7 @@ pub fn trace(input: &TraceInput<'_>, service: &Service) -> Vec<RouteTrace> {
     out
 }
 
-fn finish(kind: AddressKind, address: String, via: Origin, hops: Vec<Hop>) -> RouteTrace {
+fn finish(kind: AddressKind, address: String, via: ObjectReference, hops: Vec<Hop>) -> RouteTrace {
     let status = if hops.iter().any(|h| h.status == HopStatus::Failed) {
         HopStatus::Failed
     } else if hops.iter().any(|h| h.status == HopStatus::Unknown) {
@@ -496,8 +560,14 @@ fn dns(input: &TraceInput<'_>, host: &str, hops: &mut Vec<Hop>) -> Option<Vec<St
 
 fn address(input: &TraceInput<'_>, ingress: &Ingress, resolved: Option<&[String]>) -> Hop {
     let name = ingress.metadata.name.as_deref().unwrap_or_default();
-    let lb = load_balancer(ingress);
-    let evidence = Origin::field("Ingress", name, "status.loadBalancer.ingress".to_owned());
+    let (wanted, lb) = if input.public_records.is_empty() {
+        let lb = load_balancer(ingress);
+        (wanted(input, &lb), lb)
+    } else {
+        expected(input, ingress)
+    };
+    let evidence =
+        ObjectReference::field("Ingress", name, "status.loadBalancer.ingress".to_owned());
     if lb.is_empty() {
         return hop(HopStep::Address, HopStatus::Unknown, "noStatus")
             .with("route", name)
@@ -509,7 +579,6 @@ fn address(input: &TraceInput<'_>, ingress: &Ingress, resolved: Option<&[String]
             .expected(lb.join(", "))
             .evidence(evidence);
     };
-    let wanted = wanted(input, &lb);
     let base = |status, variant| {
         hop(HopStep::Address, status, variant)
             .with("route", name)
@@ -527,7 +596,7 @@ fn address(input: &TraceInput<'_>, ingress: &Ingress, resolved: Option<&[String]
 fn controller(input: &TraceInput<'_>, ingress: &Ingress) -> Hop {
     let name = ingress.metadata.name.as_deref().unwrap_or_default();
     let class = class_of(ingress);
-    let evidence = Origin::field("Ingress", name, "spec.ingressClassName".to_owned());
+    let evidence = ObjectReference::field("Ingress", name, "spec.ingressClassName".to_owned());
     let controller_name = match (&class, input.classes) {
         (_, None) => {
             return hop(HopStep::Controller, HopStatus::Unknown, "classesUnreadable")
@@ -600,42 +669,100 @@ fn controller(input: &TraceInput<'_>, ingress: &Ingress) -> Hop {
 
 const fn not_checked() -> CertificateCheck {
     CertificateCheck {
-        state: CertificateState::NotChecked,
+        health: Health::Idle,
         name: None,
+        readiness: None,
+        conditions: Vec::new(),
         reason: None,
         message: None,
         not_after: None,
+        rate_limited: false,
     }
 }
 
-fn condition<'a>(certificate: &'a Value, kind: &str) -> Option<&'a Value> {
-    certificate
-        .pointer("/status/conditions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|c| c.get("type").and_then(Value::as_str) == Some(kind))
+/// The fields of a cert-manager `cert-manager.io/v1` `Certificate` the trace reads. An object that
+/// does not read reads as the default: no Secret, no conditions.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Certificate {
+    metadata: ObjectMeta,
+    spec: CertificateSpec,
+    status: CertificateStatus,
 }
 
-fn text(value: Option<&Value>, key: &str) -> String {
-    value
-        .and_then(|v| v.get(key))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CertificateSpec {
+    secret_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CertificateStatus {
+    #[serde(flatten)]
+    generic: GenericStatus,
+    not_after: Option<String>,
+}
+
+/// The fields of a cert-manager `acme.cert-manager.io/v1` `Challenge` the trace reads. An object
+/// that does not read reads as the default: no DNS name, so no host.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Challenge {
+    spec: ChallengeSpec,
+    status: ChallengeStatus,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ChallengeSpec {
+    dns_name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct ChallengeStatus {
+    state: String,
+    reason: String,
+}
+
+impl Certificate {
+    /// Whether its `Ready` condition is `True`.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        status(self.condition("Ready")) == "True"
+    }
+
+    fn condition(&self, kind: &str) -> Option<&Condition> {
+        self.status
+            .generic
+            .conditions
+            .iter()
+            .find(|c| c.type_ == kind)
+    }
+}
+
+fn status(condition: Option<&Condition>) -> &str {
+    condition.map_or("", |c| c.status.as_str())
+}
+
+fn reason_and_message(condition: Option<&Condition>) -> (String, String) {
+    condition.map_or_else(Default::default, |c| {
+        (
+            c.reason.clone().unwrap_or_default(),
+            c.message.clone().unwrap_or_default(),
+        )
+    })
 }
 
 /// The ACME challenge cert-manager runs for `host`, if one is under way.
-fn challenge<'a>(input: &TraceInput<'a>, host: &str) -> Option<&'a Value> {
+fn challenge<'a>(input: &TraceInput<'a>, host: &str) -> Option<&'a Challenge> {
     input.challenges.iter().find(|c| {
-        c.pointer("/spec/dnsName")
-            .and_then(Value::as_str)
-            .is_some_and(|name| {
-                name == host
-                    || name
-                        .strip_prefix("*.")
-                        .is_some_and(|base| host.split_once('.').is_some_and(|(_, r)| r == base))
-            })
+        let name = c.spec.dns_name.as_str();
+        name == host
+            || name
+                .strip_prefix("*.")
+                .is_some_and(|base| host.split_once('.').is_some_and(|(_, r)| r == base))
     })
 }
 
@@ -676,7 +803,7 @@ fn certificate(
             )
             .with("host", host)
             .with("route", name)
-            .evidence(Origin::field("Ingress", name, field)),
+            .evidence(ObjectReference::field("Ingress", name, field)),
             not_checked(),
         ));
     };
@@ -689,43 +816,49 @@ fn certificate(
     if let Certificates::Listed(certificates) = input.certificates
         && let Some(certificate) = certificates
             .iter()
-            .find(|c| c.pointer("/spec/secretName").and_then(Value::as_str) == Some(secret))
+            .find(|c| c.spec.secret_name.as_deref() == Some(secret))
     {
-        let certificate_name = certificate
-            .pointer("/metadata/name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let ready = condition(certificate, "Ready");
-        let issuing = condition(certificate, "Issuing");
-        let origin = Origin::complete(
+        let certificate_name = certificate.metadata.name.as_deref().unwrap_or_default();
+        let ready = certificate.condition("Ready");
+        let issuing = certificate.condition("Issuing");
+        let origin = ObjectReference::complete(
             "cert-manager.io/v1",
             "Certificate",
             Some(&input.snapshot.namespace),
             certificate_name,
         )
         .with_field("status.conditions[type=Ready]".to_owned());
-        let not_after = certificate
-            .pointer("/status/notAfter")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let check = |state, reason: String, message: String| CertificateCheck {
-            state,
+        let not_after: Option<Timestamp> = certificate
+            .status
+            .not_after
+            .as_deref()
+            .and_then(|t| t.parse().ok());
+        let readiness =
+            readiness::generic(&certificate.metadata, &certificate.status.generic).readiness;
+        let check = |health, reason: String, message: String| CertificateCheck {
+            health,
             name: Some(certificate_name.to_owned()),
+            readiness: Some(readiness),
+            conditions: certificate.status.generic.conditions.clone(),
             reason: (!reason.is_empty()).then_some(reason),
+            rate_limited: health == Health::Fail && CertificateCheck::says_rate_limited(&message),
             message: (!message.is_empty()).then_some(message),
-            not_after: not_after.clone(),
+            not_after,
         };
         let challenge = challenge(input, host);
-        let challenge_state = text(challenge.and_then(|c| c.get("status")), "state");
-        let challenge_reason = text(challenge.and_then(|c| c.get("status")), "reason");
+        let challenged = challenge.is_some();
+        let ChallengeStatus {
+            state: challenge_state,
+            reason: challenge_reason,
+        } = challenge.cloned().unwrap_or_default().status;
         let challenge_failed = matches!(challenge_state.as_str(), "invalid" | "errored");
-        let issuing_now = text(issuing, "status") == "True";
-        let (hop, check) = if text(ready, "status") == "True" {
+        let issuing_now = status(issuing) == "True";
+        let (hop, check) = if status(ready) == "True" {
             (
                 base(HopStatus::Ok, "ok")
-                    .with("until", not_after.clone().unwrap_or_default())
+                    .with("until", not_after.map_or_default(|t| t.to_string()))
                     .saw("True"),
-                check(CertificateState::Ready, String::new(), String::new()),
+                check(Health::Ok, String::new(), String::new()),
             )
         } else if issuing_now && challenge_failed {
             (
@@ -734,43 +867,40 @@ fn certificate(
                     .with("reason", &challenge_state)
                     .expected("True")
                     .saw(format!("{challenge_state}: {challenge_reason}")),
-                check(CertificateState::Failed, challenge_state, challenge_reason),
+                check(Health::Fail, challenge_state, challenge_reason),
             )
         } else if issuing_now {
-            let (reason, message) = if challenge.is_some() {
+            let (reason, message) = if challenged {
                 (challenge_state, challenge_reason)
             } else {
-                (text(issuing, "reason"), text(issuing, "message"))
+                reason_and_message(issuing)
             };
             (
                 base(HopStatus::Unknown, "issuing").with("certificate", certificate_name),
-                check(CertificateState::Issuing, reason, message),
+                check(Health::Progress, reason, message),
             )
-        } else if text(ready, "status") == "False" {
-            let source = if text(issuing, "status") == "False" {
+        } else if status(ready) == "False" {
+            let source = if status(issuing) == "False" {
                 issuing
             } else {
                 ready
             };
-            let (reason, message) = (text(source, "reason"), text(source, "message"));
+            let (reason, message) = reason_and_message(source);
             (
                 base(HopStatus::Failed, "notReady")
                     .with("certificate", certificate_name)
                     .with("reason", &reason)
                     .expected("True")
                     .saw(format!("False: {message}")),
-                check(CertificateState::Failed, reason, message),
+                check(Health::Fail, reason, message),
             )
         } else {
             (
                 base(HopStatus::Unknown, "pending").with("certificate", certificate_name),
-                check(CertificateState::Issuing, String::new(), String::new()),
+                check(Health::Progress, String::new(), String::new()),
             )
         };
-        return Some((
-            hop.evidence(origin.with_value(text(ready, "status"))),
-            check,
-        ));
+        return Some((hop.evidence(origin.with_value(status(ready))), check));
     }
     if !input.secrets_readable {
         return Some((base(HopStatus::Unknown, "unreadable"), not_checked()));
@@ -782,41 +912,45 @@ fn certificate(
         .any(|s| s.metadata.name.as_deref() == Some(secret));
     Some(if present {
         (
-            base(HopStatus::Unknown, "notChecked").evidence(Origin::object("Secret", secret)),
+            base(HopStatus::Unknown, "notChecked")
+                .evidence(ObjectReference::object("Secret", secret)),
             not_checked(),
         )
     } else {
         (
             base(HopStatus::Unknown, "secretMissing")
                 .expected(secret)
-                .evidence(Origin::field("Ingress", name, field)),
+                .evidence(ObjectReference::field("Ingress", name, field)),
             not_checked(),
         )
     })
 }
 
 fn accepted(route: &HttpRoute) -> Hop {
-    let name = route.name();
-    let evidence = Origin::field("HTTPRoute", name, "status.parents".to_owned());
+    let name = route.route_name();
+    let evidence = ObjectReference::field("HTTPRoute", name, "status.parents".to_owned());
     let conditions: Vec<_> = route
         .gateway_parent_statuses()
-        .flat_map(|p| &p.conditions)
+        .flat_map(|p| p.conditions.iter().flatten())
         .collect();
     if let Some(refused) = conditions
         .iter()
-        .find(|c| matches!(c.type_.as_str(), "Accepted" | "ResolvedRefs") && c.status == "False")
+        .find(|c| c.refuses(&["Accepted", "ResolvedRefs"]))
     {
         return hop(HopStep::Route, HopStatus::Failed, "notAccepted")
             .with("route", name)
-            .with("condition", &refused.type_)
-            .with("reason", &refused.reason)
+            .with("condition", refused.r#type.as_str())
+            .with("reason", refused.reason.as_deref().unwrap_or_default())
             .expected("True")
-            .saw(format!("False: {}", refused.message))
+            .saw(format!(
+                "False: {}",
+                refused.message.as_deref().unwrap_or_default()
+            ))
             .evidence(evidence);
     }
     if conditions
         .iter()
-        .any(|c| c.type_ == "Accepted" && c.status == "True")
+        .any(|c| c.is("Accepted", ConditionStatus::True))
     {
         hop(HopStep::Route, HopStatus::Ok, "accepted").with("route", name)
     } else {
@@ -841,7 +975,7 @@ fn backend_hops(
     service: &Service,
     backend: &str,
     port: Option<&str>,
-    via: &Origin,
+    via: &ObjectReference,
     hops: &mut Vec<Hop>,
 ) {
     let base = |status, variant| {
@@ -857,7 +991,7 @@ fn backend_hops(
         .flatten()
         .collect();
     let selects = service.endpoint_names.iter().any(|n| n == backend);
-    let chosen: Vec<zeabur_model::Port> = if !input.services_readable {
+    let chosen: Vec<_> = if !input.services_readable {
         hops.push(base(HopStatus::Unknown, "unreadable"));
         Vec::new()
     } else if object.is_none() {
@@ -888,7 +1022,7 @@ fn backend_hops(
         Vec::new()
     } else if !selects {
         hops.push(
-            base(HopStatus::Failed, "selectsOther").evidence(Origin::field(
+            base(HopStatus::Failed, "selectsOther").evidence(ObjectReference::field(
                 "Service",
                 backend,
                 "spec.selector".to_owned(),
@@ -896,11 +1030,12 @@ fn backend_hops(
         );
         Vec::new()
     } else {
-        hops.push(base(HopStatus::Ok, "ok").evidence(Origin::object("Service", backend)));
+        hops.push(base(HopStatus::Ok, "ok").evidence(ObjectReference::object("Service", backend)));
         object
             .map_or_else(Vec::new, |o| zeabur_graph::endpoint(o).ports)
             .into_iter()
-            .filter(|p| {
+            .zip(ports)
+            .filter(|(p, _)| {
                 port.is_none_or(|wanted| {
                     p.port.to_string() == wanted || p.name.as_deref() == Some(wanted)
                 })
@@ -915,7 +1050,7 @@ fn target_port(
     input: &TraceInput<'_>,
     service: &Service,
     backend: &str,
-    chosen: &[zeabur_model::Port],
+    chosen: &[(zeabur_model::Port, &ServicePort)],
 ) -> Hop {
     let workload = zeabur_graph::workloads(input.snapshot)
         .into_iter()
@@ -927,8 +1062,18 @@ fn target_port(
         return hop(HopStep::TargetPort, HopStatus::Unknown, "notReached")
             .with("endpoint", backend);
     }
-    let declared = declared(workload);
-    for port in chosen {
+    let mut declared = declared(workload);
+    let mut sidecars = Vec::new();
+    let mut undeclared = false;
+    for (port, raw) in chosen {
+        if let Some(sidecar) = sidecar_port(workload, raw) {
+            if !sidecars.contains(&sidecar) {
+                sidecars.push(sidecar);
+            }
+            continue;
+        }
+        // A numeric target with no application port declarations can still have a listener.
+        undeclared |= declared.is_empty();
         let target = target_of(port);
         if !target_matches(&target, &declared) {
             return hop(HopStep::TargetPort, HopStatus::Failed, "mismatch")
@@ -940,12 +1085,13 @@ fn target_port(
                 .evidence(port.origin.clone());
         }
     }
-    let targets: Vec<String> = chosen.iter().map(target_of).collect();
-    if declared.is_empty() {
+    let targets: Vec<String> = chosen.iter().map(|(p, _)| target_of(p)).collect();
+    if undeclared {
         return hop(HopStep::TargetPort, HopStatus::Unknown, "undeclared")
             .with("endpoint", backend)
             .saw(targets.join(", "));
     }
+    declared.extend(sidecars);
     hop(HopStep::TargetPort, HopStatus::Ok, "ok")
         .with("endpoint", backend)
         .expected(describe(&declared))
@@ -1000,18 +1146,23 @@ pub fn diagnoses(traces: &[RouteTrace], service: &Service) -> Vec<Diagnosis> {
         if out.iter().any(|d| d.cause == cause) {
             continue;
         }
+        let fix = sentence("fix");
         out.push(Diagnosis {
             kind: DiagnosisKind::Unreachable,
             container: String::new(),
             pods: Vec::new(),
             fault: fault(DiagnosisKind::Unreachable, &cause),
+            remedy: remedy(DiagnosisKind::Unreachable, &cause, &fix),
+            consequence: consequence(DiagnosisKind::Unreachable, &cause),
+            group: DiagnosisGroup::of(DiagnosisKind::Unreachable, &cause),
             cause,
             why: sentence("why"),
-            fix: sentence("fix"),
+            fix,
             evidence: hop.evidence.clone(),
-            last_seen: None,
+            last_seen_at: None,
             incident: (variant == "controllerDown")
-                .then(|| "incidents/component/ingress-controller".to_owned()),
+                .then(|| "incidents/component/ingress".to_owned()),
+            refused_port: None,
         });
     }
     out

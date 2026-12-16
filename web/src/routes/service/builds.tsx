@@ -13,8 +13,10 @@ import { toProblem } from "@/api/client"
 import { cn } from "@/lib/utils"
 import * as zeabur from "@/api/zeabur"
 import { buildsQuery, capabilitiesQuery, logsQuery } from "@/api/queries"
+import { useGitRepository } from "@/components/add/git-repository"
+import { RunPhases } from "@/components/build-phases"
 import { Ago, CopyButton, Segmented } from "@/components/bits"
-import { InstallAlert } from "@/components/lazy-installer-sheet"
+import { InstallAlert } from "@/components/install-alert"
 import { LoadingRows } from "@/components/page"
 import { GateTip, useHereGate } from "@/components/gate"
 import { usePlanner } from "@/components/plan/planner"
@@ -50,32 +52,30 @@ import { formatAgo } from "@/lib/format"
 import {
   branchOf,
   buildProblem,
-  building,
   builtContainers,
   durationOf,
-  KEEL_WEBHOOK,
-  keelPolicy,
+  foreignPolicy,
+  takesNewBuilds,
+  newBuildsUpdate,
   reasonKey,
-  refusedCredentials,
   runsLatest,
+  runFinished,
   runsOf,
-  runTone,
   shortSha,
   type Build,
   type BuildRun,
   type Builds,
   type Built,
+  notReadyMessage,
 } from "@/model/builds"
-import { deployKeyPage, parseRepository } from "@/model/git-service"
-import { needed } from "@/model/installer"
+import { missingKeel } from "@/model/git-service"
 import { imageTag, isTask, type Service } from "@/model/service"
 
 /** The service's builds, when a Zeabur Builder `Build` makes one of its images. */
 export function useServiceBuilds(project: string, service: Service) {
   const builds = useQuery({
     ...buildsQuery(project),
-    refetchInterval: (query) =>
-      query.state.data && building(query.state.data, Date.now()) ? 5_000 : 30_000,
+    refetchInterval: (query) => (query.state.data?.building ? 5_000 : 30_000),
   })
   const built = builds.data ? builtContainers(service, builds.data.builds) : []
   return { builds, built }
@@ -84,7 +84,8 @@ export function useServiceBuilds(project: string, service: Service) {
 export function BuildsTab({ project, service }: { project: string; service: Service }) {
   const t = useT()
   const { builds, built } = useServiceBuilds(project, service)
-  const planner = usePlanner(project)
+  // The Builds tab is not part of the service draft, so its switch plans at once.
+  const planner = usePlanner(project, undefined, true)
   if (builds.isPending) return <LoadingRows label={t("common.loading")} rows={4} />
   if (builds.isError) return <Problem error={builds.error} />
   if (built.length === 0)
@@ -162,10 +163,22 @@ function BuildView({
         onDeploy={deploy}
         onRebuild={rebuild}
       />
+      {build.builder === "agent" ? (
+        <>
+          <AgentPlan build={build} runs={runs} />
+          <FreshPlan build={build} plan={plan} />
+        </>
+      ) : null}
       {isTask(service.kind) ? null : (
-        <AutoUpdate service={service} build={build} data={data} managed={managed} plan={plan} />
+        <AutoUpdate
+          service={service}
+          build={build}
+          keelWebhook={data.keelWebhook}
+          managed={managed}
+          plan={plan}
+        />
       )}
-      <History project={project} runs={runs} />
+      <History project={project} runs={runs} build={build} />
     </>
   )
 }
@@ -212,7 +225,24 @@ function phaseWord(t: ReturnType<typeof useT>, run?: BuildRun) {
   return key ? t(key) : t("builds.word.none")
 }
 
-const tones = { ok: "ok", fail: "fail", progress: "progress", neutral: "idle" } as const
+/** Where the Git host takes a deploy key for the repository, when Zeabur knows. */
+function DeployKeyPageLink({ url }: { url: string }) {
+  const t = useT()
+  const { repo } = useGitRepository(url)
+  const page = repo?.deployKeyPage
+  if (!repo || !page) return null
+  return (
+    <a
+      href={page}
+      target="_blank"
+      rel="noreferrer"
+      className="inline-flex items-center gap-1 self-start text-sm text-foreground hover:underline"
+    >
+      {t("add.deployKeyOpen", repo.host === "github.com" ? "GitHub" : "GitLab")}
+      <ArrowSquareOutIcon aria-hidden="true" className="size-3.5" />
+    </a>
+  )
+}
 
 /** What to do when the Git host refuses the Build's credentials; for a deploy key, the key to add
  * again, read from its Secret only when asked. */
@@ -227,13 +257,11 @@ function Refused({
 }) {
   const t = useT()
   const show = useMutation({
-    mutationFn: async () => await zeabur.revealDeployKey(project, build.credentials ?? ""),
+    mutationFn: async () => await zeabur.revealDeployKey(project, build.name),
   })
-  const repo = parseRepository(build.gitUrl ?? "")
-  const keyPage = repo ? deployKeyPage(repo) : undefined
   return (
     <div className="mt-1 flex max-w-prose flex-col gap-2">
-      <p className="text-sm text-fail-strong">{t(`builds.refused.${kind}`)}</p>
+      <p className="text-sm text-fail-strong">{t(`builds.rejected.${kind}`)}</p>
       {kind === "deployKey" ? (
         show.data ? (
           <FormField label={t("add.deployKeyPublic")}>
@@ -251,19 +279,9 @@ function Refused({
           </Button>
         )
       ) : null}
-      {kind === "deployKey" && keyPage && repo ? (
-        <a
-          href={keyPage}
-          target="_blank"
-          rel="noreferrer"
-          className="inline-flex items-center gap-1 self-start text-sm text-foreground hover:underline"
-        >
-          {t("add.deployKeyOpen", repo.host === "github.com" ? "GitHub" : "GitLab")}
-          <ArrowSquareOutIcon aria-hidden="true" className="size-3.5" />
-        </a>
-      ) : null}
+      {kind === "deployKey" ? <DeployKeyPageLink url={build.gitUrl ?? ""} /> : null}
       {show.isError ? (
-        <Alert variant="destructive">
+        <Alert variant="destructive" role="alert">
           <AlertDescription>{toProblem(show.error).detail}</AlertDescription>
         </Alert>
       ) : null}
@@ -294,13 +312,12 @@ function Summary({
   const { locale } = useI18n()
   const { build, image } = built
   const current = runsLatest(image, build)
-  const since = latest?.started ?? latest?.created
+  const since = latest?.startedAt ?? latest?.createdAt
   const problem = buildProblem(build, latest)
   const branch = branchOf(build)
   const failedRun = !problem && latest?.phase === "Failed" ? latest : undefined
-  const failure =
-    problem?.message ?? (build.ready === "False" && !failedRun ? build.message : undefined)
-  const refused = refusedCredentials(build, latest)
+  const failure = problem?.message ?? (failedRun ? undefined : notReadyMessage(build))
+  const refused = build.rejectedCredentials
   const waiting = build.awaitingUpload && !build.latestImage
   return (
     <SummaryCard aria-label={t("builds.status", build.name)}>
@@ -396,7 +413,7 @@ function SummaryActions({
 
 function summaryTone(problem: ReturnType<typeof buildProblem>, latest?: BuildRun) {
   if (problem) return problem.lasting ? "fail" : "progress"
-  return latest ? tones[runTone(latest)] : "idle"
+  return latest ? latest.health : "idle"
 }
 
 function Failure({
@@ -491,7 +508,8 @@ function OutOfMemory() {
 /** Why a run failed in a sentence, with the builder's own message behind Details. */
 function FailedRun({ run }: { run: BuildRun }) {
   const t = useT()
-  const [open, setOpen] = useState(false)
+  // The sentence for a build engine that did not start points at the message for the cause.
+  const [open, setOpen] = useState(run.reason === "BuildkitdNotStarted")
   return (
     <div className="mt-1 flex max-w-prose flex-col items-start gap-1">
       {run.reason === "OutOfMemory" ? (
@@ -582,23 +600,22 @@ function SourceFact({ build, branch }: { build: Build; branch: string | undefine
 function AutoUpdate({
   service,
   build,
-  data,
+  keelWebhook,
   managed,
   plan,
 }: {
   service: Service
   build: Build
-  data: Builds
+  keelWebhook: string
   managed?: string
   plan: Plan
 }) {
   const t = useT()
   const toggleGate = useHereGate("changeServices")
   const capabilities = useQuery({ ...capabilitiesQuery, retry: false })
-  const keel = capabilities.data?.items.find((c) => c.name === "image-updates")
-  const missing = keel !== undefined && !keel.existing
-  const policy = keelPolicy(data, service)
-  const on = policy !== undefined
+  const missing = missingKeel(capabilities.data?.items)
+  const on = takesNewBuilds(service)
+  const policy = foreignPolicy(service)
   const toggle = (enabled: boolean) =>
     plan({
       title: t(enabled ? "title.autoUpdateOn" : "title.autoUpdateOff", service.name),
@@ -606,16 +623,14 @@ function AutoUpdate({
         {
           op: "autoUpdate",
           workload: { kind: service.kind, name: service.name },
-          enabled,
-          build: enabled ? build.name : undefined,
-          webhook: enabled ? (build.keelWebhooks[0] ?? KEEL_WEBHOOK) : undefined,
+          update: newBuildsUpdate(build, enabled, keelWebhook),
         },
       ],
     })
   const control = (
     <Switch
       checked={on}
-      disabled={!!managed || (missing && !on)}
+      disabled={!!managed || (!!missing && !on)}
       onCheckedChange={toggle}
       aria-labelledby={`auto-update-${build.name}`}
     />
@@ -628,9 +643,7 @@ function AutoUpdate({
             {t("builds.autoUpdate")}
           </h2>
           <p className="text-sm text-secondary">
-            {policy && policy !== "force"
-              ? t("builds.autoUpdatePolicy", policy)
-              : t("builds.autoUpdateHint")}
+            {policy ? t("builds.autoUpdatePolicy", policy) : t("builds.autoUpdateHint")}
           </p>
         </div>
         {managed ? (
@@ -642,11 +655,119 @@ function AutoUpdate({
         )}
       </div>
       {missing ? (
-        <InstallAlert
-          variant="info"
-          text={t("builds.keelMissing")}
-          components={[needed("image-updates", capabilities.data?.items)]}
+        missing.install ? (
+          <InstallAlert
+            variant="info"
+            text={t("builds.keelMissing")}
+            components={[missing.install]}
+          />
+        ) : (
+          <Alert variant="info">
+            <AlertDescription>{t("builds.keelUnavailable")}</AlertDescription>
+          </Alert>
+        )
+      ) : null}
+    </section>
+  )
+}
+
+const dockerfileFrom = {
+  agent: "builds.agent.from.agent",
+  previous: "builds.agent.from.previous",
+  repository: "builds.agent.from.repository",
+} as const
+
+type PlanReport = NonNullable<BuildRun["plan"]>
+
+/** The facts of a plan that has them, as label and value. */
+function planFacts(t: ReturnType<typeof useT>, locale: string, report: PlanReport) {
+  const count = (n?: number) => (n ?? 0).toLocaleString(locale)
+  const tokens = t("builds.agent.tokenCount", count(report.inputTokens), count(report.outputTokens))
+  const facts: [string, string][] = [
+    [t("builds.agent.language"), [report.language, report.version].filter(Boolean).join(" ")],
+    [t("builds.agent.port"), report.port ? String(report.port) : ""],
+    [t("builds.agent.buildVariables"), (report.buildVariables ?? []).join(", ")],
+    [t("builds.agent.runtimeVariables"), (report.runtimeVariables ?? []).join(", ")],
+    [t("builds.agent.tokens"), report.modelCalled ? tokens : ""],
+  ]
+  return facts.filter(([, value]) => value)
+}
+
+/** Why the plan stopped, or where its Dockerfile came from. */
+function PlanOutcome({ report }: { report: PlanReport }) {
+  const t = useT()
+  const from = report.dockerfile
+  if (report.stopped) {
+    return (
+      <div className="flex flex-col gap-1">
+        <p className="text-sm font-medium">{t("builds.agent.stopped")}</p>
+        <p className="max-w-prose text-sm break-words text-fail-strong" lang="en" translate="no">
+          {report.detail ?? report.stopped}
+        </p>
+      </div>
+    )
+  }
+  if (!from || !(from in dockerfileFrom)) return null
+  return (
+    <p className="text-sm text-secondary">
+      {t(dockerfileFrom[from as keyof typeof dockerfileFrom])}
+    </p>
+  )
+}
+
+/** The switch that makes every build plan again. */
+function FreshPlan({ build, plan }: { build: Build; plan: Plan }) {
+  const t = useT()
+  const gate = useHereGate("build")
+  const toggle = (fresh: boolean) =>
+    plan({
+      title: t(fresh ? "title.freshPlanOn" : "title.freshPlanOff", build.name),
+      changes: [{ op: "buildOptions", build: build.name, freshPlan: fresh }],
+    })
+  return (
+    <section className="flex items-start gap-3">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <h2 id={`fresh-${build.name}`} className="text-sm font-medium">
+          {t("builds.agent.fresh")}
+        </h2>
+        <p className="text-sm text-secondary">{t("builds.agent.freshHint")}</p>
+      </div>
+      <GateTip gate={gate}>
+        <Switch
+          checked={!!build.freshPlan}
+          onCheckedChange={toggle}
+          aria-labelledby={`fresh-${build.name}`}
         />
+      </GateTip>
+    </section>
+  )
+}
+
+/** What the agent's newest plan did: where the Dockerfile came from, what the model found and the
+ * tokens it used. */
+function AgentPlan({ build, runs }: { build: Build; runs: BuildRun[] }) {
+  const t = useT()
+  const { locale } = useI18n()
+  const report = runs.find((r) => r.plan)?.plan
+  const facts = report ? planFacts(t, locale, report) : []
+  return (
+    <section aria-labelledby={`agent-${build.name}`} className="flex flex-col gap-3">
+      <SectionHeader id={`agent-${build.name}`} title={t("builds.agent.title")} />
+      {report ? (
+        <PlanOutcome report={report} />
+      ) : (
+        <p className="text-sm text-secondary">{t("builds.agent.none")}</p>
+      )}
+      {facts.length > 0 ? (
+        <SummaryCardFacts className="mt-0">
+          {facts.map(([label, value]) => (
+            <SummaryCardFact key={label} label={label}>
+              <span className="truncate font-mono" translate="no">
+                {value}
+              </span>
+            </SummaryCardFact>
+          ))}
+        </SummaryCardFacts>
       ) : null}
     </section>
   )
@@ -658,7 +779,7 @@ const triggers = {
   manual: "builds.trigger.manual",
 } as const
 
-function History({ project, runs }: { project: string; runs: BuildRun[] }) {
+function History({ project, runs, build }: { project: string; runs: BuildRun[]; build: Build }) {
   const t = useT()
   const [now] = useState(() => Date.now())
   if (runs.length === 0) return null
@@ -666,14 +787,14 @@ function History({ project, runs }: { project: string; runs: BuildRun[] }) {
     <section aria-labelledby="builds-history" className="flex flex-col gap-4">
       <SectionHeader id="builds-history" title={t("builds.history")} />
       <Timeline aria-labelledby="builds-history">
-        {runs.map((run) => {
+        {runs.map((run, i) => {
           const ms = durationOf(run, now)
           const trigger = run.trigger ? triggers[run.trigger as keyof typeof triggers] : undefined
           return (
             <TimelineItem
               key={run.name}
-              tone={runTone(run)}
-              time={<Ago iso={run.started ?? run.created} />}
+              tone={run.health}
+              time={<Ago iso={run.startedAt ?? run.createdAt} />}
               title={
                 <span className="flex flex-wrap items-baseline gap-x-2">
                   {phaseWord(t, run)}
@@ -694,7 +815,7 @@ function History({ project, runs }: { project: string; runs: BuildRun[] }) {
                   .join(t("common.sep")) || undefined
               }
             >
-              <RunLogs project={project} run={run} />
+              <RunRecord project={project} run={run} build={build} newest={i === 0} />
             </TimelineItem>
           )
         })}
@@ -703,35 +824,65 @@ function History({ project, runs }: { project: string; runs: BuildRun[] }) {
   )
 }
 
-function RunLogs({ project, run }: { project: string; run: BuildRun }) {
+/** A run's phases, with the raw log one click away while the pod is there. */
+function RunRecord({
+  project,
+  run,
+  build,
+  newest,
+}: {
+  project: string
+  run: BuildRun
+  build: Build
+  newest: boolean
+}) {
+  const failedPhase = run.phases.find((p) => p.state === "failed")
+  const rawLog = run.pod ? (
+    <RawLog project={project} pod={run.pod} containers={run.containers} />
+  ) : runFinished(run) ? (
+    <LogsGone message={failedPhase ? undefined : run.message} />
+  ) : null
+  return <RunPhases project={project} run={run} build={build} newest={newest} rawLog={rawLog} />
+}
+
+function RawLog({
+  project,
+  pod,
+  containers,
+}: {
+  project: string
+  pod: string
+  containers: string[]
+}) {
   const t = useT()
-  const [open, setOpen] = useState(false)
+  const [raw, setRaw] = useState(false)
   return (
-    <Collapsible open={open} onOpenChange={setOpen}>
-      <CollapsibleTrigger render={<Button variant="ghost" size="xs" className="-ml-2" />}>
-        {t(open ? "builds.hideLogs" : "builds.logs")}
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        {open ? (
-          run.pod ? (
-            <PodLogs project={project} pod={run.pod} containers={run.containers} />
-          ) : (
-            <p className="mt-2 text-sm text-secondary">
-              {run.message ? (
-                <span
-                  className="mb-2 block font-mono text-xs break-words whitespace-pre-wrap"
-                  lang="en"
-                  translate="no"
-                >
-                  {run.message}
-                </span>
-              ) : null}
-              {t("builds.logsGone")}
-            </p>
-          )
-        ) : null}
-      </CollapsibleContent>
-    </Collapsible>
+    <>
+      <Button variant="ghost" size="xs" className="-ml-2 self-start" onClick={() => setRaw(!raw)}>
+        {t(raw ? "builds.hideRawLog" : "builds.rawLog")}
+      </Button>
+      {raw ? <PodLogs project={project} pod={pod} containers={containers} /> : null}
+    </>
+  )
+}
+
+/** A finished run whose pod is gone: its message, when no step shows the error, and that the
+ * logs are gone. */
+function LogsGone({ message }: { message: string | null | undefined }) {
+  const t = useT()
+  return (
+    <>
+      {message ? (
+        <p
+          className="font-mono text-xs break-words whitespace-pre-wrap text-secondary"
+          lang="en"
+          translate="no"
+        >
+          {message}
+        </p>
+      ) : null}
+      <p className="text-sm text-secondary">{t("builds.logsGone")}</p>
+    </>
   )
 }
 

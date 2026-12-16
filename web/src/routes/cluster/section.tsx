@@ -1,10 +1,11 @@
 // A section of the cluster page: a heading with its count and an action at the right, then the
 // section's own content, loading, empty or permission state.
-import type { ReactNode, Ref } from "react"
+import type { Dispatch, ReactNode, Ref, SetStateAction } from "react"
+import XIcon from "~icons/ph/x"
 
 import { GateTip } from "@/components/gate"
 import { useT } from "@/i18n"
-import type { Gate } from "@/model/rights"
+import type { Gate } from "@/components/gate"
 import { Button } from "@zeabur-oss/design-system/components/button"
 
 export function Section({
@@ -35,6 +36,30 @@ export function Section({
       </div>
       {children}
     </section>
+  )
+}
+
+/** The button that removes row `index` of a section form's list. */
+export function RemoveRowButton<Row>({
+  label,
+  index,
+  setRows,
+}: {
+  label: string
+  index: number
+  setRows: Dispatch<SetStateAction<Row[]>>
+}) {
+  return (
+    <Button
+      type="button"
+      size="icon-xs"
+      variant="muted"
+      aria-label={label}
+      title={label}
+      onClick={() => setRows((list) => list.filter((_, i) => i !== index))}
+    >
+      <XIcon aria-hidden="true" />
+    </Button>
   )
 }
 

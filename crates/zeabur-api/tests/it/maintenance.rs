@@ -1,5 +1,5 @@
-//! Node maintenance: stopping and resuming scheduling, and the pods the node list counts per node,
-//! against an in-memory cluster.
+//! Node maintenance: stopping and resuming scheduling, removing a node, and the pods the node list
+//! counts per node, against an in-memory cluster.
 
 #[cfg(test)]
 mod tests {
@@ -10,8 +10,10 @@ mod tests {
     use zeabur_kube::k8s_openapi::api::core::v1::{Node, Pod};
     use zeabur_kube::memory::{MemoryCluster, State};
     use zeabur_kube::{DynamicObject, Identity, NamespaceObjects, ServedResource};
+    use zeabur_telemetry::Feature;
 
     use crate::common::{app, send};
+    use crate::support::{TestApi, recorder, taken};
 
     fn node(name: &str) -> Node {
         serde_json::from_value(json!({
@@ -47,6 +49,7 @@ mod tests {
             identity: Identity {
                 username: "alice".to_owned(),
                 groups: vec![],
+                ..Identity::default()
             },
             namespaces: vec![
                 serde_json::from_value(json!({"metadata": {"name": "shop"}})).unwrap(),
@@ -92,6 +95,51 @@ mod tests {
         body
     }
 
+    /// The apply body of `planned`.
+    fn applied(planned: &Value) -> Value {
+        json!({"request": {"action": planned["action"]}, "writes": planned["writes"]})
+    }
+
+    #[tokio::test]
+    async fn a_node_replaced_after_the_plan_is_not_removed() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        let planned = plan(&app, "remove").await;
+        cluster.update(|s| {
+            let node = s
+                .nodes
+                .iter_mut()
+                .find(|n| n.metadata.name.as_deref() == Some("vps-3"));
+            node.unwrap().metadata.uid = Some("uid-new".to_owned());
+        });
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/api/v1/cluster/nodes/vps-3/maintenance/apply",
+            Some(&applied(&planned)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(cluster.inspect(|s| s.nodes.len()), Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_removal_sent_as_a_cordon_is_refused() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        let mut planned = plan(&app, "remove").await;
+        planned["action"] = json!("cordon");
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/api/v1/cluster/nodes/vps-3/maintenance/apply",
+            Some(&applied(&planned)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(cluster.inspect(|s| s.nodes.len()), Some(2));
+    }
+
     #[tokio::test]
     async fn stopping_and_resuming_scheduling_patch_the_node_after_a_plan() {
         let cluster = cluster();
@@ -103,7 +151,7 @@ mod tests {
             &app,
             "POST",
             "/api/v1/cluster/nodes/vps-3/maintenance/apply",
-            Some(&json!({"token": planned["token"]})),
+            Some(&applied(&planned)),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -114,11 +162,38 @@ mod tests {
             &app,
             "POST",
             "/api/v1/cluster/nodes/vps-3/maintenance/apply",
-            Some(&json!({"token": planned["token"]})),
+            Some(&applied(&planned)),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert!(!unschedulable(&cluster));
+    }
+
+    #[tokio::test]
+    async fn removing_a_node_warns_about_its_pods_and_deletes_it() {
+        let cluster = cluster();
+        let app = app(&cluster);
+        let planned = plan(&app, "remove").await;
+        assert_eq!(
+            planned["warnings"],
+            json!([{"type": "podsLeft", "pods": 2}])
+        );
+        let (status, body) = send(
+            &app,
+            "POST",
+            "/api/v1/cluster/nodes/vps-3/maintenance/apply",
+            Some(&applied(&planned)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["removed"], true);
+        let names = cluster.inspect(|s| {
+            s.nodes
+                .iter()
+                .filter_map(|n| n.metadata.name.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(names, Some(vec!["vps-1".to_owned()]));
     }
 
     async fn vps3_counts(app: &axum::Router) -> (Value, Value) {
@@ -172,8 +247,17 @@ mod tests {
         });
         assert_eq!(
             vps3_counts(&app).await,
-            (json!(3), json!(0)),
-            "without PersistentVolumes every pod counts as movable"
+            (Value::Null, Value::Null),
+            "without PersistentVolumes no pod is known to be movable or pinned"
+        );
+        let (_, nodes) = send(&app, "GET", "/api/v1/cluster/nodes", None).await;
+        assert!(
+            nodes["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["details"]["kind"] == "persistentvolumes"),
+            "{nodes}"
         );
     }
 
@@ -189,10 +273,51 @@ mod tests {
             &app,
             "POST",
             "/api/v1/cluster/nodes/vps-3/maintenance/apply",
-            Some(&json!({"token": planned["token"]})),
+            Some(&applied(&planned)),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert!(!unschedulable(&cluster));
+    }
+
+    #[tokio::test]
+    async fn only_a_cordon_that_succeeds_is_sent() {
+        let cluster = cluster();
+        let (used, seen) = recorder();
+        let app = TestApi::new(&cluster).with_used(used).router();
+        let apply = |planned: Value| {
+            let app = app.clone();
+            async move {
+                send(
+                    &app,
+                    "POST",
+                    "/api/v1/cluster/nodes/vps-3/maintenance/apply",
+                    Some(&applied(&planned)),
+                )
+                .await
+                .0
+            }
+        };
+        assert_eq!(apply(plan(&app, "cordon").await).await, StatusCode::OK);
+        assert_eq!(taken(&seen), [Feature::NodeMaintenance]);
+        assert_eq!(apply(plan(&app, "uncordon").await).await, StatusCode::OK);
+        assert_eq!(taken(&seen), [Feature::NodeMaintenance]);
+
+        let refused = self::cluster();
+        refused.update(|s| {
+            s.forbidden_writes.insert("Node/vps-3".to_owned());
+        });
+        let (used, seen) = recorder();
+        let app = TestApi::new(&refused).with_used(used).router();
+        let planned = plan(&app, "cordon").await;
+        let (status, _) = send(
+            &app,
+            "POST",
+            "/api/v1/cluster/nodes/vps-3/maintenance/apply",
+            Some(&applied(&planned)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(taken(&seen), Vec::<Feature>::new());
     }
 }

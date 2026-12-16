@@ -1,15 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import type { Schemas } from "@/api/client"
 import {
-  configuration,
   dnsSetup,
   domainsLead,
   filterRoutes,
   isSslip,
   plainFirst,
-  rateLimited,
   recordsFor,
-  sslipSuffix,
   wildcardFor,
 } from "@/model/domains"
 import type { PublicRoute } from "@/model/service"
@@ -80,24 +77,25 @@ describe("filterRoutes", () => {
 })
 
 const check = (more: Partial<Schemas.DomainCheck> = {}): Schemas.DomainCheck => ({
-  target: ["203.0.113.10"],
+  records: [{ type: "A", value: "203.0.113.10" }],
   dns: "missing",
+  setup: "invalid",
   ...more,
 })
 
 describe("recordsFor", () => {
-  test("an A record per IPv4 address and AAAA per IPv6", () => {
-    expect(recordsFor("shop.example.com", ["203.0.113.10", "2001:db8::1"])).toEqual([
+  test("the server's records for the name, in their order and with their types", () => {
+    expect(
+      recordsFor("shop.example.com", [
+        { type: "ALIAS", value: "edge.example.net" },
+        { type: "A", value: "203.0.113.10" },
+      ]),
+    ).toEqual([
+      { type: "ALIAS", name: "shop.example.com", value: "edge.example.net" },
       { type: "A", name: "shop.example.com", value: "203.0.113.10" },
-      { type: "AAAA", name: "shop.example.com", value: "2001:db8::1" },
     ])
   })
-  test("one CNAME to a load balancer's host name", () => {
-    expect(
-      recordsFor("shop.example.com", ["lb-1.elb.example.net", "lb-2.elb.example.net"]),
-    ).toEqual([{ type: "CNAME", name: "shop.example.com", value: "lb-1.elb.example.net" }])
-  })
-  test("nothing when no address is known", () => {
+  test("nothing when no record is known", () => {
     expect(recordsFor("shop.example.com", [])).toEqual([])
   })
 })
@@ -117,18 +115,22 @@ describe("wildcardFor", () => {
 })
 
 describe("sslip.io", () => {
-  test("a suffix keeps the address in one label", () => {
-    expect(sslipSuffix("203.0.113.7")).toBe("203-0-113-7.sslip.io")
-    expect(sslipSuffix("2001:db8::1")).toBe("2001-db8--1.sslip.io")
+  test("a name under an sslip.io suffix is one", () => {
     expect(isSslip("web-shop.203-0-113-7.sslip.io")).toBe(true)
     expect(isSslip("web.example.com")).toBe(false)
   })
-  test("a rate limit is told from other failures", () => {
-    expect(rateLimited("429 urn:ietf:params:acme:error:rateLimited: too many certificates")).toBe(
-      true,
-    )
-    expect(rateLimited("connection refused")).toBe(false)
-    expect(rateLimited(undefined)).toBe(false)
+
+  test("a wrong sslip.io name is a problem with the name, not a record to add", () => {
+    const wrong = check({ dns: "elsewhere", resolved: ["5.172.238.20"], readAsAddress: true })
+    expect(dnsSetup("web-5.172.238.20.4.sslip.io", wrong)).toEqual({
+      as: "name",
+      resolved: ["5.172.238.20"],
+    })
+  })
+
+  test("a dashed sslip.io name that moved is a record to add, as any other domain", () => {
+    const moved = check({ dns: "elsewhere", resolved: ["203.0.113.7"] })
+    expect(dnsSetup("web-shop.203-0-113-7.sslip.io", moved).as).toBe("elsewhere")
   })
 })
 
@@ -152,31 +154,5 @@ describe("dnsSetup", () => {
     expect(
       dnsSetup("shop.example.com", check({ dns: "elsewhere", resolved: ["198.51.100.7"] })),
     ).toMatchObject({ as: "elsewhere", resolved: ["198.51.100.7"] })
-  })
-})
-
-describe("configuration", () => {
-  test("valid when DNS points here and the certificate is issued", () => {
-    expect(configuration(check({ dns: "pointsHere", certificate: { state: "ready" } }))).toBe(
-      "valid",
-    )
-  })
-  test("valid when no cert-manager certificate is involved", () => {
-    expect(configuration(check({ dns: "pointsHere" }))).toBe("valid")
-  })
-  test("invalid when a record is missing or issuing failed", () => {
-    expect(configuration(check())).toBe("invalid")
-    expect(configuration(check({ dns: "pointsHere", certificate: { state: "failed" } }))).toBe(
-      "invalid",
-    )
-  })
-  test("pending while a certificate is issued", () => {
-    expect(configuration(check({ dns: "pointsHere", certificate: { state: "issuing" } }))).toBe(
-      "pending",
-    )
-  })
-  test("another address is its own state; a lookup without answer is unknown", () => {
-    expect(configuration(check({ dns: "elsewhere" }))).toBe("elsewhere")
-    expect(configuration(check({ dns: "unknown" }))).toBe("unknown")
   })
 })

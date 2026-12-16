@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use zeabur_model::adapters::images::repository_name;
 
 use crate::plan::{ErrorKind, PlanError, error};
 
@@ -31,10 +32,10 @@ use crate::plan::{ErrorKind, PlanError, error};
 const MAX_YAML: usize = 256 * 1024;
 /// The most services made from one file.
 const MAX_SERVICES: usize = 50;
-/// The longest Kubernetes name a service gets, as the "Docker image" form allows.
-const NAME_MAX: usize = 40;
-/// The most replicas a service gets, as the "Docker image" form allows.
-const MAX_REPLICAS: u64 = 20;
+/// The longest service name: of a Compose service, an uploaded folder and the image form.
+pub const SERVICE_NAME_MAX: usize = 40;
+/// The most replicas a service gets, from a Compose file or the image form.
+pub const MAX_REPLICAS: u64 = 20;
 
 /// A Compose file to convert.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,7 +181,7 @@ pub struct ComposeVolume {
 /// A field of a service that is left out, or a difference to know of.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(tag = "code", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase")]
 pub enum Finding {
     /// `privileged: true`.
     Privileged,
@@ -233,6 +234,11 @@ pub enum Finding {
 /// # Errors
 ///
 /// When the YAML does not read, is too large, or holds no services.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 pub fn convert(request: &ComposeRequest, wait_image: &str) -> Result<Conversion, PlanError> {
     if request.yaml.len() > MAX_YAML {
         return Err(error(
@@ -241,6 +247,7 @@ pub fn convert(request: &ComposeRequest, wait_image: &str) -> Result<Conversion,
             "The Compose file is larger than 256 KB.",
         ));
     }
+    // Edge: the person's Compose YAML, any shape, read as `Value`.
     let root: Value = serde_saphyr::from_str(&request.yaml).map_err(|e| {
         let mut refused = error(
             ErrorKind::BadRequest,
@@ -302,6 +309,10 @@ struct Reader {
 }
 
 impl Reader {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "a Compose file the person wrote, read as it is"
+    )]
     fn interpolate(&mut self, value: Value) -> Value {
         match value {
             Value::String(text) => Value::String(self.text(&text)),
@@ -369,12 +380,12 @@ impl Reader {
     }
 }
 
-/// DNS labels for the Compose names, unique, at most [`NAME_MAX`] long.
+/// DNS labels for the Compose names, unique, at most [`SERVICE_NAME_MAX`] long.
 fn kube_names<'a>(compose: impl Iterator<Item = &'a String>) -> Vec<String> {
     let mut taken = BTreeSet::new();
     compose
         .map(|name| {
-            let base = label(name, NAME_MAX - 3);
+            let base = label(name, SERVICE_NAME_MAX - 3);
             let base = if base.is_empty() {
                 "app".to_owned()
             } else {
@@ -407,6 +418,11 @@ fn label(text: &str, max: usize) -> String {
     out.trim_end_matches('-').to_owned()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn service(
     compose_name: &str,
     name: &str,
@@ -455,6 +471,11 @@ fn service(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn refused_fields(spec: &Value, findings: &mut Vec<Finding>) {
     if spec.get("privileged").and_then(Value::as_bool) == Some(true) {
         findings.push(Finding::Privileged);
@@ -478,16 +499,8 @@ fn refused_fields(spec: &Value, findings: &mut Vec<Finding>) {
     }
 }
 
-/// The image's repository without registry, namespace or tag: `postgres` for
-/// `docker.io/library/postgres:16`.
-fn repository(image: &str) -> &str {
-    let image = image.split('@').next().unwrap_or(image);
-    let last = image.rsplit('/').next().unwrap_or(image);
-    last.split(':').next().unwrap_or(last)
-}
-
 fn counterpart(image: &str) -> Option<Counterpart> {
-    match repository(image) {
+    match repository_name(image) {
         "postgres" | "postgis" => Some(Counterpart::Postgresql),
         "mysql" => Some(Counterpart::Mysql),
         "mariadb" => Some(Counterpart::Mariadb),
@@ -498,12 +511,20 @@ fn counterpart(image: &str) -> Option<Counterpart> {
     }
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn strings(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
         .map_or_else(Vec::new, |items| items.iter().filter_map(scalar).collect())
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn scalar(value: &Value) -> Option<String> {
     match value {
         Value::String(s) => Some(s.clone()),
@@ -514,6 +535,10 @@ fn scalar(value: &Value) -> Option<String> {
 }
 
 /// `command` and `entrypoint`: a list as it is, a string split as a shell does.
+#[expect(
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn words(value: Option<&Value>) -> Vec<String> {
     match value {
         Some(Value::String(line)) => split_words(line),
@@ -561,6 +586,11 @@ fn split_words(line: &str) -> Vec<String> {
 }
 
 /// The container ports, and whether Compose publishes any on the host.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn ports(spec: &Value, findings: &mut Vec<Finding>) -> (Vec<u16>, bool) {
     let mut found: Vec<u16> = Vec::new();
     let mut published = false;
@@ -608,10 +638,19 @@ fn ports(spec: &Value, findings: &mut Vec<Finding>) -> (Vec<u16>, bool) {
     (found, published)
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn port_number(value: &Value) -> Option<u16> {
     scalar(value)?.parse().ok().filter(|p| *p > 0)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn depends_on(spec: &Value) -> Vec<String> {
     match spec.get("depends_on") {
         Some(Value::Object(map)) => map.keys().cloned().collect(),
@@ -620,6 +659,11 @@ fn depends_on(spec: &Value) -> Vec<String> {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn replicas(spec: &Value) -> u32 {
     let asked = spec
         .pointer("/deploy/replicas")
@@ -630,6 +674,11 @@ fn replicas(spec: &Value) -> u32 {
 }
 
 /// `env_file` first, then `environment` over it.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn variables(
     spec: &Value,
     request: &ComposeRequest,
@@ -652,15 +701,16 @@ fn variables(
     }
     match spec.get("environment") {
         Some(Value::Object(map)) => {
-            for (name, value) in map {
-                pairs.push((name.clone(), scalar(value).unwrap_or_default()));
-            }
+            pairs.extend(
+                map.iter()
+                    .map(|(name, value)| (name.clone(), scalar(value).unwrap_or_default())),
+            );
         }
         Some(Value::Array(items)) => {
-            for item in items.iter().filter_map(scalar) {
+            pairs.extend(items.iter().filter_map(scalar).map(|item| {
                 let (name, value) = item.split_once('=').unwrap_or((&item, ""));
-                pairs.push((name.to_owned(), value.to_owned()));
-            }
+                (name.to_owned(), value.to_owned())
+            }));
         }
         _ => {}
     }
@@ -676,6 +726,10 @@ fn variables(
     out
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn env_file_paths(value: Option<&Value>) -> Vec<(String, bool)> {
     match value {
         Some(Value::String(path)) => vec![(path.clone(), true)],
@@ -714,6 +768,11 @@ fn parse_env(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn volumes(spec: &Value, findings: &mut Vec<Finding>) -> Vec<ComposeVolume> {
     let mut out: Vec<ComposeVolume> = Vec::new();
     for entry in spec
@@ -787,6 +846,10 @@ fn short_volume(text: &str) -> (Mount, String, Option<String>, bool) {
     (kind, source.to_owned(), target, read_only)
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn long_volume(map: &Map<String, Value>) -> (Mount, String, Option<String>, bool) {
     let text = |key: &str| map.get(key).and_then(Value::as_str).unwrap_or_default();
     let kind = match text("type") {
@@ -803,6 +866,11 @@ fn long_volume(map: &Map<String, Value>) -> (Mount, String, Option<String>, bool
 }
 
 /// Named volumes that several services mount: each service gets its own claim, so say so.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn mark_shared_volumes(out: &mut [ComposeService], services: &Map<String, Value>) {
     let mut users: BTreeMap<String, usize> = BTreeMap::new();
     let named: Vec<Vec<String>> = services
@@ -830,11 +898,12 @@ fn mark_shared_volumes(out: &mut [ComposeService], services: &Map<String, Value>
         *users.entry(volume.clone()).or_default() += 1;
     }
     for (service, volumes) in out.iter_mut().zip(named) {
-        for volume in volumes {
-            if users.get(&volume).is_some_and(|n| *n > 1) {
-                service.findings.push(Finding::SharedVolume { volume });
-            }
-        }
+        service.findings.extend(
+            volumes
+                .into_iter()
+                .filter(|volume| users.get(volume).is_some_and(|n| *n > 1))
+                .map(|volume| Finding::SharedVolume { volume }),
+        );
     }
 }
 
@@ -917,6 +986,11 @@ const URL_SCHEMES: [&str; 8] = [
 ];
 
 /// Marks the variables of other services that point at a database service.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a Compose file the person wrote, read as it is"
+)]
 fn link_databases(out: &mut [ComposeService], services: &Map<String, Value>, reader: &mut Reader) {
     let databases: Vec<(String, Vec<String>, Credentials)> = out
         .iter()
@@ -999,6 +1073,28 @@ mod tests {
     use super::*;
 
     const WAIT: &str = "busybox:1.37.0";
+
+    #[test]
+    fn every_image_with_a_counterpart_is_a_data_store() {
+        for image in [
+            "postgres",
+            "postgis",
+            "mysql",
+            "mariadb",
+            "mongo",
+            "mongodb",
+            "redis",
+            "valkey",
+            "redis-stack-server",
+            "minio",
+        ] {
+            assert!(counterpart(image).is_some(), "{image} has no counterpart");
+            assert!(
+                zeabur_model::adapters::images::data_store_image(image).is_some(),
+                "{image} is not a data store"
+            );
+        }
+    }
 
     fn convert_yaml(yaml: &str, env_files: &[(&str, &str)]) -> Conversion {
         let request = ComposeRequest {

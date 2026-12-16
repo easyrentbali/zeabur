@@ -1,12 +1,13 @@
 //! A container's environment and storage.
 
+use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::attribution::Attribution;
 use crate::is_false;
-use crate::kernel::quantity;
+use crate::kernel::quantity::{self, ResourceList};
 use crate::provenance::Tool;
-use crate::source::{ObjectRef, Origin, Source};
+use crate::source::{ObjectRef, ObjectReference, Source};
 
 /// One container of a workload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +38,7 @@ pub struct Container {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<ContainerPort>,
     /// The container in its workload.
-    pub origin: Origin,
+    pub origin: ObjectReference,
 }
 
 /// A port a container declares (`containerPort`).
@@ -127,49 +128,11 @@ pub enum ProbeHandler {
 #[serde(rename_all = "camelCase")]
 pub struct ContainerResources {
     /// What the scheduler reserves.
-    #[serde(default, skip_serializing_if = "Quantities::is_empty")]
-    pub requests: Quantities,
+    #[serde(default, skip_serializing_if = "ResourceList::is_empty")]
+    pub requests: ResourceList,
     /// What the kubelet enforces.
-    #[serde(default, skip_serializing_if = "Quantities::is_empty")]
-    pub limits: Quantities,
-}
-
-/// CPU and memory as Kubernetes quantity strings, such as `250m` and `512Mi`, and as numbers.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "camelCase")]
-pub struct Quantities {
-    /// CPU.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu: Option<String>,
-    /// Memory.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory: Option<String>,
-    /// CPU in millicores, rounded up; absent when `cpu` is absent or not a quantity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_millicores: Option<u64>,
-    /// Memory in bytes, rounded up; absent when `memory` is absent or not a quantity.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_bytes: Option<u64>,
-}
-
-impl Quantities {
-    /// The quantities as written, with their numbers.
-    #[must_use]
-    pub fn new(cpu: Option<String>, memory: Option<String>) -> Self {
-        Self {
-            cpu_millicores: cpu.as_deref().and_then(quantity::millicores),
-            memory_bytes: memory.as_deref().and_then(quantity::bytes),
-            cpu,
-            memory,
-        }
-    }
-
-    /// Neither CPU nor memory is set.
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.cpu.is_none() && self.memory.is_none()
-    }
+    #[serde(default, skip_serializing_if = "ResourceList::is_empty")]
+    pub limits: ResourceList,
 }
 
 /// One `env` entry.
@@ -193,7 +156,7 @@ pub struct EnvVar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_restart: Option<PendingRestart>,
     /// The entry in its workload.
-    pub origin: Origin,
+    pub origin: ObjectReference,
 }
 
 /// A variable's ConfigMap or Secret was written after the oldest running pod started.
@@ -212,12 +175,12 @@ pub struct EnvVar {
 #[serde(rename_all = "camelCase")]
 pub struct PendingRestart {
     /// When the object was last written by a field manager that owns the key (for an `envFrom`
-    /// import, any key), RFC 3339.
-    pub written_at: String,
+    /// import, any key).
+    pub written_at: Timestamp,
     /// That manager.
     pub manager: String,
-    /// When the oldest running pod started (`status.startTime`), RFC 3339.
-    pub pod_started_at: String,
+    /// When the oldest running pod started (`status.startTime`).
+    pub pod_started_at: Timestamp,
     /// That pod.
     pub pod: String,
 }
@@ -237,6 +200,10 @@ pub struct ImportedEnv {
     /// is missing, or its key count was not read).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_count: Option<usize>,
+    /// The names of those keys, without values; absent when they are unknown. A Secret's come
+    /// from its `managedFields`, and only when they account for every key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
     /// The import must not be edited in place; see [`ReadOnlyReason`].
     pub read_only: bool,
     /// Why it is read-only.
@@ -246,14 +213,14 @@ pub struct ImportedEnv {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_restart: Option<PendingRestart>,
     /// The entry in its workload.
-    pub origin: Origin,
+    pub origin: ObjectReference,
 }
 
 /// Why an `envFrom` entry is read-only. Either way the way out is the same: override one
 /// variable with a same-named `env` entry, which takes precedence and leaves the import alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(tag = "reason", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase")]
 pub enum ReadOnlyReason {
     /// Another field manager owns the container's `envFrom`. The list is atomic, so changing one
     /// entry takes the whole list from that manager and its next apply conflicts.
@@ -336,7 +303,7 @@ pub struct Mount {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attribution: Option<Attribution>,
     /// The mount in its workload.
-    pub origin: Origin,
+    pub origin: ObjectReference,
 }
 
 impl Mount {
@@ -344,23 +311,5 @@ impl Mount {
     pub fn set_size(&mut self, size: Option<String>) {
         self.size_bytes = size.as_deref().and_then(quantity::bytes);
         self.size = size;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quantities_carry_their_numbers_and_none_for_what_is_not_one() {
-        let q = Quantities::new(Some("250m".to_owned()), Some("1.5Gi".to_owned()));
-        assert_eq!(q.cpu_millicores, Some(250));
-        assert_eq!(q.memory_bytes, Some(3 << 29));
-        let odd = Quantities::new(Some("a lot".to_owned()), None);
-        assert_eq!(
-            (odd.cpu.as_deref(), odd.cpu_millicores),
-            (Some("a lot"), None)
-        );
-        assert_eq!(odd.memory_bytes, None);
     }
 }

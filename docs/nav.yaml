@@ -3,19 +3,25 @@
 # translations' nav.yaml refers to it, and it is part of each page's URL.
 - group: get-started
   label: Get started
-  pages: [quickstart, advanced-install, personal, install, upgrade, first-project, how-it-works]
+  pages: [from-zeabur-com, from-other-platforms, first-project, how-it-works]
+- group: install
+  label: Ways to install
+  pages: [agent, one-command, existing-cluster, desktop]
+- group: upgrade
+  label: Upgrade
+  pages: [steps, notes]
 - group: deploy
   label: Deploy
-  pages: [git, upload, image, compose, templates, databases, object-storage, cron-jobs]
+  pages: [git, upload, image, compose, templates, databases, object-storage, cron-jobs, from-outside]
 - group: configure
   label: Configure
-  pages: [projects, service-settings, restart-rollback, variables, domains, dns, networking, ip-limits, maintenance, volumes, logs-terminal, objects-yaml, delete-project]
+  pages: [projects, service-settings, restart-rollback, image-updates, variables, domains, dns, dns-load-balancing, networking, ip-limits, maintenance, volumes, logs-terminal, objects-yaml, delete-project]
 - group: cluster
   label: Operate the cluster
   pages: [settings, members, github-app, notifications, backups, nodes, components, external-secrets, s3-destinations, diagnosis]
 - group: reference
   label: Reference
-  pages: [zeaburctl, installer-configuration, installer, permissions, architecture, releases, security, telemetry]
+  pages: [zeaburctl, permissions, api-tokens, architecture, releases, security, telemetry]
 - group: leave
-  label: Leave Zeabur
+  label: Leave Zeabur OSS
   pages: [uninstall]

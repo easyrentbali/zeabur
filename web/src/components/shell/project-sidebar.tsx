@@ -1,3 +1,4 @@
+import type { Schemas } from "@/api/client"
 import { useQuery } from "@tanstack/react-query"
 import { Link, type LinkProps } from "@tanstack/react-router"
 import { useMemo } from "react"
@@ -7,24 +8,26 @@ import DatabaseIcon from "~icons/ph/database"
 import FolderSimpleIcon from "~icons/ph/folder-simple"
 import GearSixIcon from "~icons/ph/gear-six"
 import HardDrivesIcon from "~icons/ph/hard-drives"
-import InfoIcon from "~icons/ph/info"
 import SquaresFourIcon from "~icons/ph/squares-four"
 import StackIcon from "~icons/ph/stack"
 
-import { databasesQuery, objectStorageQuery, projectQuery } from "@/api/queries"
+import { databasesQuery, objectStorageQuery, projectQuery, withoutOwnedJobs } from "@/api/queries"
 import { AddMenu } from "@/components/add/menu"
-import { RoleIcon, ServiceIcon } from "@/components/service-icon"
+import { ServiceIcon } from "@/components/service-icon"
 import { DockToggle } from "@/components/shell/dock-slot"
+import { GroupButton } from "@/components/shell/service-groups"
 import { ContextMenu } from "@/components/shell/user-menu"
 import { ProjectGlyph } from "@/components/shell/project-glyph"
 import { SearchRow } from "@/components/shell/search-row"
 import { ProjectSwitcher } from "@/components/shell/switchers"
 import { StatusDot, StatusPill, useStatusWord } from "@/components/status"
-import { useT } from "@/i18n"
+import { useI18n, useT, type Translate } from "@/i18n"
 import { kindName } from "@/i18n/kind-name"
+import { formatAgo } from "@/lib/format"
 import type { Icon } from "@/lib/icon"
 import { addressOf, objectKey } from "@/lib/objects"
 import {
+  databaseKind,
   databaseLink,
   objectStorageLink,
   serviceLink,
@@ -33,17 +36,22 @@ import {
 } from "@/lib/place"
 import { useProjectSummary } from "@/lib/project-name"
 import { remembered } from "@/lib/stores"
-import { foldDatabases } from "@/model/database-parts"
-import { stateHealth } from "@/model/databases"
+import { withoutDatabases } from "@/model/database-parts"
+import { dbWord, type Database } from "@/model/databases"
 import { projectTitle } from "@/model/project"
 import {
-  groupServices,
-  needsAttention,
-  serviceId,
-  statusOf,
-  type Project,
-  type Service,
-} from "@/model/service"
+  apiGroup,
+  groupListed,
+  ownerCreatedAt,
+  ownerName,
+  projectRoots,
+  rootHealth,
+  type Entry,
+  type Listed,
+  type ListedGroup,
+  type Owner,
+} from "@/model/owners"
+import { serviceId, statusOf, type Health, type Project, type Service } from "@/model/service"
 import {
   Sidebar,
   SidebarContent,
@@ -56,17 +64,9 @@ import {
 import { Skeleton } from "@zeabur-oss/design-system/components/skeleton"
 import { Tooltip } from "@zeabur-oss/design-system/components/tooltip"
 
-const roleKube: Record<string, string> = {
-  web: "Ingress",
-  internal: "Service",
-  worker: "Deployment",
-  job: "CronJob",
-  data: "StatefulSet",
-}
+type PageEntry = { entry: ProjectEntry; to: string; icon: Icon }
 
-type Entry = { entry: ProjectEntry; to: string; icon: Icon }
-
-const pages: Entry[] = [
+const pages: PageEntry[] = [
   { entry: "overview", to: "/projects/$project", icon: SquaresFourIcon },
   { entry: "settings", to: "/projects/$project/settings", icon: GearSixIcon },
 ]
@@ -99,23 +99,6 @@ function SettingsSidebar({ project }: { project: string }) {
         {t("projectSettings.back")}
       </SidebarItem>
       <h2 className="shrink-0 truncate px-2 type-name">{t("projectSettings.title")}</h2>
-      <SidebarContent>
-        <SidebarGroup>
-          <SidebarItem
-            render={
-              <Link
-                to="/projects/$project/settings"
-                params={{ project }}
-                activeOptions={{ exact: true, includeSearch: false }}
-              />
-            }
-            icon={<InfoIcon aria-hidden="true" />}
-            current
-          >
-            {t("projectSettings.general")}
-          </SidebarItem>
-        </SidebarGroup>
-      </SidebarContent>
       <SidebarFooter>
         <DockToggle />
         <ContextMenu />
@@ -127,13 +110,14 @@ function SettingsSidebar({ project }: { project: string }) {
 function ProjectNav({ project }: { project: string }) {
   const t = useT()
   const place = usePlace()
-  const view = useQuery(projectQuery(project))
-  const data = useMemo(() => view.data && foldDatabases(view.data), [view.data])
+  // Owned Jobs included: the sidebar folds them under their owners.
+  const view = useQuery({ ...projectQuery(project), select: undefined })
+  const data = useMemo(() => view.data && withoutDatabases(view.data), [view.data])
   const summary = useProjectSummary(project)
   const advancedOpen = advancedSection.useValue()
   const advancedHolds = place.entry === "objects"
 
-  const pageRow = ({ entry, to, icon: EntryIcon }: Entry) => (
+  const pageRow = ({ entry, to, icon: EntryIcon }: PageEntry) => (
     <SidebarItem
       key={entry}
       render={
@@ -178,19 +162,12 @@ function ProjectNav({ project }: { project: string }) {
       <SearchRow />
       <SidebarContent>
         <SidebarGroup>{pages.map(pageRow)}</SidebarGroup>
-        <SidebarSection title={t("column.label")} action={<AddMenu project={project} compact />}>
-          {data ? (
-            <Services project={project} data={data} />
-          ) : view.isPending ? (
-            <div className="flex flex-col gap-1.5">
-              {Array.from({ length: 4 }, (_, i) => (
-                <Skeleton key={i} className="h-8 w-full" />
-              ))}
-            </div>
-          ) : null}
+        <SidebarSection
+          title={t("column.label")}
+          action={<ServicesActions project={project} data={data} />}
+        >
+          <ServicesBody project={project} data={data} pending={view.isPending} />
         </SidebarSection>
-        <DatabaseSection project={project} />
-        <ObjectStorageSection project={project} />
         <SidebarSection
           title={t("column.advanced")}
           open={advancedOpen || advancedHolds}
@@ -217,46 +194,136 @@ function ProjectNav({ project }: { project: string }) {
   )
 }
 
-function Services({ project, data }: { project: string; data: Project }) {
+/** The Services section: services and databases, then the object stores. */
+function ServicesBody({
+  project,
+  data,
+  pending,
+}: {
+  project: string
+  data?: Project
+  pending: boolean
+}) {
+  if (pending)
+    return (
+      <div className="flex flex-col gap-1.5">
+        {Array.from({ length: 4 }, (_, i) => (
+          <Skeleton key={i} className="h-8 w-full" />
+        ))}
+      </div>
+    )
+  return (
+    <>
+      <Services project={project} data={data} />
+      <ObjectStores project={project} />
+    </>
+  )
+}
+
+function ServicesActions({ project, data }: { project: string; data?: Project }) {
+  return (
+    <>
+      {data && data.services.length > 0 ? (
+        <GroupButton project={project} services={withoutOwnedJobs(data).services} />
+      ) : null}
+      <AddMenu project={project} compact />
+    </>
+  )
+}
+
+const attention = (health: Health) => health === "fail" || health === "warn"
+
+const health = ({ root, database }: Listed) =>
+  database ? database.status.health : rootHealth(root)
+
+// The databases are read on their own: a person may list them when the project document is
+// refused.
+function Services({ project, data }: { project: string; data?: Project }) {
+  const t = useT()
+  const databases = useQuery(databasesQuery(project)).data?.items ?? []
+  const roots = data ? projectRoots(data.services, data.owners ?? []) : []
+  const groups = groupListed(roots, databases)
+  if (groups.length > 0)
+    return (
+      <ServiceGroups
+        project={project}
+        groups={groups}
+        many={roots.length + databases.length > OPEN_ALL}
+      />
+    )
+  return data ? <p className="px-2 py-1 text-xs text-tertiary">{t("project.noServices")}</p> : null
+}
+
+function ServiceGroups({
+  project,
+  groups,
+  many,
+}: {
+  project: string
+  groups: ListedGroup[]
+  many: boolean
+}) {
   const t = useT()
   const place = usePlace()
-  const groups = groupServices(data.services)
-  if (groups.length === 0)
-    return <p className="px-2 py-1 text-xs text-tertiary">{t("project.noServices")}</p>
-  const row = (service: Service, child: boolean) => (
-    <ServiceRow
-      key={serviceId(service)}
-      project={project}
-      service={service}
-      child={child}
-      current={!place.entry && place.service === serviceId(service)}
-    />
-  )
-  if (groups.length === 1) return <>{groups[0]?.services.map((s) => row(s, false))}</>
-  const many = data.services.length > OPEN_ALL
+  const isCurrent = (service: Service) => !place.entry && place.service === serviceId(service)
+  const isDatabase = (database: Database) =>
+    place.database === `${databaseKind(database)}/${database.name}`
+  const holds = ({ root, database }: Listed) =>
+    database
+      ? isDatabase(database)
+      : root.owner
+        ? root.entries.some((e) => isCurrent(e.service))
+        : isCurrent(root.lead)
+  const node = ({ root, database }: Listed, child: boolean) =>
+    database ? (
+      <StoreItem
+        key={`database:${databaseKind(database)}/${database.name}`}
+        link={databaseLink(project, database)}
+        icon={DatabaseIcon}
+        current={isDatabase(database)}
+        status={database.status}
+        name={database.name}
+        child={child}
+      />
+    ) : root.owner ? (
+      <OwnerRoot
+        key={root.owner.id}
+        project={project}
+        owner={root.owner}
+        entries={root.entries}
+        child={child}
+        isCurrent={isCurrent}
+      />
+    ) : (
+      <ServiceRow
+        key={serviceId(root.lead)}
+        project={project}
+        service={root.lead}
+        child={child}
+        current={isCurrent(root.lead)}
+      />
+    )
+  if (groups.length === 1 && !groups[0]?.name)
+    return <>{groups[0].items.map((item) => node(item, false))}</>
   return (
     <>
       {groups.map((group) => {
-        const trouble = group.services.filter((s) => needsAttention(statusOf(s)))
-        const failing = trouble.filter((s) => statusOf(s).health === "fail").length
-        const active = group.services.some((s) => !place.entry && place.service === serviceId(s))
-        const label = group.role ? (
-          <Tooltip content={roleKube[group.role]}>
-            <span>{t(`role.${group.role}`)}</span>
-          </Tooltip>
-        ) : (
+        const trouble = group.items.filter((item) => attention(health(item)))
+        const failing = trouble.filter((item) => health(item) === "fail").length
+        const active = group.items.some(holds)
+        const label = group.name ? (
           <span translate="no">{group.name}</span>
+        ) : (
+          <span>{t("project.ungrouped")}</span>
         )
         return (
           <SidebarMenu
             key={group.key}
-            icon={
-              group.role ? <RoleIcon role={group.role} /> : <FolderSimpleIcon aria-hidden="true" />
-            }
+            icon={<FolderSimpleIcon aria-hidden="true" />}
             label={label}
             badge={
               <span className="flex shrink-0 items-center gap-1.5 type-nano text-tertiary">
-                {group.services.length}
+                {group.items.length}
                 {trouble.length > 0 ? (
                   <span className="flex items-center gap-1">
                     <StatusDot health={failing > 0 ? "fail" : "warn"} />
@@ -273,11 +340,161 @@ function Services({ project, data }: { project: string; data: Project }) {
             active={active}
             defaultOpen={!many || trouble.length > 0 || active}
           >
-            {group.services.map((s) => row(s, true))}
+            {group.items.map((item) => node(item, true))}
           </SidebarMenu>
         )
       })}
     </>
+  )
+}
+
+const healthWord = (t: Translate, health: Health) =>
+  ({
+    fail: t("status.failed"),
+    warn: t("status.degraded"),
+    progress: t("home.inProgress"),
+    ok: t("overview.healthy"),
+    idle: t("status.unknown"),
+  })[health]
+
+function HealthDot({ health }: { health: Health }) {
+  const t = useT()
+  const word = healthWord(t, health)
+  return (
+    <Tooltip content={word}>
+      <span className="relative flex size-4 items-center justify-center">
+        <StatusDot health={health} />
+        <span className="sr-only">{word}</span>
+      </span>
+    </Tooltip>
+  )
+}
+
+/** The kind and name; the tooltip says it as kubectl does, with the API group. */
+function OwnerLabel({ owner }: { owner: Owner }) {
+  const t = useT()
+  return (
+    <Tooltip content={`${owner.kind}.${apiGroup(owner)}/${ownerName(owner)}`}>
+      <span translate="no">
+        {kindName(t, owner.kind)} {ownerName(owner)}
+      </span>
+    </Tooltip>
+  )
+}
+
+/** An object of another kind at the top of a chain, with the workloads under it. */
+function OwnerRoot({
+  project,
+  owner,
+  entries,
+  child,
+  isCurrent,
+}: {
+  project: string
+  owner: Owner
+  entries: Entry[]
+  child: boolean
+  isCurrent: (service: Service) => boolean
+}) {
+  const t = useT()
+  const place = usePlace()
+  const only = entries.length === 1 ? entries[0] : undefined
+  if (only)
+    return (
+      <SidebarItem
+        tone={child ? "child" : "default"}
+        render={
+          <Link
+            {...serviceLink(project, only.service, {
+              tab: place.entry ? undefined : place.tab,
+            })}
+            activeOptions={{ exact: true, includeSearch: false }}
+          />
+        }
+        icon={<CubeIcon aria-hidden="true" />}
+        current={isCurrent(only.service)}
+        trailing={<HealthDot health={owner.rollup} />}
+      >
+        <OwnerLabel owner={owner} />
+      </SidebarItem>
+    )
+  const active = entries.some((entry) => isCurrent(entry.service))
+  const menu = (
+    <SidebarMenu
+      icon={<CubeIcon aria-hidden="true" />}
+      label={<OwnerLabel owner={owner} />}
+      badge={
+        <span className="flex shrink-0 items-center">
+          <StatusDot health={owner.rollup} />
+          <span className="sr-only">{healthWord(t, owner.rollup)}</span>
+        </span>
+      }
+      active={active}
+      defaultOpen={active || attention(owner.rollup)}
+    >
+      {entries.map((entry) =>
+        entry.run ? (
+          <RunRow
+            key={serviceId(entry.service)}
+            project={project}
+            entry={entry}
+            run={entry.run}
+            current={isCurrent(entry.service)}
+          />
+        ) : (
+          <ServiceRow
+            key={serviceId(entry.service)}
+            project={project}
+            service={entry.service}
+            child
+            current={isCurrent(entry.service)}
+          />
+        ),
+      )}
+    </SidebarMenu>
+  )
+  // Inside a role group the menu sits one rail further in, its icon over the rows' icons.
+  return child ? <div className="pl-4">{menu}</div> : menu
+}
+
+/** A workload and the owner whose only workload it is, as one row: the owner's kind and age. */
+function RunRow({
+  project,
+  entry,
+  run,
+  current,
+}: {
+  project: string
+  entry: Entry
+  run: Owner
+  current: boolean
+}) {
+  const t = useT()
+  const { locale } = useI18n()
+  const place = usePlace()
+  const created = ownerCreatedAt(run)
+  return (
+    <SidebarItem
+      tone="child"
+      render={
+        <Link
+          {...serviceLink(project, entry.service, {
+            tab: place.entry ? undefined : place.tab,
+          })}
+          activeOptions={{ exact: true, includeSearch: false }}
+        />
+      }
+      icon={<ServiceIcon service={entry.service} size="sm" className="text-current" />}
+      current={current}
+      trailing={<HealthDot health={run.rollup} />}
+    >
+      <Tooltip content={ownerName(run)}>
+        <span className={entry.older ? "text-tertiary" : undefined}>
+          <span translate="no">{kindName(t, run.kind)}</span>
+          {created ? ` ${formatAgo(created, locale)}` : null}
+        </span>
+      </Tooltip>
+    </SidebarItem>
   )
 }
 
@@ -310,84 +527,61 @@ function ServiceRow({
       current={current}
       trailing={
         <Tooltip content={word(status)}>
-          <span className="flex size-4 items-center justify-center">
+          <span className="relative flex size-4 items-center justify-center">
             <StatusDot health={status.health} />
             <span className="sr-only">{word(status)}</span>
           </span>
         </Tooltip>
       }
     >
-      <span translate="no">{service.displayName ?? service.name}</span>
+      <span translate="no">{service.name}</span>
     </SidebarItem>
   )
 }
 
-function DatabaseSection({ project }: { project: string }) {
-  const t = useT()
-  const place = usePlace()
-  const items = useQuery(databasesQuery(project)).data?.items ?? []
-  if (items.length === 0) return null
-  return (
-    <SidebarSection title={t("db.title")}>
-      {items.map((database) => (
-        <StoreItem
-          key={`${database.engine}/${database.name}`}
-          link={databaseLink(project, database)}
-          icon={DatabaseIcon}
-          current={place.database === `${database.engine}/${database.name}`}
-          state={database.state}
-          name={database.name}
-        />
-      ))}
-    </SidebarSection>
-  )
-}
-
-function ObjectStorageSection({ project }: { project: string }) {
-  const t = useT()
+/** The object stores, after the services and databases under the same heading. */
+function ObjectStores({ project }: { project: string }) {
   const place = usePlace()
   const items = useQuery(objectStorageQuery(project)).data?.items ?? []
-  if (items.length === 0) return null
-  return (
-    <SidebarSection title={t("s3.title")}>
-      {items.map((store) => (
-        <StoreItem
-          key={store.name}
-          link={objectStorageLink(project, store)}
-          icon={HardDrivesIcon}
-          current={place.objectStorage === store.name}
-          state={store.state}
-          name={store.name}
-        />
-      ))}
-    </SidebarSection>
-  )
+  return items.map((store) => (
+    <StoreItem
+      key={store.name}
+      link={objectStorageLink(project, store)}
+      icon={HardDrivesIcon}
+      current={place.objectStorage === store.name}
+      status={store.status}
+      name={store.name}
+    />
+  ))
 }
 
 function StoreItem({
   link,
   icon: ItemIcon,
   current,
-  state,
+  status,
   name,
+  child = false,
 }: {
   link: LinkProps
   icon: Icon
   current: boolean
-  state: keyof typeof stateHealth
+  status: Schemas.ServiceStatus
   name: string
+  child?: boolean
 }) {
   const t = useT()
-  const word = t(`db.state.${state}`)
+  const word = t(dbWord(status))
   return (
     <SidebarItem
+      tone={child ? "child" : "default"}
       render={<Link {...link} activeOptions={{ exact: true, includeSearch: false }} />}
       icon={<ItemIcon aria-hidden="true" />}
       current={current}
       trailing={
         <Tooltip content={word}>
-          <span className="flex size-4 items-center justify-center">
-            <StatusDot health={stateHealth[state]} />
+          <span className="relative flex size-4 items-center justify-center">
+            <StatusDot health={status.health} />
             <span className="sr-only">{word}</span>
           </span>
         </Tooltip>

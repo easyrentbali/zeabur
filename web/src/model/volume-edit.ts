@@ -1,7 +1,10 @@
 // The Storage section's editor: a service's volumes as rows to grow, move, protect, add and
 // remove, and the changes that carry them into one plan.
 import type { Schemas } from "@/api/client"
-import { defaultClaimName, subdomain, volumeRequest } from "@/routes/service/volume"
+import { rules } from "@/api/rules"
+import { parseQuantity } from "@/lib/amount"
+import { fits } from "@/model/rules"
+import { defaultClaimName, volumeRequest } from "@/routes/service/volume"
 
 type Change = Schemas.Change
 
@@ -52,7 +55,8 @@ const live = (row: VolumeRow) => !row.removed && !blank(row)
 export const editedCount = (rows: readonly VolumeRow[]) =>
   rows.filter((row) => !blank(row) && rowState(row) !== "same").length
 
-const volumeName = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/
+const VOLUME_NAME = rules["VolumeRequest.name"]
+const CLAIM_NAME = rules["VolumeRequest.claimName"]
 
 /** The volume name an added row gets from its mount path: `/var/lib/data` is `data`. */
 export function nameFromPath(mountPath: string): string {
@@ -61,7 +65,7 @@ export function nameFromPath(mountPath: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9-]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 63)
+    .slice(0, VOLUME_NAME.maxLength)
     .replace(/-+$/, "")
   return name || "data"
 }
@@ -70,29 +74,6 @@ export const nameOf = (row: VolumeRow) => row.name ?? nameFromPath(row.mountPath
 
 export const claimNameOf = (workload: string, row: VolumeRow) =>
   row.claimName ?? defaultClaimName(workload, nameOf(row))
-
-const units: Record<string, number> = {
-  "": 1,
-  k: 1e3,
-  M: 1e6,
-  G: 1e9,
-  T: 1e12,
-  P: 1e15,
-  E: 1e18,
-  Ki: 2 ** 10,
-  Mi: 2 ** 20,
-  Gi: 2 ** 30,
-  Ti: 2 ** 40,
-  Pi: 2 ** 50,
-  Ei: 2 ** 60,
-}
-
-/** A size in bytes, for comparing two sizes; the plan checks it again. */
-export function bytesOf(size: string): number | undefined {
-  const match = /^\+?(\d+(?:\.\d*)?|\.\d+)(k|Ki|M|Mi|G|Gi|T|Ti|P|Pi|E|Ei)?$/.exec(size.trim())
-  if (!match) return undefined
-  return Number(match[1]) * (units[match[2] ?? ""] ?? 1)
-}
 
 /** What is wrong with each row; `taken` holds the paths other mounts of the service use. */
 export function problemsOf(
@@ -109,14 +90,14 @@ export function problemsOf(
   const problems = new Map<string, VolumeProblem>()
   for (const row of rows.filter(live)) {
     const path = row.mountPath.trim()
-    const bytes = bytesOf(row.size)
+    const bytes = parseQuantity(row.size)
     if (!path.startsWith("/")) problems.set(row.id, "badPath")
     else if ((paths.get(path) ?? 0) > 1 || taken.has(path)) problems.set(row.id, "pathTaken")
     else if (bytes === undefined || bytes <= 0) problems.set(row.id, "badSize")
-    else if (row.was && bytes < (bytesOf(row.was.size) ?? 0)) problems.set(row.id, "shrinks")
-    else if (!row.was && !volumeName.test(nameOf(row))) problems.set(row.id, "badName")
+    else if (row.was && bytes < (parseQuantity(row.was.size) ?? 0)) problems.set(row.id, "shrinks")
+    else if (!row.was && !fits(nameOf(row), VOLUME_NAME)) problems.set(row.id, "badName")
     else if (!row.was && (names.get(nameOf(row)) ?? 0) > 1) problems.set(row.id, "nameTaken")
-    else if (!row.was && row.claimName !== null && !subdomain.test(row.claimName.trim()))
+    else if (!row.was && row.claimName !== null && !fits(row.claimName.trim(), CLAIM_NAME))
       problems.set(row.id, "badClaimName")
   }
   return problems

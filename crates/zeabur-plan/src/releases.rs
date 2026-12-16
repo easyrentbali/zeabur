@@ -15,11 +15,24 @@
 //! [k8s-controllerrevision]: https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/controller-revision-v1/
 
 use k8s_openapi::api::apps::v1::{ControllerRevision, ReplicaSet};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Container, Pod};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+use k8s_openapi::jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 use serde_json::Value;
 use zeabur_model::{WorkloadKind, WorkloadRef};
+
+use crate::json::{meta_of, read_at};
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the pod template as the workload would hold it again"
+)]
+type PodTemplateJson = Value;
 
 /// The annotation numbering a Deployment's ReplicaSets.
 pub const REVISION: &str = "deployment.kubernetes.io/revision";
@@ -53,9 +66,9 @@ pub struct Release {
     pub name: String,
     /// The images of its containers, in order.
     pub images: Vec<String>,
-    /// When it was made, RFC 3339.
+    /// When it was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created: Option<String>,
+    pub created_at: Option<Timestamp>,
     /// Why it was made, from `kubernetes.io/change-cause`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_cause: Option<String>,
@@ -65,7 +78,7 @@ pub struct Release {
     pub pods: ReleasePods,
     /// The pod template, as the workload would hold it again after a rollback.
     #[cfg_attr(feature = "openapi", schema(value_type = Object))]
-    pub template: Value,
+    pub template: PodTemplateJson,
     /// `template` as YAML, written as the object's YAML view writes it.
     #[serde(default)]
     #[cfg_attr(feature = "openapi", schema(required = true))]
@@ -76,13 +89,15 @@ fn is_controlled_by(meta: &ObjectMeta, kind: &str, name: &str) -> bool {
     zeabur_model::adapters::controller_of(meta).is_some_and(|o| o.kind == kind && o.name == name)
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn images(template: &Value) -> Vec<String> {
-    template
-        .pointer("/spec/containers")
-        .and_then(Value::as_array)
+    read_at::<Vec<Container>>(template, "/spec/containers")
         .into_iter()
         .flatten()
-        .filter_map(|c| c.get("image").and_then(Value::as_str).map(str::to_owned))
+        .filter_map(|c| c.image)
         .collect()
 }
 
@@ -90,8 +105,8 @@ fn annotation(meta: &ObjectMeta, name: &str) -> Option<String> {
     meta.annotations.as_ref()?.get(name).cloned()
 }
 
-fn created(meta: &ObjectMeta) -> Option<String> {
-    meta.creation_timestamp.as_ref().map(|t| t.0.to_string())
+fn created(meta: &ObjectMeta) -> Option<Timestamp> {
+    meta.creation_timestamp.as_ref().map(|t| t.0)
 }
 
 /// The releases of `workload`, newest first.
@@ -99,6 +114,10 @@ fn created(meta: &ObjectMeta) -> Option<String> {
 /// `object` is the workload as JSON; `replica_sets`, `revisions` and `pods` are those of its
 /// namespace (only the ones it controls are used). Jobs and CronJobs have no releases.
 #[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub fn releases(
     workload: &WorkloadRef,
     object: &Value,
@@ -117,12 +136,13 @@ pub fn releases(
     out
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn deployment_releases(name: &str, object: &Value, replica_sets: &[ReplicaSet]) -> Vec<Release> {
-    let current = object
-        .pointer("/metadata/annotations")
-        .and_then(|a| a.get(REVISION))
-        .and_then(Value::as_str)
-        .and_then(|r| r.parse::<i64>().ok());
+    let current = annotation(&meta_of(object), REVISION).and_then(|r| r.parse::<i64>().ok());
     replica_sets
         .iter()
         .filter(|rs| is_controlled_by(&rs.metadata, "Deployment", name))
@@ -140,7 +160,7 @@ fn deployment_releases(name: &str, object: &Value, replica_sets: &[ReplicaSet]) 
                 revision,
                 name: rs.metadata.name.clone().unwrap_or_default(),
                 images: images(&template),
-                created: created(&rs.metadata),
+                created_at: created(&rs.metadata),
                 change_cause: annotation(&rs.metadata, CHANGE_CAUSE),
                 current: current == Some(revision),
                 pods: ReleasePods {
@@ -154,6 +174,11 @@ fn deployment_releases(name: &str, object: &Value, replica_sets: &[ReplicaSet]) 
         .collect()
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 fn revision_releases(
     workload: &WorkloadRef,
     object: &Value,
@@ -166,9 +191,8 @@ fn revision_releases(
         .filter(|r| is_controlled_by(&r.metadata, kind, &workload.name))
         .collect();
     let newest = owned.iter().map(|r| r.revision).max();
-    let update = object
-        .pointer("/status/updateRevision")
-        .and_then(Value::as_str);
+    let update = read_at::<String>(object, "/status/updateRevision");
+    let update = update.as_deref();
     owned
         .into_iter()
         .filter_map(|r| {
@@ -206,7 +230,7 @@ fn revision_releases(
             Some(Release {
                 revision: r.revision,
                 images: images(&template),
-                created: created(&r.metadata),
+                created_at: created(&r.metadata),
                 change_cause: annotation(&r.metadata, CHANGE_CAUSE),
                 current,
                 pods: ReleasePods {

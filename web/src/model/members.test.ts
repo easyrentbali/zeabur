@@ -5,8 +5,6 @@ import {
   accessGains,
   accessLosses,
   accessSummary,
-  canChangeAccess,
-  canRemoveMember,
   chosenOf,
   filterMembers,
   grantableProjects,
@@ -24,9 +22,9 @@ import {
   pickerHasFilter,
   pickerProjects,
   projectPeople,
+  signInWarning,
   sortMembers,
   writeCounts,
-  writtenName,
   type Member,
   type Passkey,
   type ProjectGrant,
@@ -48,6 +46,8 @@ const member = (username: string, patch: Partial<Member> = {}): Member => ({
   sessions: 0,
   invitations: 0,
   you: false,
+  canRemove: true,
+  canChangeAccess: true,
   origin: { ...origin, kind: "User", name: username },
   ...patch,
 })
@@ -88,14 +88,22 @@ describe("members", () => {
     expect(needsBackup(member("a", { passkeys: [passkey("1"), passkey("2")] }))).toBe(false)
   })
 
+  it("counts a password and linked accounts as ways to sign in", () => {
+    const linked = { id: "c-g", provider: "GitHub", origin }
+    const password = { id: "c-p", secondFactor: false, origin }
+    expect(signInWarning(member("a", { passkeys: [] }))).toBe("cannot")
+    expect(signInWarning(member("a", { passkeys: [], password }))).toBe("single")
+    expect(signInWarning(member("a", { passkeys: [], linked: [linked] }))).toBe("single")
+    expect(signInWarning(member("a", { linked: [linked] }))).toBe(undefined)
+    expect(signInWarning(member("a", { linked: [linked], password }))).toBe(undefined)
+  })
+
   it("keeps your own last passkey, never someone else's", () => {
     expect(passkeyKept(member("a", { you: true }))).toBe("last")
     expect(passkeyKept(member("a", { you: true, passkeys: [passkey("1"), passkey("2")] }))).toBe(
       undefined,
     )
     expect(passkeyKept(member("a"))).toBe(undefined)
-    expect(canRemoveMember(member("a", { you: true }))).toBe(false)
-    expect(canRemoveMember(member("a"))).toBe(true)
   })
 
   it("says why links cannot be made or would not work", () => {
@@ -279,12 +287,12 @@ describe("project roles", () => {
     expect(accessGains(member("ada", { role: "admin" }), true, new Map()).admin).toBe(false)
   })
 
-  it("names a plan's objects and counts its writes", () => {
-    expect(writtenName({ kind: "Invitation", name: "inv-" })).toBe("inv-…")
-    expect(writtenName({ kind: "RoleBinding", name: "zeabur-member-cy" })).toBe("zeabur-member-cy")
-    expect(
-      writeCounts([{ action: "delete" }, { action: "create" }, { action: "delete" }]),
-    ).toStrictEqual({ create: 1, patch: 0, delete: 2 })
+  it("counts a plan's writes", () => {
+    expect(writeCounts(["delete", "create", "delete"])).toStrictEqual({
+      create: 1,
+      patch: 0,
+      delete: 2,
+    })
   })
 
   it("names what a change of access takes away", () => {
@@ -302,14 +310,6 @@ describe("project roles", () => {
     expect(accessLosses(member("ada", { role: "admin" }), false, new Map()).admin).toBe(true)
   })
 
-  it("changes access only when the member's roles are known, and never your own", () => {
-    expect(canChangeAccess(member("bob"), true)).toBe(false)
-    expect(canChangeAccess(member("bob"), false)).toBe(true)
-    expect(canChangeAccess(member("bob", { projects: [] }), true)).toBe(true)
-    expect(canChangeAccess(member("ada", { role: "admin" }), true)).toBe(true)
-    expect(canChangeAccess(member("ada", { role: "admin", you: true }), true)).toBe(false)
-  })
-
   it("tells a member without a role apart from an admin or a kubeconfig refused", () => {
     const refused = {
       type: "/problems/forbidden",
@@ -320,12 +320,10 @@ describe("project roles", () => {
       kind: "forbidden",
       kubernetes: { code: 403, reason: "Forbidden", message: "" },
     } as Problem
-    const bob = { username: "zeabur:bob", groups: [] }
+    const bob = { member: true, admin: false }
     expect(lacksProjectRole(refused, bob)).toBe(true)
-    expect(lacksProjectRole(refused, { username: "zeabur:ada", groups: ["zeabur:admins"] })).toBe(
-      false,
-    )
-    expect(lacksProjectRole(refused, { username: "kubernetes-admin", groups: [] })).toBe(false)
+    expect(lacksProjectRole(refused, { member: true, admin: true })).toBe(false)
+    expect(lacksProjectRole(refused, { member: false, admin: false })).toBe(false)
     expect(lacksProjectRole(refused, undefined)).toBe(false)
     expect(lacksProjectRole({ ...refused, kind: "unavailable", kubernetes: undefined }, bob)).toBe(
       false,

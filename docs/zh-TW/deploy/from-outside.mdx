@@ -1,0 +1,190 @@
+---
+title: 從自己的電腦或 CI 連線
+description: 用自己的帳號登入，在電腦上用 kubectl 和 psql 或 DBeaver 開資料庫、上傳資料夾；用 API 權杖從 GitHub Actions 上傳。
+---
+
+kubectl 和 `zeaburctl up` 都用 kubeconfig 操作叢集，只經由 TCP 6443 上的 kube-apiserver 連進去，所以資料庫和建置用的 registry 都不需要公開位址。能做的事也只限於 kubeconfig 的角色。
+
+- **在自己的電腦上**，用自己的 Zeabur 開源版帳號經由 Zeabur Identity 登入，不需要找管理員。
+- **在 CI 裡**沒有人能登入，所以改用管理員建立的 [API 權杖](../reference/api-tokens.mdx)。
+
+範例用專案 `shop`、PostgreSQL 資料庫 `orders` 和服務 `web`。
+
+## 開始前
+
+- 電腦上已經裝好 [kubectl](https://kubernetes.io/docs/tasks/tools/)。要上傳資料夾的話，也要裝好 [zeaburctl](../reference/zeaburctl.mdx)。
+- 你或權杖在 `shop` 是**開發者**。**檢視者**不能連線，也不能上傳。
+- 你的電腦或 CI runner 連得到 kube-apiserver 的 TCP 6443。
+- 要上傳資料夾的話，叢集裡要裝好 Zeabur Builder。
+
+## 從自己的電腦連線
+
+### 用 kubectl 登入
+
+電腦上要先裝好 [kubelogin](https://github.com/int128/kubelogin)（`kubectl oidc-login`）。用 Krew 或 Nix 安裝的話，kubelogin 是 kubectl 的外掛；用 Homebrew 安裝的話，下面 kubeconfig 裡的 `command: kubectl` 要改成 `command: kubelogin`，並拿掉 `args` 裡的 `oidc-login`。
+
+1. 準備四個值：
+
+   - **叢集的名稱**，例如 `prod`。kubeconfig 的叢集、使用者和 context 都用這個名稱，不會跟你其他叢集撞名。
+   - **API 位址**，例如 `https://203.0.113.10:6443`。怎麼找可以看[找出 API 位址](../reference/api-tokens.mdx#找出-api-位址)。
+   - **簽發者**，也就是 Zeabur Identity 的位址。Zeabur 開源版在 `https://zeabur.example.com` 的話，簽發者就是 `https://identity.example.com`，也是你登入 Zeabur 開源版時看到的那個頁面。
+   - **叢集的 CA 憑證**。在伺服器節點上是 `/etc/rancher/k3s/k3s.yaml`（K3s）或 `/etc/rancher/rke2/rke2.yaml`（RKE2）裡的 `certificate-authority-data`。可以從電腦用 SSH 讀出來，或請管理員給你：
+
+     ```sh
+     CA=$(ssh root@203.0.113.10 "grep certificate-authority-data /etc/rancher/k3s/k3s.yaml" | awk '{print $2}')
+     ```
+
+2. 寫出 kubeconfig。這份 kubeconfig 一開始就在你的專案 `shop`，之後不加 `--project` 時 zeaburctl 也用這個專案：
+
+   ```sh
+   CLUSTER=prod
+   SERVER=https://203.0.113.10:6443
+   ISSUER=https://identity.example.com
+   mkdir -p ~/.kube
+   (umask 077; cat > ~/.kube/$CLUSTER.yaml <<EOF
+   apiVersion: v1
+   kind: Config
+   clusters:
+   - name: $CLUSTER
+     cluster:
+       server: $SERVER
+       certificate-authority-data: $CA
+   users:
+   - name: $CLUSTER
+     user:
+       exec:
+         apiVersion: client.authentication.k8s.io/v1
+         interactiveMode: IfAvailable
+         command: kubectl
+         args: [oidc-login, get-token,
+           --oidc-issuer-url=$ISSUER,
+           --oidc-client-id=kubectl,
+           --oidc-use-access-token,
+           --listen-address=127.0.0.1:8000,
+           --oidc-redirect-url=http://127.0.0.1:8000/]
+   contexts:
+   - name: $CLUSTER
+     context: {cluster: $CLUSTER, user: $CLUSTER, namespace: shop}
+   current-context: $CLUSTER
+   EOF
+   )
+   ```
+
+   `kubectl` 是 Zeabur 開源版為 kubelogin 在 Zeabur Identity 註冊的用戶端。`--oidc-use-access-token` 要留著，kube-apiserver 只接受 Zeabur Identity 的存取權杖，不接受 ID 權杖。
+
+3. 登入。第一個 kubectl 指令會在瀏覽器打開 Zeabur Identity 的登入頁。
+
+   ```sh
+   export KUBECONFIG=~/.kube/$CLUSTER.yaml
+   kubectl auth whoami
+   kubectl auth can-i --list
+   ```
+
+   `kubectl auth whoami` 會顯示 `zeabur:` 加上你的使用者名稱，例如 `zeabur:alice`。開發者會在清單裡看到 `pods/portforward` 和 `create`。kubelogin 會讓你維持登入一段時間，之後的指令不會每次都要用通行金鑰。見[用 kubectl 操作](../reference/permissions.mdx#用-kubectl-操作)。
+
+要連另一個叢集，就用那個叢集的名稱、API 位址、簽發者和 CA 憑證再做一次。
+
+#### 交給 Agent 寫 kubeconfig
+
+Claude Code 或 Codex 這類 Coding Agent 可以替你做這幾步。貼上這段提示，換成你自己的位址和名稱：
+
+```text
+照著 https://oss.zeabur.com/zh-TW/docs/zeabur/deploy/from-outside.md 的「用 kubectl 登入」，幫我寫一個用我自己的帳號登入 Zeabur 開源版叢集的 kubeconfig。
+Zeabur 開源版在 https://zeabur.example.com。叢集、使用者和 context 都命名為「prod」。
+照頁面說的找出 CA 憑證、API 位址和簽發者。如果是用管理員的 kubeconfig 或在伺服器上讀到的，只拿來讀這些值，不要複製進新的 kubeconfig。
+最後用新的 kubeconfig 執行 kubectl auth whoami，讓我在瀏覽器登入，再把印出的結果給我看。
+```
+
+你用通行金鑰登入時，Agent 會停下來等。做完後，`kubectl auth whoami` 會顯示你自己的 `zeabur:<使用者名稱>`。
+
+### 開資料庫
+
+資料庫頁面的**從叢集外連線**會用這個資料庫自己的名稱列出這些指令，從那裡複製就好。以 `shop` 裡的 `orders` 為例：
+
+1. 把本機連接埠轉送到資料庫的 Service。使用期間讓指令一直執行，用完按 Ctrl-C 結束：
+
+   ```sh
+   kubectl -n shop port-forward svc/orders-rw 15432:5432
+   ```
+
+2. 在另一個終端機讀取資料庫 Secret 裡的密碼：
+
+   ```sh
+   kubectl -n shop get secret orders-app -o go-template='{{.data.password | base64decode}}'
+   ```
+
+3. 用戶端連到 `127.0.0.1` 上的連線字串，把 `<password>` 換成密碼：
+
+   ```text
+   postgresql://app:<password>@127.0.0.1:15432/app
+   ```
+
+叢集不會有任何變動。這些指令在 PowerShell、zsh 和 bash 裡都一樣。本機連接埠是資料庫連接埠加 10000，所以用戶端裡存好的連線能繼續用。
+
+- **psql**：把連線字串加上引號交給 `psql`，例如 `psql 'postgresql://app:<password>@127.0.0.1:15432/app'`。
+- **DBeaver**：新增 PostgreSQL 連線，主機填 `127.0.0.1`，連接埠填 `15432`，資料庫、使用者名稱和密碼照連線字串填。
+
+MySQL 和 MariaDB 的連線字串以 `mysql://` 開頭，MongoDB 是 `mongodb://`，Dragonfly 是 `redis://`。MongoDB 的連線字串直接連到其中一個副本（`directConnection=true`），因為其他副本的位址只能在叢集內部使用。副本超過一個時，連到的副本不一定是主要副本，這時資料庫會拒絕寫入。服務也一樣：`kubectl -n shop port-forward svc/web 8080:80` 之後，用 `127.0.0.1:8080` 連線。
+
+### 上傳資料夾
+
+```sh
+zeaburctl up --service web
+```
+
+`zeaburctl up` 會打包目前的資料夾，經由 kube-apiserver 送到建置用的 registry，再開始建置服務。`web` 不存在時，指令會先問你，再建立這個服務。新服務要加上 `--port 8080`，指明應用程式監聽的連接埠。資料夾上傳完、建置開始後，指令就結束，建置完成時服務會部署新的建置結果。細節見 [`up`](../reference/zeaburctl.mdx#up)。
+
+## 從 CI 連線
+
+1. 請管理員建立在 `shop` 是**開發者**的 API 權杖，再照[把權杖做成 kubeconfig](../reference/api-tokens.mdx#把權杖做成-kubeconfig) 做成 kubeconfig。權杖只在一個專案有角色時，kubeconfig 一開始就在那個專案；不然每個指令都要加 `--project shop`。
+2. 把 kubeconfig 存成 repository 的 secret，不要放進 repository：
+
+   ```sh
+   gh secret set KUBECONFIG_DATA < deploy-shop.yaml
+   ```
+
+3. 加一個 workflow，例如 `.github/workflows/deploy.yml`：
+
+   ```yaml
+   name: Deploy
+   on:
+     push:
+       branches: [main]
+   jobs:
+     deploy:
+       runs-on: ubuntu-latest
+       steps:
+         - uses: actions/checkout@v4
+         - name: Install zeaburctl
+           env:
+             GH_TOKEN: ${{ github.token }}
+           run: |
+             gh release download --repo zeabur-oss/zeabur \
+               --pattern 'zeaburctl-v*-linux-amd64.tar.gz' --pattern SHA256SUMS
+             sha256sum --check --ignore-missing SHA256SUMS
+             tar -xzf zeaburctl-v*-linux-amd64.tar.gz zeaburctl
+             sudo install zeaburctl /usr/local/bin/
+         - name: Upload
+           env:
+             KUBECONFIG_DATA: ${{ secrets.KUBECONFIG_DATA }}
+           run: |
+             export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+             (umask 077; printf '%s' "$KUBECONFIG_DATA" > "$KUBECONFIG")
+             zeaburctl up . --project shop --service web --port 8080
+   ```
+
+`gh release download` 不指定 tag 時會下載最新版。要固定版本，就在 `download` 後面加上 tag，例如 `v0.3.3`。要一併驗證簽章，見[發行檔與驗證](../reference/releases.mdx)。
+
+在 CI 裡指令不會發問，所以一定要給 `--service`；kubeconfig 一開始不在某個專案時，也要給 `--project`。`--port` 只對新服務有用，新服務沒有設定的話，就不接受連線。服務已經存在時，指令不改服務的建置設定。
+
+## 連不上時
+
+| 看到什麼 | 原因與處理 |
+|---|---|
+| 指令等了一陣子，接著說連不到叢集 | 這台機器連不到 TCP 6443。請在伺服器的防火牆或雲端供應商的安全群組開放這個連接埠。GitHub 代管的 runner 沒有固定位址，可能要改用自架 runner，或用 VPN 連到伺服器。 |
+| 錯誤說憑證對這個名稱或位址無效 | API 憑證沒有涵蓋 `server` 裡的位址。把位址加到 K3s 或 RKE2 設定檔的 `tls-san`（Zeatend 是 `host.tlsSan`），再重新啟動 K3s 或 RKE2。 |
+| `not allowed to forward a port to zot/zot:5000` | 你或權杖在任何專案都不是**開發者**，或是建置用的 registry 在上次儲存權限之後才安裝。請管理員[變更權限](../cluster/members.mdx#變更權限)，把你的帳號或權杖的權限再儲存一次。見[建置用 registry 裡的映像檔](../reference/permissions.mdx#建置用-registry-裡的映像檔)。 |
+| `not allowed to forward a port to shop/…` | 你或權杖在這個專案是**檢視者**。請管理員改成**開發者**。 |
+| `Name the project with --project` | kubeconfig 一開始不在任何專案。請加上 `--project`，或執行 `kubectl config set-context --current --namespace <專案>`。 |
+| `Zeabur Builder is not installed in this cluster` | 安裝 Zeabur Builder，或改成部署映像檔，不上傳資料夾。 |
+| `401 Unauthorized` | 登入或權杖過期了。在自己的電腦上，再執行一次指令並重新登入；在 CI 裡，更新權杖後重新存一次 kubeconfig。 |

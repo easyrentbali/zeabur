@@ -3,7 +3,7 @@ import type { Translate } from "@/i18n"
 import type { Edge, Evidence } from "@/model/connections"
 
 function evidenceText(evidence: Evidence, t: Translate): string {
-  switch (evidence.basis) {
+  switch (evidence.type) {
     case "route":
       return t("edge.route")
     case "sharedObject":
@@ -17,8 +17,6 @@ function evidenceText(evidence: Evidence, t: Translate): string {
   }
 }
 
+// Evidence differs by container, which the words leave out, so the same words show once.
 export const edgeText = (edge: Edge, t: Translate) =>
-  t(
-    "edge.reasons",
-    edge.evidence.map((e) => evidenceText(e, t)),
-  )
+  t("edge.reasons", [...new Set(edge.evidence.map((e) => evidenceText(e, t)))])

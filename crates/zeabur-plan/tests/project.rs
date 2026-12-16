@@ -2,15 +2,21 @@
 //! Namespace that changes the one label or the annotations asked for and nothing else, applies
 //! to the Namespace as stored, and is refused for the namespaces Kubernetes keeps for itself.
 
+#![allow(
+    clippy::disallowed_types,
+    clippy::disallowed_methods,
+    reason = "tests build JSON fixtures"
+)]
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
     use zeabur_graph::Snapshot;
-    use zeabur_model::{ProjectIcon, Tool, WorkloadKind, WorkloadRef};
+    use zeabur_model::{ProjectIcon, WorkloadKind, WorkloadRef};
     use zeabur_plan::json::apply_patch;
     use zeabur_plan::{
-        Change, Conventions, ErrorKind, Input, NodeCapacity, Plan, PlanError, PlanRequest, Warning,
-        Write, plan, plan_with,
+        Change, ClusterFacts, Conventions, ErrorKind, Input, NodeCapacity, Plan, PlanError,
+        PlanRequest, Reads, Warning, Write, plan, plan_with,
     };
 
     const LABEL: &str = "zeabur.com/project";
@@ -40,8 +46,14 @@ mod tests {
         let snapshot = Snapshot::default();
         plan(
             Input {
-                storage_classes: None,
-                namespace,
+                reads: Reads {
+                    namespace,
+                    ..Reads::default()
+                },
+                cluster: ClusterFacts {
+                    storage_classes: None,
+                    ..ClusterFacts::default()
+                },
                 ..Input::new(&snapshot, "2026-10-15T00:00:00Z")
             },
             &PlanRequest { changes },
@@ -185,17 +197,31 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::NotFound);
     }
 
-    /// A label Argo CD set (the namespace is adopted in Git) would come back on its next sync.
+    const WARN: &str = "pod-security.kubernetes.io/warn";
+
     #[test]
-    fn a_project_label_a_tool_owns_is_not_removed() {
+    fn warning_at_restricted_adds_the_warn_label_and_nothing_else() {
+        let stored = shop(true);
+        let change: Change = serde_json::from_value(json!({"op": "warnRestricted"})).unwrap();
+        let plan = planned(Some(&stored), vec![change]).unwrap();
+        let (after, _) = applied(&plan, &stored);
+        only(&stored, &after, "labels", WARN, Some("restricted"));
+    }
+
+    #[test]
+    fn warning_at_restricted_is_refused_with_a_warn_label_or_outside_a_project() {
         let mut stored = shop(true);
-        stored["metadata"]["managedFields"] = json!([{
-            "manager": "argocd-controller", "operation": "Apply", "apiVersion": "v1",
-            "fieldsType": "FieldsV1",
-            "fieldsV1": {"f:metadata": {"f:labels": {"f:zeabur.com/project": {}}}}
-        }]);
-        let error = planned(Some(&stored), vec![Change::Unadopt]).unwrap_err();
-        assert_eq!(error.managed_by, Some(Tool::ArgoCd));
+        stored["metadata"]["labels"][WARN] = json!("baseline");
+        let error = planned(Some(&stored), vec![Change::WarnRestricted]).unwrap_err();
+        assert_eq!(
+            (error.kind, error.code.as_str()),
+            (ErrorKind::Conflict, "already_warns")
+        );
+        let error = planned(Some(&shop(false)), vec![Change::WarnRestricted]).unwrap_err();
+        assert_eq!(
+            (error.kind, error.code.as_str()),
+            (ErrorKind::Conflict, "not_adopted")
+        );
     }
 
     fn details(name: Option<&str>, description: Option<&str>, icon: Option<ProjectIcon>) -> Change {
@@ -352,8 +378,14 @@ mod tests {
         let snapshot = Snapshot::default();
         plan(
             Input {
-                namespace: Some(namespace),
-                node_capacity: capacity,
+                reads: Reads {
+                    namespace: Some(namespace),
+                    ..Reads::default()
+                },
+                cluster: ClusterFacts {
+                    node_capacity: capacity,
+                    ..ClusterFacts::default()
+                },
                 ..Input::new(&snapshot, "2026-10-15T00:00:00Z")
             },
             &PlanRequest { changes },
@@ -425,8 +457,14 @@ mod tests {
             changes: vec![change],
         };
         let input = Input {
-            storage_classes: None,
-            namespace: Some(&stored),
+            reads: Reads {
+                namespace: Some(&stored),
+                ..Reads::default()
+            },
+            cluster: ClusterFacts {
+                storage_classes: None,
+                ..ClusterFacts::default()
+            },
             ..Input::new(&snapshot, "2026-10-15T00:00:00Z")
         };
         let adopted = plan_with(input, &request(Change::Adopt), &conventions).unwrap();
@@ -435,7 +473,10 @@ mod tests {
         assert!(after["metadata"]["labels"].get(LABEL).is_none());
 
         let named = Input {
-            namespace: Some(&after),
+            reads: Reads {
+                namespace: Some(&after),
+                ..input.reads
+            },
             ..input
         };
         let change = details(Some("Shop"), None, None);
@@ -455,7 +496,10 @@ mod tests {
         );
         let zeaburs = shop(true);
         let theirs = Input {
-            namespace: Some(&zeaburs),
+            reads: Reads {
+                namespace: Some(&zeaburs),
+                ..input.reads
+            },
             ..input
         };
         assert_eq!(
@@ -481,7 +525,10 @@ mod tests {
         };
         plan(
             Input {
-                namespace: existing,
+                reads: Reads {
+                    namespace: existing,
+                    ..Reads::default()
+                },
                 ..Input::new(&snapshot, "2026-10-23T00:00:00Z")
             },
             &PlanRequest {
@@ -493,8 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_project_is_a_baseline_namespace_with_the_project_label_and_a_default_account_without_token()
-     {
+    fn a_new_project_enforces_baseline_warns_restricted_and_has_a_default_account_without_token() {
         let plan = create("my-app", None, Some("  My app ")).unwrap();
         let account = plan
             .objects
@@ -520,7 +566,7 @@ mod tests {
                     LABEL: "true",
                     "pod-security.kubernetes.io/enforce": "baseline",
                     "pod-security.kubernetes.io/audit": "baseline",
-                    "pod-security.kubernetes.io/warn": "baseline",
+                    "pod-security.kubernetes.io/warn": "restricted",
                 },
                 "annotations": {"zeabur.com/display-name": "My app"}
             }})
@@ -541,7 +587,10 @@ mod tests {
         };
         let plan = plan(
             Input {
-                platform_namespaces: true,
+                cluster: ClusterFacts {
+                    platform_namespaces: true,
+                    ..ClusterFacts::default()
+                },
                 ..Input::new(&snapshot, "2026-10-26T00:00:00Z")
             },
             &PlanRequest {
@@ -559,7 +608,8 @@ mod tests {
         };
         assert_eq!(
             body,
-            &zeabur_model::kernel::isolation::project_policy("my-app")
+            &serde_json::to_value(zeabur_model::kernel::isolation::project_policy("my-app"))
+                .unwrap()
         );
         // Without the label nothing tells which namespaces to let in: no policy.
         let unlabelled = create("my-app", None, None).unwrap();

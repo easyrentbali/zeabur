@@ -6,19 +6,22 @@
 //!   ([`zeabur_model::kernel::isolation::PLATFORM_LABEL`]), it also writes the project's
 //!   `NetworkPolicy` ([`zeabur_model::kernel::isolation`]); without the label, Zeabur cannot tell
 //!   which namespaces the ingress controller and the operators run in. The Pod Security labels
-//!   enforce, audit and warn at `baseline` [k8s-psa-labels], whatever the cluster's default, so a
-//!   new project's pods are held to the same level on every cluster: an image that runs as root
-//!   starts, and a pod that reaches the host does not. Each service can still meet `restricted`
-//!   (the `pod_security` module). kube-apiserver refuses the Namespace (`409 AlreadyExists`) if the
-//!   name was taken since the plan, which refuses a name that exists when it plans. It also writes
-//!   the `default` `ServiceAccount` with `automountServiceAccountToken: false`, so a pod that names
-//!   no ServiceAccount gets no token. A workload that calls the Kubernetes API names a
-//!   ServiceAccount of its own.
+//!   enforce and audit `baseline` [k8s-psa-labels], whatever the cluster's default, so a new
+//!   project's pods are held to the same level on every cluster: an image that runs as root starts,
+//!   and a pod that reaches the host does not. They warn at `restricted`, so the plan's dry run
+//!   returns kube-apiserver's warning for a workload that breaks it, and a service can be made to
+//!   meet it (the `pod_security` module). kube-apiserver refuses the Namespace (`409
+//!   AlreadyExists`) if the name was taken since the plan, which refuses a name that exists when it
+//!   plans. It also writes the `default` `ServiceAccount` with `automountServiceAccountToken:
+//!   false`, so a pod that names no ServiceAccount gets no token. A workload that calls the
+//!   Kubernetes API names a ServiceAccount of its own.
 //! - **Adopting** adds one label, `zeabur.com/project: "true"`; **letting go** removes it. Nothing
 //!   else on the Namespace changes, and nothing in it: a namespace that is no longer adopted keeps
 //!   every object, and is only no longer shown as a project.
 //! - **Details** are three annotations (display name, description, icon), set, replaced or removed
 //!   one by one.
+//! - **Warning at `restricted`** adds the warn label a new project has to a project without one,
+//!   such as a namespace made before Zeabur wrote it or adopted from elsewhere.
 //! - **Build limits** are two annotations (build memory, build CPU) that Zeabur Builder reads,
 //!   handled the same way; a value is a Kubernetes quantity above zero.
 //!
@@ -26,21 +29,25 @@
 //! `resourceVersion` (a Namespace has no `metadata.generation`), with every value it replaces or
 //! removes tested first; JSON Patch `add` of one map key leaves the other keys as they are
 //! [rfc6902-add]. A label or annotation another tool owns (Argo CD, Flux, Helm) is refused, as
-//! for any field ([`crate::fields::reapplying_tool`]): the tool would restore it.
+//! for any field ([`crate::PlannedObject::answered`]): the tool would restore it.
 //!
 //! The namespaces Kubernetes keeps for itself (`kube-` prefix,
-//! [`zeabur_model::kernel::names::is_system_namespace`]) are never adopted, nor the one of node
-//! shells ([`NODE_SHELL_NAMESPACE`]), which only cluster administrators may use.
+//! [`zeabur_model::kernel::names::is_system_namespace`]) are never adopted, nor the ones only
+//! cluster administrators may use ([`admin_only_namespace`]): node shells and API tokens.
 //!
 //! [rfc6902-add]: https://www.rfc-editor.org/rfc/rfc6902#section-4.1
 //! [k8s-psa-labels]: https://kubernetes.io/docs/concepts/security/pod-security-admission/#pod-security-admission-labels-for-namespaces
 
-use k8s_openapi::api::core::v1::ServiceAccount;
+use std::collections::BTreeMap;
+
+use k8s_openapi::api::core::v1::{Namespace, ServiceAccount};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use serde_json::{Value, json};
+use zeabur_model::kernel::dns::is_dns_label;
 use zeabur_model::kernel::isolation::{PROJECT_POLICY, project_policy};
 use zeabur_model::kernel::names::{
-    ANNOTATION_BUILD_CPU, ANNOTATION_BUILD_MEMORY, Conventions, NODE_SHELL_NAMESPACE,
+    ANNOTATION_BUILD_CPU, ANNOTATION_BUILD_MEMORY, Conventions, admin_only_namespace,
     is_system_namespace,
 };
 use zeabur_model::kernel::quantity;
@@ -49,17 +56,15 @@ use zeabur_model::{
 };
 
 use crate::change::{Target, Warning};
-use crate::checks::is_dns_label;
-use crate::fields::Step;
-use crate::json::{add, pointer, remove, replace, test};
-use crate::plan::{ErrorKind, PlanError, Planner, Working, error};
+use crate::json::{add, meta_of, pointer, remove, replace, test, value_of};
+use crate::plan::{ErrorKind, PlanError, Planner, Working, error, to_json};
 
-fn node_shell_namespace(name: &str) -> PlanError {
+fn admin_namespace(name: &str, holds: &str) -> PlanError {
     error(
         ErrorKind::SystemNamespace,
         "system_namespace",
         format!(
-            "{name} holds node shells, which only cluster administrators may use; it cannot be a \
+            "{name} holds {holds}, which only cluster administrators may use; it cannot be a \
              project."
         ),
     )
@@ -71,32 +76,52 @@ pub const DEFAULT_ACCOUNT: &str = "default";
 /// The value of the project label.
 const ADOPTED: &str = "true";
 
-/// A new project's Namespace: the project label, the Pod Security labels at `level`, and the
-/// display name when given.
+/// A new project's Namespace: the project label, the Pod Security labels (enforce and audit at
+/// `level`, warn at `restricted`), and the display name when given.
 #[must_use]
+#[expect(
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub fn project_namespace(
     conventions: &Conventions,
     name: &str,
     display_name: Option<&str>,
     level: PodSecurityLevel,
 ) -> Value {
+    value_of(&new_namespace(conventions, name, display_name, level))
+}
+
+fn new_namespace(
+    conventions: &Conventions,
+    name: &str,
+    display_name: Option<&str>,
+    level: PodSecurityLevel,
+) -> Namespace {
     let level = level.as_str();
-    let mut metadata = json!({
-        "name": name,
-        "labels": {
-            conventions.project_label.clone(): ADOPTED,
-            PodSecurityLevel::ENFORCE: level,
-            PodSecurityLevel::AUDIT: level,
-            PodSecurityLevel::WARN: level,
+    let labels = BTreeMap::from([
+        (conventions.project_label.to_string(), ADOPTED.to_owned()),
+        (PodSecurityLevel::ENFORCE.to_owned(), level.to_owned()),
+        (PodSecurityLevel::AUDIT.to_owned(), level.to_owned()),
+        (
+            PodSecurityLevel::WARN.to_owned(),
+            PodSecurityLevel::Restricted.as_str().to_owned(),
+        ),
+    ]);
+    Namespace {
+        metadata: ObjectMeta {
+            name: Some(name.to_owned()),
+            labels: Some(labels),
+            annotations: display_name.map(|display_name| {
+                BTreeMap::from([(
+                    conventions.display_name_annotation.to_string(),
+                    display_name.to_owned(),
+                )])
+            }),
+            ..ObjectMeta::default()
         },
-    });
-    if let (Some(display_name), Some(map)) = (display_name, metadata.as_object_mut()) {
-        map.insert(
-            "annotations".to_owned(),
-            json!({ conventions.display_name_annotation.clone(): display_name }),
-        );
+        ..Namespace::default()
     }
-    json!({"apiVersion": "v1", "kind": "Namespace", "metadata": metadata})
 }
 
 #[expect(
@@ -106,31 +131,23 @@ pub fn project_namespace(
 impl Planner<'_> {
     /// The working copy of the Namespace, and its name.
     fn namespace_object(&mut self) -> Result<(usize, String), PlanError> {
-        let object = self.input.namespace.ok_or_else(|| {
+        let object = self.input.reads.namespace.ok_or_else(|| {
             error(
                 ErrorKind::NotFound,
                 "unknown_namespace",
                 "The namespace could not be read.",
             )
         })?;
-        let name = object
-            .pointer("/metadata/name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let name = meta_of(object).name.unwrap_or_default();
         let index = self.working(Target::namespace(&name), object.clone());
         Ok((index, name))
     }
 
     fn adopted(&self, index: usize) -> bool {
         let conventions = self.conventions;
-        self.current(index)
-            .pointer(&pointer(&[
-                "metadata",
-                "labels",
-                &conventions.project_label,
-            ]))
-            .is_some()
+        meta_of(&self.current(index))
+            .labels
+            .is_some_and(|l| l.contains_key(&*conventions.project_label))
     }
 
     pub(crate) fn create_project(&mut self, display_name: Option<&str>) -> Result<(), PlanError> {
@@ -155,10 +172,10 @@ impl Planner<'_> {
                 ),
             ));
         }
-        if name == NODE_SHELL_NAMESPACE {
-            return Err(node_shell_namespace(&name));
+        if let Some(holds) = admin_only_namespace(&name) {
+            return Err(admin_namespace(&name, holds));
         }
-        if self.input.namespace.is_some() {
+        if self.input.reads.namespace.is_some() {
             return Err(error(
                 ErrorKind::Conflict,
                 "namespace_exists",
@@ -173,36 +190,44 @@ impl Planner<'_> {
             "display_name",
             "display name",
         )?;
-        let namespace =
-            project_namespace(conventions, &name, display_name, PodSecurityLevel::Baseline);
+        let namespace = to_json(&new_namespace(
+            conventions,
+            &name,
+            display_name,
+            PodSecurityLevel::Baseline,
+        ))?;
         self.objects.push(Working {
             target: Target::namespace(&name),
             original: None,
             current: namespace,
             operations: Vec::new(),
-            owners: Vec::new(),
             deleted: false,
+            foreground: false,
         });
         self.objects.push(Working {
             target: Target::of::<ServiceAccount>(DEFAULT_ACCOUNT),
             original: None,
-            current: json!({
-                "apiVersion": "v1", "kind": "ServiceAccount",
-                "metadata": {"name": DEFAULT_ACCOUNT, "namespace": name},
-                "automountServiceAccountToken": false,
-            }),
+            current: to_json(&ServiceAccount {
+                metadata: ObjectMeta {
+                    name: Some(DEFAULT_ACCOUNT.to_owned()),
+                    namespace: Some(name.clone()),
+                    ..ObjectMeta::default()
+                },
+                automount_service_account_token: Some(false),
+                ..ServiceAccount::default()
+            })?,
             operations: Vec::new(),
-            owners: Vec::new(),
             deleted: false,
+            foreground: false,
         });
-        if self.input.platform_namespaces {
+        if self.input.cluster.platform_namespaces {
             self.objects.push(Working {
                 target: Target::of::<NetworkPolicy>(PROJECT_POLICY),
                 original: None,
-                current: project_policy(&name),
+                current: serde_json::to_value(project_policy(&name)).unwrap_or_default(),
                 operations: Vec::new(),
-                owners: Vec::new(),
                 deleted: false,
+                foreground: false,
             });
         }
         Ok(())
@@ -221,8 +246,8 @@ impl Planner<'_> {
                 ),
             ));
         }
-        if name == NODE_SHELL_NAMESPACE {
-            return Err(node_shell_namespace(&name));
+        if let Some(holds) = admin_only_namespace(&name) {
+            return Err(admin_namespace(&name, holds));
         }
         if self.adopted(index) {
             return Err(error(
@@ -231,11 +256,6 @@ impl Planner<'_> {
                 format!("{name} is already a project."),
             ));
         }
-        self.claim(
-            index,
-            &steps("labels", &conventions.project_label),
-            &shown("labels", &conventions.project_label),
-        )?;
         let operations = set_key(
             &self.current(index),
             "labels",
@@ -245,6 +265,10 @@ impl Planner<'_> {
         self.patch(index, operations)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     pub(crate) fn unadopt(&mut self) -> Result<(), PlanError> {
         let conventions = self.conventions;
         let (index, name) = self.namespace_object()?;
@@ -256,11 +280,6 @@ impl Planner<'_> {
                 format!("{name} is not a project."),
             ));
         };
-        self.claim(
-            index,
-            &steps("labels", &conventions.project_label),
-            &shown("labels", &conventions.project_label),
-        )?;
         self.patch(index, vec![test(&path, value), remove(&path)])
     }
 
@@ -310,6 +329,39 @@ impl Planner<'_> {
         )
     }
 
+    /// Adds the label that warns at `restricted` (see [`project_namespace`]) to a project that
+    /// has no warn label.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
+    pub(crate) fn warn_restricted(&mut self) -> Result<(), PlanError> {
+        let (index, name) = self.namespace_object()?;
+        if !self.adopted(index) {
+            return Err(error(
+                ErrorKind::Conflict,
+                "not_adopted",
+                format!("{name} is not a project; adopt it first."),
+            ));
+        }
+        let current = self.current(index);
+        let path = pointer(&["metadata", "labels", PodSecurityLevel::WARN]);
+        if current.pointer(&path).is_some() {
+            return Err(error(
+                ErrorKind::Conflict,
+                "already_warns",
+                format!("{name} already has a Pod Security warn label."),
+            ));
+        }
+        let operations = set_key(
+            &current,
+            "labels",
+            PodSecurityLevel::WARN,
+            PodSecurityLevel::Restricted.as_str(),
+        );
+        self.patch(index, operations)
+    }
+
     pub(crate) fn build_limits(
         &mut self,
         memory: Option<&str>,
@@ -339,7 +391,7 @@ impl Planner<'_> {
                 ));
             }
         }
-        let capacity = self.input.node_capacity;
+        let capacity = self.input.cluster.node_capacity;
         if memory.is_some() || cpu.is_some() {
             match capacity {
                 Some(capacity) => {
@@ -383,6 +435,11 @@ impl Planner<'_> {
 
     /// Sets each annotation to its value, or removes it when there is none; those already so
     /// are left alone, and nothing to change is `unchanged`.
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "a plan's working object is a Value edited by JSON Patch"
+    )]
     fn set_annotations<const N: usize>(
         &mut self,
         index: usize,
@@ -398,11 +455,6 @@ impl Planner<'_> {
             if before.as_ref().and_then(Value::as_str) == value {
                 continue;
             }
-            self.claim(
-                index,
-                &steps("annotations", key),
-                &shown("annotations", key),
-            )?;
             let operations = match (before, value) {
                 (None, None) => continue,
                 (Some(before), None) => vec![test(&path, before), remove(&path)],
@@ -472,18 +524,13 @@ fn validate(
     Ok(())
 }
 
-/// The `managedFields` steps of one label or annotation.
-pub(crate) fn steps(map: &str, key: &str) -> Vec<Step> {
-    vec![Step::field("metadata"), Step::field(map), Step::field(key)]
-}
-
-/// The field as a plan names it.
-pub(crate) fn shown(map: &str, key: &str) -> String {
-    format!("metadata.{map}.{key}")
-}
-
 /// The operations adding `key: value` to the metadata map `map` (`labels`, `annotations`), which
 /// may not exist yet.
+#[expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "a plan's working object is a Value edited by JSON Patch"
+)]
 pub(crate) fn set_key(object: &Value, map: &str, key: &str, value: &str) -> Vec<Value> {
     if object.pointer(&pointer(&["metadata", map])).is_some() {
         vec![add(&pointer(&["metadata", map, key]), json!(value))]

@@ -24,17 +24,49 @@ export function dataFate(volume: Schemas.VolumeDeletion): DataFate {
 
 /** Whether `run` is a backup that succeeded within the last day. */
 export function recentBackup(run: Run | null | undefined, now = Date.now()): boolean {
-  if (!run || run.outcome !== "succeeded" || !run.finished) return false
-  const finished = new Date(run.finished).getTime()
+  if (!run || run.outcome !== "succeeded" || !run.finishedAt) return false
+  const finished = new Date(run.finishedAt).getTime()
   return !Number.isNaN(finished) && now - finished < RECENT_MS
+}
+
+type Backup = Schemas.BackupDeletion
+
+/** The project's backups that go with it, by what keeps them, those kept where the server
+ * could not tell, and those that stay. */
+export function backupFates(backups: Backup[]): {
+  going: { keptIn: string; backups: Backup[] }[]
+  unknown: Backup[]
+  staying: Backup[]
+} {
+  const going: { keptIn: string; backups: Backup[] }[] = []
+  for (const backup of backups) {
+    if (backup.fate !== "goes" || !backup.keptIn) continue
+    const group = going.find((g) => g.keptIn === backup.keptIn)
+    if (group) group.backups.push(backup)
+    else going.push({ keptIn: backup.keptIn, backups: [backup] })
+  }
+  return {
+    going,
+    unknown: backups.filter((b) => b.fate === "unknown"),
+    staying: backups.filter((b) => b.fate === "stays"),
+  }
+}
+
+/** How the project's data comes back after the deletion: with Velero's "Restore deleted project"
+ * when the cluster holds a Velero backup of the project, else from each database's or volume's
+ * own S3 backup that stays. */
+export function restoreAfterDeletion(backups: Backup[]): "project" | "s3" | undefined {
+  if (backups.some((b) => b.kind === "project")) return "project"
+  if (backups.some((b) => b.fate === "stays")) return "s3"
+  return undefined
 }
 
 /** The deletion warning of a plan, when it deletes the project. */
 export function projectDeletionOf(
   warnings: Schemas.PlanWarning[],
-): Extract<Schemas.PlanWarning, { code: "deletesProject" }> | undefined {
+): Extract<Schemas.PlanWarning, { type: "deletesProject" }> | undefined {
   for (const warning of warnings) {
-    if (warning.code === "deletesProject") return warning
+    if (warning.type === "deletesProject") return warning
   }
   return undefined
 }

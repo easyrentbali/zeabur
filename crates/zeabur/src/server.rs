@@ -13,13 +13,6 @@
 //! Every request but the health check passes [`zeabur_core::guard`] first: its `Host` must be
 //! the public URL's, and a request that changes something must come from Zeabur's own page.
 //!
-//! **Command line.** A request with no session cookie may carry `Authorization: Bearer <token>`,
-//! the person's own token for kube-apiserver (`zeaburctl up`). It must be a JWT from Zeabur
-//! Identity: Zeabur reads its `iss` and does not use another token. Zeabur acts with it as with
-//! a session's, so kube-apiserver checks the signature and decides what it may do. It is not
-//! kept, and a tools pod or Zeabur Proxy never gets it. The guard still applies, so such a client
-//! sends `Origin` and the custom header.
-//!
 //! **Idle sessions.** A request with the header [`BACKGROUND`] does not count as activity (see
 //! [`Activity`]): the interface sends it on requests it makes on its own after a minute without
 //! input, so an open tab does not keep a session alive.
@@ -37,13 +30,12 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use secrecy::ExposeSecret as _;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{Predicate, SizeAbove};
 use zeabur_api::ApiError;
 use zeabur_api::access::{ClusterAccess, Handoff};
 use zeabur_api::account::SignInPage;
-use zeabur_api::plan_token::PlanKey;
+use zeabur_api::sealing::PlanKey;
 use zeabur_api::services::proxy::ZeaburProxy;
 use zeabur_auth::client::{AuthError, OAuthClient};
 use zeabur_auth::cookie;
@@ -79,8 +71,6 @@ impl std::fmt::Debug for Connection {
 /// What the sign-in routes and the API share.
 pub(crate) struct Auth {
     pub(crate) public: BaseUrl,
-    /// The Zeabur Identity issuer. A bearer token must name it as `iss`.
-    pub(crate) issuer: BaseUrl,
     pub(crate) oauth: Arc<OAuthClient>,
     pub(crate) sessions: Arc<Sessions<Connection>>,
     pub(crate) connect: Bind<Connection>,
@@ -102,8 +92,6 @@ impl std::fmt::Debug for Auth {
 #[derive(Clone)]
 enum Signed {
     In(Credentials<Connection>),
-    /// A bearer token the request presented itself.
-    Token(Connection),
     IssuerDown,
 }
 
@@ -127,7 +115,39 @@ pub(crate) fn app(
     let access = Arc::new(SessionAccess {
         origin: auth.public.origin(),
     });
-    let api = zeabur_api::router_with_key(access, plan_key, settings, sign_in, zeabur_proxy)
+    #[cfg(feature = "ui")]
+    let interface = zeabur_ui::router_with_form_page(
+        zeabur_ui::assets(),
+        zeabur_api::cluster::github_app::CONTINUE_PATH,
+        settings.github.web_origin().as_deref(),
+    );
+    let options = zeabur_api::Options {
+        terminals: zeabur_api::tools::connect(&settings.terminal),
+        store_http: Some(Arc::new(zeabur_api::services::direct::Direct::new(
+            zeabur_http::Reach::Public,
+            &zeabur_http::tls(settings.trusted_ca.as_deref()),
+        ))),
+        settings,
+        plan_key: Some(Arc::new(plan_key)),
+        sign_in,
+        zeabur_proxy,
+        used: auth.telemetry.is_on().then(|| {
+            let telemetry = Arc::clone(&auth.telemetry);
+            let clock = Arc::clone(&auth.clock);
+            let used: zeabur_api::used::Used =
+                Arc::new(move |feature| telemetry.used(feature, clock()));
+            used
+        }),
+        changes: auth.telemetry.is_on().then(|| {
+            let telemetry = Arc::clone(&auth.telemetry);
+            let changes: zeabur_api::measure::Changes =
+                Arc::new(move |report| telemetry.changed(&report));
+            changes
+        }),
+        reach: zeabur_http::Reach::Public,
+        ..zeabur_api::Options::default()
+    };
+    let api = zeabur_api::router_with(access, options)
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(auth),
             session,
@@ -140,11 +160,10 @@ pub(crate) fn app(
         .with_state(Arc::clone(auth));
     let guarded = api.merge(sign_in);
     #[cfg(feature = "ui")]
-    let guarded = guarded.fallback_service(
-        zeabur_ui::router_for(zeabur_ui::assets(), zeabur_ui::CSP).layer(
-            axum::middleware::from_fn_with_state(Arc::clone(auth), sign_in_first),
-        ),
-    );
+    let guarded = guarded.fallback_service(interface.layer(axum::middleware::from_fn_with_state(
+        Arc::clone(auth),
+        sign_in_first,
+    )));
     let guarded = guarded.layer(axum::middleware::from_fn_with_state(
         Arc::clone(auth),
         check,
@@ -244,7 +263,6 @@ fn navigation(headers: &HeaderMap) -> bool {
 /// Finds the session of an API request (renewing its token when due) and hands it to
 /// [`SessionAccess`] through the request's extensions.
 async fn session(State(auth): State<Arc<Auth>>, mut request: Request, next: Next) -> Response {
-    let mut person = None;
     let signed = if let Some(id) = cookie::get(request.headers(), cookie::SESSION) {
         let activity = if request.headers().contains_key(BACKGROUND) {
             Activity::Background
@@ -252,35 +270,17 @@ async fn session(State(auth): State<Arc<Auth>>, mut request: Request, next: Next
             Activity::Person
         };
         match auth.sessions.current(id, activity).await {
-            Lookup::Active(credentials) => {
-                if activity == Activity::Person {
-                    person = Some(credentials.username.clone());
-                }
-                Some(Signed::In(credentials))
-            }
+            Lookup::Active(credentials) => Some(Signed::In(credentials)),
             Lookup::IssuerUnavailable => Some(Signed::IssuerDown),
             Lookup::SignedOut => None,
         }
     } else {
-        bearer(request.headers())
-            .filter(|token| zeabur_kube::issued_by(token.expose_secret(), auth.issuer.as_str()))
-            .and_then(|token| (auth.connect)(token).ok().map(Signed::Token))
+        None
     };
-    if let Some(person) = person {
-        auth.telemetry.saw(&person, (auth.clock)());
-    }
     if let Some(signed) = signed {
         request.extensions_mut().insert(signed);
     }
     next.run(request).await
-}
-
-/// The token of `Authorization: Bearer <token>`.
-fn bearer(headers: &HeaderMap) -> Option<secrecy::SecretString> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = value.split_once(' ')?;
-    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty())
-        .then(|| secrecy::SecretString::from(token.trim().to_owned()))
 }
 
 /// The API's view of sessions: every request with the session's token.
@@ -300,7 +300,6 @@ fn signed_out() -> Box<Problem> {
 fn connection(parts: &Parts) -> Result<&Connection, Box<Problem>> {
     match parts.extensions.get::<Signed>() {
         Some(Signed::In(credentials)) => Ok(&credentials.base.value),
-        Some(Signed::Token(connection)) => Ok(connection),
         Some(Signed::IssuerDown) => {
             let mut problem = Problem::new(
                 Kind::Unavailable,
@@ -316,16 +315,12 @@ fn connection(parts: &Parts) -> Result<&Connection, Box<Problem>> {
     }
 }
 
-/// The session's credentials; a bare token has none.
+/// The session's credentials; none while the sign-in service is down.
 fn credentials(parts: &Parts) -> Option<&Credentials<Connection>> {
     match parts.extensions.get::<Signed>() {
         Some(Signed::In(credentials)) => Some(credentials),
-        Some(Signed::Token(_) | Signed::IssuerDown) | None => None,
+        Some(Signed::IssuerDown) | None => None,
     }
-}
-
-fn timestamp(seconds: i64) -> Timestamp {
-    Timestamp::from_second(seconds).unwrap_or(Timestamp::UNIX_EPOCH)
 }
 
 impl ClusterAccess for SessionAccess {
@@ -337,7 +332,7 @@ impl ClusterAccess for SessionAccess {
         let base = &credentials(parts)?.base;
         Some(Handoff {
             token: base.value.token.clone(),
-            expires_at: timestamp(base.expires_at),
+            expires_at: Timestamp::from_second(base.expires_at).ok()?,
         })
     }
 
@@ -518,6 +513,7 @@ async fn sign_in(
     ) {
         Ok(id) => {
             tracing::info!(event = "auth.sign_in", outcome = "success", user = %username, "signed in");
+            auth.telemetry.signed_in(&username, (auth.clock)());
             redirect(
                 pending.return_to(),
                 &[cookie::set(cookie::SESSION, &id, None)],

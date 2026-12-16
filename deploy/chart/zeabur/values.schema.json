@@ -3,7 +3,7 @@
   "title": "zeabur chart values",
   "type": "object",
   "additionalProperties": false,
-  "required": ["image", "publicUrl", "issuer", "planKey", "service", "ingress", "httpRoute", "resources"],
+  "required": ["image", "identity", "issuer", "planKey", "service", "ingress", "httpRoute", "resources"],
   "definitions": {
     "origin": {
       "description": "An https URL with a host name and no path, query or trailing slash, as browsers write an origin.",
@@ -58,7 +58,17 @@
         "properties": { "name": { "$ref": "#/definitions/name" } }
       }
     },
-    "publicUrl": { "$ref": "#/definitions/origin" },
+    "global": {
+      "description": "Values shared with Zeabur Identity's chart; templates/_helpers.tpl checks global.domain.",
+      "type": "object"
+    },
+    "identity": {
+      "description": "Zeabur Identity's chart values; its chart checks the rest.",
+      "type": "object",
+      "required": ["enabled"],
+      "properties": { "enabled": { "type": "boolean" } }
+    },
+    "publicUrl": { "anyOf": [{ "const": "" }, { "$ref": "#/definitions/origin" }] },
     "clusterName": {
       "description": "What the interface calls the cluster: one line of at most 63 characters, or empty to use the public URL's host.",
       "type": "string",
@@ -70,15 +80,16 @@
       "additionalProperties": false,
       "required": ["url", "clientId", "clientSecret"],
       "properties": {
-        "url": { "$ref": "#/definitions/origin" },
+        "url": { "anyOf": [{ "const": "" }, { "$ref": "#/definitions/origin" }] },
         "clientId": { "type": "string", "minLength": 1 },
         "clientSecret": {
           "type": "object",
           "additionalProperties": false,
           "required": ["existingSecret", "key"],
           "properties": {
-            "existingSecret": { "$ref": "#/definitions/name" },
-            "key": { "$ref": "#/definitions/key" }
+            "existingSecret": { "anyOf": [{ "const": "" }, { "$ref": "#/definitions/name" }] },
+            "key": { "$ref": "#/definitions/key" },
+            "hash": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$" }
           }
         },
         "caBundle": {
@@ -123,14 +134,6 @@
           "type": "string",
           "pattern": "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?)?$",
           "maxLength": 259
-        },
-        "caBundle": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "configMap": { "anyOf": [{ "const": "" }, { "$ref": "#/definitions/name" }] },
-            "key": { "$ref": "#/definitions/key" }
-          }
         }
       }
     },
@@ -151,6 +154,25 @@
         "required": ["configMap", "secret"]
       }
     },
+    "outboundProxy": {
+      "description": "A proxy for Zeabur's own outbound HTTP and HTTPS. Not the Zeabur Proxy of proxy.*.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "httpProxy": { "type": "string", "pattern": "^(http://[^\\s]+)?$" },
+        "httpsProxy": { "type": "string", "pattern": "^(http://[^\\s]+)?$" },
+        "noProxy": { "type": "array", "items": { "type": "string", "pattern": "^[^\\s,]+$" } },
+        "clusterNetwork": { "type": "array", "items": { "type": "string", "pattern": "^[^\\s,]+$" } }
+      },
+      "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
+      "then": {
+        "anyOf": [
+          { "properties": { "httpProxy": { "minLength": 1 } }, "required": ["httpProxy"] },
+          { "properties": { "httpsProxy": { "minLength": 1 } }, "required": ["httpsProxy"] }
+        ]
+      }
+    },
     "telemetry": {
       "type": "object",
       "additionalProperties": false,
@@ -161,11 +183,30 @@
           "type": "string",
           "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})?$"
         }
-      },
-      "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },
-      "then": { "properties": { "installationId": { "minLength": 36 } }, "required": ["installationId"] }
+      }
+    },
+    "catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "url": { "type": "string", "pattern": "^https://[^/]+" } }
+    },
+    "components": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "install": {
+          "description": "Zeabur Catalog component IDs installed right after helm install.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" }
+        }
+      }
     },
     "updateCheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "enabled": { "type": "boolean" } }
+    },
+    "templateFetch": {
       "type": "object",
       "additionalProperties": false,
       "properties": { "enabled": { "type": "boolean" } }
@@ -174,6 +215,18 @@
       "type": "object",
       "additionalProperties": false,
       "properties": { "enabled": { "type": "boolean" } }
+    },
+    "systemHosts": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "namespaces": {
+          "description": "Namespaces whose Ingresses' domains only they may use, besides Zeabur's own.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" }
+        }
+      }
     },
     "metricsStore": {
       "type": "object",
@@ -187,6 +240,17 @@
         "everyoneReads": {
           "description": "Grant everyone signed in get on the ConfigMap zeabur-settings.",
           "type": "boolean"
+        }
+      }
+    },
+    "logsStore": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service": {
+          "description": "A Service port as namespace/name:port, or empty for the default.",
+          "type": "string",
+          "pattern": "^$|^[a-z0-9]([a-z0-9-]*[a-z0-9])?/[a-z0-9]([a-z0-9-]*[a-z0-9])?:([0-9]{1,5}|[a-z0-9-]{1,15})$"
         }
       }
     },
@@ -213,6 +277,38 @@
         "toolsDeadlineMinutes": { "type": "integer", "minimum": 1, "maximum": 1440 },
         "toolsGraceSeconds": { "type": "integer", "minimum": 0, "maximum": 3600 },
         "toolsResources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": { "$ref": "#/definitions/quantities" },
+            "limits": { "$ref": "#/definitions/quantities" }
+          }
+        }
+      }
+    },
+    "helmController": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "image", "jobImage"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["repository", "tag"],
+          "properties": {
+            "repository": { "type": "string", "minLength": 1 },
+            "tag": { "type": "string", "minLength": 1 },
+            "digest": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64})?$" },
+            "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+          }
+        },
+        "jobImage": {
+          "description": "The klipper-helm image of the Jobs that run Helm. helm-controller's own default is a moving tag.",
+          "type": "string",
+          "minLength": 1
+        },
+        "resources": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
@@ -256,8 +352,7 @@
               "additionalProperties": { "type": "string" }
             },
             "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-            "maxLimit": { "type": "integer", "minimum": 1, "maximum": 100000 },
-            "maxHours": { "type": "integer", "minimum": 1, "maximum": 8784 }
+            "maxLimit": { "type": "integer", "minimum": 1, "maximum": 100000 }
           }
         },
         "metrics": {
@@ -270,8 +365,7 @@
               "type": "object",
               "minProperties": 1,
               "additionalProperties": { "type": "string" }
-            },
-            "maxHours": { "type": "integer", "minimum": 1, "maximum": 8784 }
+            }
           }
         },
         "tls": {
@@ -306,6 +400,10 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "className": { "type": "string" },
+        "clusterIssuer": {
+          "description": "The cert-manager ClusterIssuer for the Ingress's certificate, or empty for none.",
+          "anyOf": [{ "const": "" }, { "$ref": "#/definitions/name" }]
+        },
         "annotations": { "type": "object", "additionalProperties": { "type": "string" } },
         "tls": {
           "type": "object",
@@ -331,6 +429,16 @@
       "then": { "properties": { "parentRefs": { "minItems": 1 } } }
     },
     "resources": { "type": "object" },
+    "podSecurityContext": { "type": "object" },
+    "securityContext": { "type": "object" },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "annotations": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "priorityClassName": { "type": "string" },
     "podAnnotations": { "type": "object", "additionalProperties": { "type": "string" } },
     "podLabels": { "type": "object", "additionalProperties": { "type": "string" } },
     "nodeSelector": { "type": "object", "additionalProperties": { "type": "string" } },

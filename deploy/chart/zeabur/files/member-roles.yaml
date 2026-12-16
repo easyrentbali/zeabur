@@ -17,12 +17,18 @@
 # restore can read every backup in the repository the project's Schedule names. Give each project
 # its own backup path and password.
 
-# Everyone signed in: node names and status, the names of every project, the StorageClasses a
-# new volume can use, and the PersistentVolume behind a claim (where its data is). `get` without
-# `list`: a provisioned volume is named after its claim's uid, which only readers of the claim see.
+# Everyone signed in: node names and status, the names of every project, Zeabur Builder's
+# ClusterBuilders, the StorageClasses a new volume can use, and the PersistentVolume behind a
+# claim (where its data is). `get` without `list`: a provisioned volume is named after its
+# claim's uid, which only readers of the claim see.
 zeabur-member:
   - apiGroups: [""]
     resources: [nodes, namespaces]
+    verbs: [get, list]
+  # Zeabur Builder's ClusterBuilders: whether the `agent` builder is there, its model, and the
+  # Secret or ServiceAccount a project needs for it. They hold no secret.
+  - apiGroups: [builder.zeabur.com]
+    resources: [clusterbuilders]
     verbs: [get, list]
   - apiGroups: [storage.k8s.io]
     resources: [storageclasses]
@@ -79,9 +85,9 @@ zeabur-project-viewer:
   - apiGroups: [metrics.k8s.io]
     resources: [pods]
     verbs: [get, list]
-  # Databases: CloudNativePG, its Barman Cloud plugin, the Percona Operator for MongoDB, MOCO,
-  # mariadb-operator and the Dragonfly Operator. Granted whether or not they are installed; RBAC
-  # rules may name resources not yet served.
+  # Databases: CloudNativePG, its Barman Cloud plugin, the Percona Operator for MongoDB, MongoDB
+  # Controllers for Kubernetes, MOCO, mariadb-operator and the Dragonfly Operator. Granted whether
+  # or not they are installed; RBAC rules may name resources not yet served.
   - apiGroups: [postgresql.cnpg.io]
     resources: [clusters, backups, scheduledbackups]
     verbs: [get, list, watch]
@@ -90,6 +96,9 @@ zeabur-project-viewer:
     verbs: [get, list, watch]
   - apiGroups: [psmdb.percona.com]
     resources: [perconaservermongodbs, perconaservermongodbbackups, perconaservermongodbrestores]
+    verbs: [get, list, watch]
+  - apiGroups: [mongodbcommunity.mongodb.com]
+    resources: [mongodbcommunity]
     verbs: [get, list, watch]
   - apiGroups: [moco.cybozu.com]
     resources: [mysqlclusters, backuppolicies]
@@ -207,6 +216,10 @@ zeabur-project-developer:
   - apiGroups: [psmdb.percona.com]
     resources: [perconaservermongodbs, perconaservermongodbbackups, perconaservermongodbrestores]
     verbs: [get, list, watch, create, update, patch, delete]
+  # Zeabur does not create or delete these databases; members only edit their YAML.
+  - apiGroups: [mongodbcommunity.mongodb.com]
+    resources: [mongodbcommunity]
+    verbs: [get, list, watch, update, patch]
   - apiGroups: [moco.cybozu.com]
     resources: [mysqlclusters, backuppolicies]
     verbs: [get, list, watch, create, update, patch, delete]
@@ -260,3 +273,20 @@ zeabur-project-builds-write:
   - apiGroups: [builder.zeabur.com]
     resources: [builds]
     verbs: [create, patch, delete]
+
+# The build registry, for zeaburctl up from a Developer's computer: a port-forward to a registry
+# pod, as kubectl port-forward does. Zeabur binds it only in the registry's namespace, for a holder
+# who is a Developer in at least one project. Images are not separated by project: nodes pull
+# without credentials, and a Developer can already run another project's image. A push still needs
+# the token a Build issues for its own repository.
+zeabur-registry-client:
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list]
+  # A port-forward over WebSocket is a GET, which kube-apiserver authorizes as `get`.
+  - apiGroups: [""]
+    resources: [pods/portforward]
+    verbs: [get, create]

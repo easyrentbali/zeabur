@@ -1,6 +1,11 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "jsPlugins": ["@shadcn/lint", "@zeabur-oss/design-system/lint"],
+  "jsPlugins": [
+    "@shadcn/lint",
+    "@zeabur-oss/design-system/lint",
+    "./lint/no-unsound-cast.js",
+    "./lint/ui-style.js"
+  ],
   "settings": {
     "shadcn": {
       "note": "See web/DESIGN.md (Lint): give the component a variant or size in @zeabur-oss/design-system rather than restyling it; use the type-* roles, the spacing scale or a named token (the design system's tokens, or src/styles/app.css); dynamic values are custom properties.",
@@ -8,6 +13,12 @@
     }
   },
   "rules": {
+    "typescript/no-explicit-any": "error",
+    "typescript/no-non-null-assertion": "error",
+    "casts/no-unsound-cast": "error",
+    "ui/no-banned-class": "error",
+    "ui/no-kube-heading": "error",
+    "ui/no-middle-dot": "error",
     "shadcn/no-restyle": [
       "error",
       {
@@ -24,6 +35,11 @@
       "error",
       {
         "paths": [
+          {
+            "name": "@tanstack/react-query",
+            "importNames": ["useQueryClient"],
+            "message": "A query key is built only in web/src/api. Use the query options and helpers of web/src/api/queries.ts (`refresh`, `refreshProject`, `cached`)."
+          },
           {
             "name": "zod",
             "message": "Import zod/mini. The full zod compiles parsers with `new Function`, which the Content Security Policy refuses."
@@ -50,5 +66,19 @@
         ]
       }
     ]
-  }
+  },
+  "overrides": [
+    {
+      "files": ["src/api/zeabur.ts"],
+      "rules": {
+        "ui/no-middle-dot": "off"
+      }
+    },
+    {
+      "files": ["src/api/**", "**/*.test.ts", "**/*.test.tsx"],
+      "rules": {
+        "no-restricted-imports": "off"
+      }
+    }
+  ]
 }

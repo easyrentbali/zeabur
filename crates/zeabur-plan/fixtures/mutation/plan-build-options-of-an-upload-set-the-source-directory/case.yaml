@@ -1,0 +1,6 @@
+description: "An uploaded folder takes its directory and Dockerfile on spec.source, as a Git repository does."
+operation: mutation.plan
+params:
+  request:
+    changes:
+      - {op: buildOptions, build: site, contextDir: apps/site, dockerfile: Dockerfile.prod}
